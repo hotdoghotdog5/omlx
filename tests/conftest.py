@@ -574,3 +574,18 @@ def _hermetic_metal_release_accounting(monkeypatch):
     if metal_sync is not None:
         metal_sync._residuals.clear()
         metal_sync._last_unreleased = (0.0, 0)
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Fail closed if a @pytest.mark.gpu test runs outside the hardware mutex."""
+    if (
+        item.get_closest_marker("gpu") is not None
+        and os.environ.get("OMLX_GPU_MUTEX_HELD") != "1"
+        and os.environ.get("OMLX_ALLOW_UNMUTEXED_GPU") != "1"
+    ):
+        pytest.fail(
+            f"Refusing to run GPU-marked test {item.nodeid!r} without hardware mutex: "
+            "set OMLX_GPU_MUTEX_HELD=1 (via /Users/omlx/.cache/m5-ultra-gpu/run_exclusive.sh) "
+            "or OMLX_ALLOW_UNMUTEXED_GPU=1 explicitly.",
+            pytrace=False,
+        )

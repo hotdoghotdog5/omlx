@@ -23,7 +23,7 @@ inline int64_t bcast_stride(const array& a, int axis) {
 }
 
 bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
+  return arr.ndim() == 0 || arr.strides(-1) == 1;
 }
 
 struct GlmDsaSparseMlaParams {

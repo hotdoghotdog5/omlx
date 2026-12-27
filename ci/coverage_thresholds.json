@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "description": "Fail-closed diff coverage and formal proof/parity mapping thresholds for Gate 1b.",
+  "python_line_min_pct": 85.0,
+  "python_branch_min_pct": 75.0,
+  "ci_gate_line_min_pct": 100.0,
+  "ci_gate_branch_min_pct": 75.0,
+  "cpp_objcxx_line_min_pct": 75.0,
+  "js_line_min_pct": 80.0,
+  "swift_line_min_pct": 75.0,
+  "metal_kernel_parity_map_min_pct": 100.0,
+  "cpp_symbol_test_map_min_pct": 100.0,
+  "ci_gate_patterns": [
+    "ci/gate*.py",
+    "ci/verify_proof_mutations.py",
+    "ci/generate_merge_report.py",
+    "ci/agent_mr_review.py",
+    "ci/run_distributed_proofs.py",
+    "ci/run_gate2_mac_studio_bench.py"
+  ]
+}

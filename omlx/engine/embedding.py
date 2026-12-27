@@ -10,6 +10,7 @@ streaming or chat completion.
 import asyncio
 import gc
 import logging
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Executor
@@ -19,6 +20,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from ..utils.metal_sync import _mx_buffer_access_lock, _sync_and_clear_cache_all_executors
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 from .transformers_engine import TorchEmbeddingModel
@@ -87,6 +89,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             )
         self._batch_size = max(1, int(batch_size))
         self._model: Optional[MLXEmbeddingModel] = None
+        self._tokenizer_lock = threading.Lock()
         self._fairness = ForwardFairnessGate(
             f"embed:{model_name}:{id(self):x}", scheduler_config
         )
@@ -115,10 +118,15 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         """Run processor/tokenizer work on the thread embed() uses.
 
         HF fast tokenizers switch shared truncation state on every call, so
-        tokenizer calls must not overlap a running embedding batch.
+        tokenizer calls are serialized under `self._tokenizer_lock` (UP4-P4)
+        and never overlap a running embedding batch.
         """
+        def _locked() -> Any:
+            with self._tokenizer_lock:
+                return fn()
+
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor(), fn)
+        return await loop.run_in_executor(self._executor(), _locked)
 
     @property
     def hidden_size(self) -> Optional[int]:
@@ -217,24 +225,35 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                 batch = ordered_items[index:index + size]
                 index += len(batch)
 
-                def _embed_sync(batch=batch):
-                    contended = fairness.wait_turn()
+                contended = await fairness.async_wait_turn()
+
+                def _embed_sync(batch=batch, contended=contended):
                     start_ts = time.perf_counter()
                     try:
-                        return model.embed(
-                            inputs=batch,
-                            max_length=max_length,
-                            padding=padding,
-                            truncation=truncation,
-                        )
+                        if not self._transformers:
+                            with _mx_buffer_access_lock, self._tokenizer_lock:
+                                return model.embed(
+                                    inputs=batch,
+                                    max_length=max_length,
+                                    padding=padding,
+                                    truncation=truncation,
+                                )
+                        with self._tokenizer_lock:
+                            return model.embed(
+                                inputs=batch,
+                                max_length=max_length,
+                                padding=padding,
+                                truncation=truncation,
+                            )
                     finally:
                         if not self._transformers:
-                            mx.synchronize()
+                            with _mx_buffer_access_lock:
+                                mx.synchronize()
                         fairness.settle(
                             time.perf_counter() - start_ts, len(batch), contended
                         )
                         if not self._transformers and fairness.should_clear_cache():
-                            mx.clear_cache()
+                            _sync_and_clear_cache_all_executors()
 
                 output = await loop.run_in_executor(self._executor(), _embed_sync)
                 embeddings.extend(output.embeddings)

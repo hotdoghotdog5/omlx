@@ -11,6 +11,7 @@
 #import <objc/message.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -25,12 +26,15 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "mlx/allocator.h"
@@ -41,6 +45,19 @@
 #include "mlx/utils.h"
 
 namespace omlx::quant_matmul {
+
+struct AneHwSyncConfig {
+  bool disable_io_fences_use_shared_events = true;
+  bool enable_fw_to_fw_signal = false; // Default NO per tmc/apple (4.9x worse p99 @ 32 KiB)
+  bool enable_late_latch = true;
+  bool skip_prepare_phase = false;
+  uint32_t watchdog_timeout_ms = 100;
+};
+
+void ane_set_hw_sync_config(const AneHwSyncConfig &config);
+AneHwSyncConfig ane_get_hw_sync_config();
+uint32_t ane_mapped_dma_slots_in_use();
+
 namespace {
 
 using namespace mlx::core;
@@ -96,6 +113,81 @@ void load_ane_framework() {
     throw std::runtime_error(
         "AppleNeuralEngine.framework could not be loaded.");
   }
+}
+
+struct AneSyncRuntimeState {
+  std::mutex mu;
+  AneHwSyncConfig cfg{};
+  std::atomic<uint32_t> mapped_dma_slots{0};
+  // coremltools#2912: serialize ALL ANE model loadWithQoS: calls process-wide
+  // to avoid concurrent load contention (0.94 -> 1.53 s) and aned SIGBUS hangs.
+  std::mutex load_mu;
+  void *fw_handle = nullptr;
+  NSString *kDisableIOFences = nil;
+  NSString *kEnableFWToFW = nil;
+  NSString *kEnableLateLatch = nil;
+  NSString *kSkipPrepare = nil;
+  bool keys_resolved = false;
+
+  void resolve_keys_locked() {
+    if (keys_resolved) {
+      return;
+    }
+    keys_resolved = true;
+    fw_handle = dlopen(
+        "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
+        "Versions/A/AppleNeuralEngine",
+        RTLD_NOW | RTLD_LOCAL);
+    if (!fw_handle) {
+      fw_handle = dlopen(
+          "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
+          "AppleNeuralEngine",
+          RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!fw_handle) {
+      return;
+    }
+    auto load_str = [&](const char *sym) -> NSString * {
+      void *p = dlsym(fw_handle, sym);
+      return p ? *reinterpret_cast<NSString *__unsafe_unretained *>(p) : nil;
+    };
+    kDisableIOFences = load_str("kANEFDisableIOFencesUseSharedEventsKey");
+    kEnableFWToFW = load_str("kANEFEnableFWToFWSignal");
+    kEnableLateLatch = load_str("kANEFEnableLateLatchKey");
+    kSkipPrepare = load_str("kANEFSkipPreparePhaseKey");
+  }
+};
+
+AneSyncRuntimeState &ane_sync_state() {
+  static AneSyncRuntimeState state;
+  return state;
+}
+
+constexpr uint32_t kMaxMappedDmaSlots = 8u; // <= 8/24 daemon DMA map cap
+
+NSDictionary *ane_merge_hw_sync_options(NSDictionary *base_opts,
+                                        bool include_shared_events_keys) {
+  auto &st = ane_sync_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  st.resolve_keys_locked();
+  NSMutableDictionary *opts =
+      base_opts ? [base_opts mutableCopy] : [[NSMutableDictionary alloc] init];
+  if (include_shared_events_keys) {
+    if (st.kDisableIOFences) {
+      opts[st.kDisableIOFences] =
+          @(st.cfg.disable_io_fences_use_shared_events);
+    }
+    if (st.kEnableFWToFW) {
+      opts[st.kEnableFWToFW] = @(st.cfg.enable_fw_to_fw_signal);
+    }
+    if (st.kEnableLateLatch) {
+      opts[st.kEnableLateLatch] = @(st.cfg.enable_late_latch);
+    }
+    if (st.kSkipPrepare && st.cfg.skip_prepare_phase) {
+      opts[st.kSkipPrepare] = @YES;
+    }
+  }
+  return [opts autorelease];
 }
 
 // Opt-in persistent compile cache for private-ANE programs. The default
@@ -234,6 +326,13 @@ struct AneLoadResult {
   NSString *cache_lock_entry;
 };
 
+// Serializes private-ANE compilation/loading across threads to prevent
+// concurrent `aned` daemon crashes (coremltools#2912).
+std::mutex &aned_compile_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
 // Cache-first load for one private-ANE program. The in-memory model already
 // derives its model URL and compiled-cache key from the descriptor content
 // hash. Overriding that URL breaks the per-file bundle hash verification added
@@ -247,6 +346,7 @@ load_or_compile_ane_model(id model, NSString *identifier, int ane_instance,
                           NSDictionary *execution_options, NSData *mil,
                           NSDictionary<NSString *, NSData *> *weight_files,
                           NSString *compile_what, NSString *load_what) {
+  std::lock_guard<std::mutex> compile_lock(aned_compile_mutex());
   NSString *directory =
       [NSTemporaryDirectory() stringByAppendingPathComponent:identifier];
   NSString *cache_lock_entry = nil;
@@ -316,6 +416,8 @@ load_or_compile_ane_model(id model, NSString *identifier, int ane_instance,
     compile_fresh();
   }
   NSError *error = nil;
+  // coremltools#2912: serialize concurrent loadWithQoS: calls.
+  std::lock_guard<std::mutex> load_lock(ane_sync_state().load_mu);
   BOOL ok = ((BOOL (*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
       model, @selector(loadWithQoS:options:error:), 21, execution_options,
       &error);
@@ -652,15 +754,80 @@ QuantizedMatrix quantize_rows(const float *weight, int output_dim,
 
 IOSurfaceRef make_surface(size_t byte_count) {
   const size_t allocation = std::max<size_t>(
-      65536, (byte_count + 65535) & ~static_cast<size_t>(65535));
+      16384u, (byte_count + 16383u) & ~static_cast<size_t>(16383u));
   return IOSurfaceCreate((__bridge CFDictionaryRef) @{
-    (id)kIOSurfaceWidth : @(allocation),
-    (id)kIOSurfaceHeight : @1,
-    (id)kIOSurfaceBytesPerElement : @1,
-    (id)kIOSurfaceBytesPerRow : @(allocation),
-    (id)kIOSurfaceAllocSize : @(allocation),
-    (id)kIOSurfacePixelFormat : @0,
+    (__bridge id)kIOSurfaceWidth : @(allocation),
+    (__bridge id)kIOSurfaceHeight : @1,
+    (__bridge id)kIOSurfaceBytesPerElement : @1,
+    (__bridge id)kIOSurfaceBytesPerRow : @(allocation),
+    (__bridge id)kIOSurfaceAllocSize : @(allocation),
+    (__bridge id)kIOSurfacePixelFormat : @0,
   });
+}
+
+// Planar FP16 IOSurface with exact 64B spatial row stride and 16 KiB alloc
+// alignment for zero-copy Metal 4.1 <-> Dual-ANE DMA (UP1-D2-SYNC).
+// Enforces seq_len >= 32 && seq_len % 32 == 0 so row_bytes == seq_len * 2
+// matches qwen35_ane_pack_input* and qwen35_ane_merge_* with zero stride drift.
+IOSurfaceRef make_planar_fp16_surface(size_t channels, size_t seq_len) {
+  if (seq_len < 32u || (seq_len % 32u) != 0u) {
+    throw std::invalid_argument(
+        "Planar FP16 ANE IOSurface requires seq_len >= 32 and multiple of 32.");
+  }
+  const size_t row_bytes = seq_len * sizeof(_Float16);
+  const size_t raw_bytes = channels * row_bytes;
+  const size_t alloc_bytes =
+      std::max<size_t>(16384u, (raw_bytes + 16383u) & ~static_cast<size_t>(16383u));
+  return IOSurfaceCreate((__bridge CFDictionaryRef) @{
+    (__bridge id)kIOSurfaceWidth : @(seq_len),
+    (__bridge id)kIOSurfaceHeight : @(channels),
+    (__bridge id)kIOSurfaceBytesPerElement : @2,
+    (__bridge id)kIOSurfaceBytesPerRow : @(row_bytes),
+    (__bridge id)kIOSurfaceAllocSize : @(alloc_bytes),
+    (__bridge id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('L00h')),
+  });
+}
+
+// Bridge id<MTLSharedEvent> -> IOSurfaceSharedEvent (MRR-safe; retains handle
+// when falling back to Mach port so port lifetime stays valid).
+id bridge_mtl_shared_event(id<MTLSharedEvent> mtl_ev,
+                           MTLSharedEventHandle **retained_handle_out) {
+  if (retained_handle_out) {
+    *retained_handle_out = nil;
+  }
+  if (!mtl_ev) {
+    return nil;
+  }
+  Class ios_ev_cls = NSClassFromString(@"IOSurfaceSharedEvent");
+  if (!ios_ev_cls) {
+    return nil;
+  }
+  if ([mtl_ev respondsToSelector:@selector(IOSurfaceSharedEvent)]) {
+    id direct =
+        ((id (*)(id, SEL))objc_msgSend)(mtl_ev, @selector(IOSurfaceSharedEvent));
+    if (direct && [direct isKindOfClass:ios_ev_cls]) {
+      return [direct retain];
+    }
+  }
+  MTLSharedEventHandle *h = [mtl_ev newSharedEventHandle];
+  if (h && [h respondsToSelector:@selector(eventPort)]) {
+    mach_port_t port =
+        ((mach_port_t (*)(id, SEL))objc_msgSend)(h, @selector(eventPort));
+    id bridged = ((id (*)(id, SEL, mach_port_t))objc_msgSend)(
+        [ios_ev_cls alloc], @selector(initWithMachPort:), port);
+    if (bridged) {
+      if (retained_handle_out) {
+        *retained_handle_out = h; // caller owns retained handle
+      } else {
+        [h release];
+      }
+      return bridged;
+    }
+    [h release];
+  } else if (h) {
+    [h release];
+  }
+  return nil;
 }
 
 std::string metal_type_name(Dtype dtype) {
@@ -674,7 +841,7 @@ std::string metal_type_name(Dtype dtype) {
 }
 
 bool row_contiguous(const array &value) {
-  return value.flags().row_contiguous && value.strides(-1) == 1;
+  return value.ndim() == 0 || (value.flags().row_contiguous && value.strides(-1) == 1);
 }
 
 NSDictionary *ane_execution_options(int ane_instance) {
@@ -698,30 +865,124 @@ struct AneIOSurface {
   id<MTLBuffer> buffer = nil;
 };
 
+int validated_ane_instance(int ane_instance) {
+  if (ane_instance < 0 || ane_instance > 4) {
+    throw std::invalid_argument(
+        "ane_instance must be in [0, 4], got " +
+        std::to_string(ane_instance));
+  }
+  return ane_instance;
+}
+
+// Per-die serial GCD queue completely off `_mlx_executor` and MLX Metal
+// streams so Die 1 (ane_instance=1) and Die 2 (ane_instance=2) execute
+// concurrently across images while each physical die serializes safely.
+dispatch_queue_t ane_die_dispatch_queue(int ane_instance) {
+  const int idx = validated_ane_instance(ane_instance);
+  static std::array<dispatch_queue_t, 5> queues{};
+  static std::array<std::once_flag, 5> flags{};
+  std::call_once(flags[static_cast<size_t>(idx)], [idx] {
+    std::string label = "com.omlx.ane.die" + std::to_string(idx);
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    queues[static_cast<size_t>(idx)] = dispatch_queue_create(label.c_str(), attr);
+  });
+  return queues[static_cast<size_t>(idx)];
+}
+
+// Per-die Metal transfer stream for ane_planar so Die 1 and Die 2 never
+// serialize on a single global transfer stream (NP-12 ane_hybrid.mm:1717 fix).
+Stream ane_planar_transfer_stream(int ane_instance) {
+  const int idx = validated_ane_instance(ane_instance);
+  static std::mutex mu;
+  static std::array<std::optional<Stream>, 5> streams;
+  std::lock_guard<std::mutex> lock(mu);
+  auto &slot = streams[static_cast<size_t>(idx)];
+  if (!slot.has_value()) {
+    slot.emplace(new_thread_unsafe_stream(Device::gpu));
+  }
+  return *slot;
+}
+
+// UP3-P10 (RT2-D4-13): ARC-safe wrapper around [MTLDevice newBufferWithIOSurface:]
+// so -fobjc-arc builds take ownership via CFTypeRef + __bridge_transfer (0 +1 leaks),
+// while MRC builds preserve the existing +1 retained ownership paired with [release].
+static inline id<MTLBuffer> wrap_iosurface_mtl_buffer(id<MTLDevice> device,
+                                                      IOSurfaceRef surface) {
+  if (!device || !surface) {
+    return nil;
+  }
+#if __has_feature(objc_arc)
+  CFTypeRef ref = ((CFTypeRef (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+      device, @selector(newBufferWithIOSurface:), surface);
+  return ref ? (__bridge_transfer id<MTLBuffer>)ref : nil;
+#else
+  return ((id<MTLBuffer> (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
+      device, @selector(newBufferWithIOSurface:), surface);
+#endif
+}
+
+// Public zero-copy MTLBuffer wrapper replacing private newBufferWithIOSurface:
+// with automatic fallback to wrap_iosurface_mtl_buffer when needed.
+static inline id<MTLBuffer> wrap_iosurface_public(id<MTLDevice> device,
+                                                  IOSurfaceRef surface) {
+  if (!device || !surface) {
+    return nil;
+  }
+  void *base = IOSurfaceGetBaseAddress(surface);
+  const size_t alloc = IOSurfaceGetAllocSize(surface);
+  if (base && alloc > 0) {
+    const MTLResourceOptions opts =
+        MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:base
+                                                  length:alloc
+                                                 options:opts
+                                             deallocator:nil];
+    if (buf) {
+      return buf;
+    }
+  }
+  return wrap_iosurface_mtl_buffer(device, surface);
+}
+
+// Allocates a 64B-aligned planar FP16 surface when seq_len >= 32 and multiple of 32,
+// otherwise falls back to byte-linear IOSurface for non-32-aligned test shapes.
+IOSurfaceRef make_ane_io_surface(size_t channels, size_t seq_len) {
+  if (seq_len >= 32u && (seq_len % 32u) == 0u) {
+    return make_planar_fp16_surface(channels, seq_len);
+  }
+  return make_surface(channels * seq_len * sizeof(_Float16));
+}
+
 } // namespace
 
 class SharedAneProgram {
 public:
   SharedAneProgram(id model, const AneLoadResult &load_result,
-                   NSDictionary *options)
+                   NSDictionary *options, int ane_instance = 0)
       : model_([model retain]),
         directory_([load_result.staging_directory copy]),
         cache_lock_entry_([load_result.cache_lock_entry copy]),
-        execution_options_([options copy]) {}
+        execution_options_([options copy]),
+        ane_instance_(ane_instance) {}
 
   ~SharedAneProgram() {
     @autoreleasepool {
       for (auto &entry : io_surfaces_) {
         [entry.second.buffer release];
         [entry.second.object release];
+        IOSurfaceDecrementUseCount(entry.second.surface);
         CFRelease(entry.second.surface);
       }
-      if (model_) {
-        NSError *error = nil;
-        ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
-            model_, @selector(unloadWithQoS:error:), 21, &error);
+      {
+        std::lock_guard<std::mutex> compile_lock(aned_compile_mutex());
+        if (model_) {
+          NSError *error = nil;
+          ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
+              model_, @selector(unloadWithQoS:error:), 21, &error);
+        }
+        remove_ane_staging_directory(directory_, cache_lock_entry_);
       }
-      remove_ane_staging_directory(directory_, cache_lock_entry_);
       [model_ release];
       [directory_ release];
       [cache_lock_entry_ release];
@@ -743,17 +1004,18 @@ public:
     if (!io.surface) {
       throw std::runtime_error("ANE IOSurface allocation failed.");
     }
+    IOSurfaceIncrementUseCount(io.surface);
     io.object = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
         NSClassFromString(@"_ANEIOSurfaceObject"),
         @selector(objectWithIOSurface:), io.surface) retain];
     auto &mlx_device = metal::device(Device::gpu);
     id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
         mlx_device.mtl_device()));
-    io.buffer = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-        device, @selector(newBufferWithIOSurface:), io.surface);
+    io.buffer = wrap_iosurface_public(device, io.surface);
     if (!io.object || !io.buffer) {
       [io.buffer release];
       [io.object release];
+      IOSurfaceDecrementUseCount(io.surface);
       CFRelease(io.surface);
       throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
     }
@@ -765,6 +1027,7 @@ public:
   NSString *directory_;
   NSString *cache_lock_entry_;
   NSDictionary *execution_options_;
+  int ane_instance_ = 0;
   std::mutex evaluation_mutex_;
 
 private:
@@ -785,110 +1048,133 @@ public:
   Impl(const float *weight, int output_dim, int input_dim, int sequence_length,
        bool use_fp16 = false, int ane_instance = 0)
       : input_dim_(input_dim), output_dim_(output_dim),
-        sequence_length_(sequence_length) {
-    @autoreleasepool {
-      load_ane_framework();
-      execution_options_ = [ane_execution_options(ane_instance) copy];
+        sequence_length_(sequence_length), ane_instance_(ane_instance) {
+    try {
+      @autoreleasepool {
+        load_ane_framework();
+        execution_options_ = [ane_execution_options(ane_instance) copy];
 
-      auto quantized = quantize_rows(weight, output_dim_, input_dim_);
-      auto dense = use_fp16 ? fp16_rows(weight, output_dim_, input_dim_)
-                            : std::vector<_Float16>{};
+        auto quantized = quantize_rows(weight, output_dim_, input_dim_);
+        auto dense = use_fp16 ? fp16_rows(weight, output_dim_, input_dim_)
+                              : std::vector<_Float16>{};
 
-      NSData *mil = [(use_fp16 ? fp16_linear_mil(
-                                      input_dim_, output_dim_, sequence_length_)
-                                : int8_linear_mil(
-                                      input_dim_, output_dim_, sequence_length_))
-          dataUsingEncoding:NSUTF8StringEncoding];
-      NSData *data_blob = use_fp16
-                              ? make_blob(dense.data(),
-                                          dense.size() * sizeof(dense.front()))
-                              : make_blob(
-                                    quantized.data.data(),
-                                    quantized.data.size() *
-                                        sizeof(quantized.data.front()));
-      NSData *scale_blob = make_blob(
-          quantized.scales.data(),
-          quantized.scales.size() * sizeof(quantized.scales.front()));
-      weight_bytes_ =
-          (use_fp16 ? dense.size() * sizeof(dense.front())
-                    : quantized.data.size()) +
-          quantized.scales.size() * sizeof(quantized.scales.front());
-      NSDictionary *weights = @{
-        @"@model_path/weights/weight_data.bin" :
-            @{@"offset" : @0, @"data" : data_blob},
-        @"@model_path/weights/weight_scale.bin" :
-            @{@"offset" : @0, @"data" : scale_blob},
-      };
+        NSData *mil = [(use_fp16 ? fp16_linear_mil(
+                                        input_dim_, output_dim_, sequence_length_)
+                                  : int8_linear_mil(
+                                        input_dim_, output_dim_, sequence_length_))
+            dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *data_blob = use_fp16
+                                ? make_blob(dense.data(),
+                                            dense.size() * sizeof(dense.front()))
+                                : make_blob(
+                                      quantized.data.data(),
+                                      quantized.data.size() *
+                                          sizeof(quantized.data.front()));
+        NSData *scale_blob = make_blob(
+            quantized.scales.data(),
+            quantized.scales.size() * sizeof(quantized.scales.front()));
+        weight_bytes_ =
+            (use_fp16 ? dense.size() * sizeof(dense.front())
+                      : quantized.data.size()) +
+            quantized.scales.size() * sizeof(quantized.scales.front());
+        NSDictionary *weights = @{
+          @"@model_path/weights/weight_data.bin" :
+              @{@"offset" : @0, @"data" : data_blob},
+          @"@model_path/weights/weight_scale.bin" :
+              @{@"offset" : @0, @"data" : scale_blob},
+        };
 
-      Class descriptor_class =
-          NSClassFromString(@"_ANEInMemoryModelDescriptor");
-      Class model_class = NSClassFromString(@"_ANEInMemoryModel");
-      Class request_class = NSClassFromString(@"_ANERequest");
-      Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
-      if (!descriptor_class || !model_class || !request_class ||
-          !surface_class) {
-        throw std::runtime_error(
-            "Required private ANE classes are unavailable.");
+        Class descriptor_class =
+            NSClassFromString(@"_ANEInMemoryModelDescriptor");
+        Class model_class = NSClassFromString(@"_ANEInMemoryModel");
+        Class request_class = NSClassFromString(@"_ANERequest");
+        Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
+        if (!descriptor_class || !model_class || !request_class ||
+            !surface_class) {
+          throw std::runtime_error(
+              "Required private ANE classes are unavailable.");
+        }
+
+        id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+            descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
+            mil, weights, nil);
+        id model = ((id (*)(Class, SEL, id))objc_msgSend)(
+            model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
+        if (!model) {
+          throw std::runtime_error(
+              "Private ANE in-memory model creation failed.");
+        }
+
+        id identifier = ((id (*)(id, SEL))objc_msgSend)(
+            model, @selector(hexStringIdentifier));
+        AneLoadResult load_result = load_or_compile_ane_model(
+            model, identifier, ane_instance, execution_options_, mil, @{
+              @"weight_data.bin" : data_blob,
+              @"weight_scale.bin" : scale_blob,
+            },
+            @"ANE", @"ANE model");
+        directory_ = [load_result.staging_directory copy];
+        cache_lock_entry_ = [load_result.cache_lock_entry copy];
+        model_ = [model retain];
+
+        input_surface_ = make_ane_io_surface(
+            static_cast<size_t>(input_dim_), static_cast<size_t>(sequence_length_));
+        output_surface_ = make_ane_io_surface(
+            static_cast<size_t>(output_dim_), static_cast<size_t>(sequence_length_));
+        if (!input_surface_ || !output_surface_) {
+          throw std::runtime_error("ANE IOSurface allocation failed.");
+        }
+        IOSurfaceIncrementUseCount(input_surface_);
+        IOSurfaceIncrementUseCount(output_surface_);
+        input_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+            surface_class, @selector(objectWithIOSurface:),
+            input_surface_) retain];
+        output_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+            surface_class, @selector(objectWithIOSurface:),
+            output_surface_) retain];
+        if (!input_object_ || !output_object_) {
+          throw std::runtime_error("ANE IOSurfaceObject creation failed.");
+        }
+
+        auto &mlx_device = metal::device(Device::gpu);
+        id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
+            mlx_device.mtl_device()));
+        event_ = [device newSharedEvent];
+        event_done_ = [device newSharedEvent];
+        input_buffer_ = wrap_iosurface_public(device, input_surface_);
+        output_buffer_ = wrap_iosurface_public(device, output_surface_);
+        if (!event_ || !event_done_ || !input_buffer_ || !output_buffer_) {
+          throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
+        }
+        client_ = [((id (*)(Class, SEL))objc_msgSend)(
+            NSClassFromString(@"_ANEClient"), @selector(sharedConnection)) retain];
+        raw_model_ = [model_ respondsToSelector:@selector(model)]
+                         ? [((id (*)(id, SEL))objc_msgSend)(model_, @selector(model)) retain]
+                         : nil;
+        ios_ev_g2a_ = bridge_mtl_shared_event(event_, &ev_handle_g2a_);
+        ios_ev_a2g_ = bridge_mtl_shared_event(event_done_, &ev_handle_a2g_);
+
+        input_indices_ = [@[ @0 ] retain];
+        output_indices_ = [@[ @0 ] retain];
+        if (!input_object_ || !output_object_) {
+          throw std::runtime_error("ANE IOSurfaceObject creation failed.");
+        }
+        request_ =
+            [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+                request_class,
+                @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                          weightsBuffer:perfStats:procedureIndex:),
+                @[ input_object_ ], input_indices_, @[ output_object_ ],
+                output_indices_, nil, nil, @0) retain];
+        if (!request_) {
+          throw std::runtime_error("ANE request creation failed.");
+        }
+        // Pre-map DMA surfaces with cacheInference:YES bounded to <= 8/24 slots.
+        try_map_iosurfaces_locked();
       }
-
-      id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-          descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-          mil, weights, nil);
-      id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-          model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-      if (!model) {
-        throw std::runtime_error(
-            "Private ANE in-memory model creation failed.");
-      }
-
-      id identifier = ((id (*)(id, SEL))objc_msgSend)(
-          model, @selector(hexStringIdentifier));
-      AneLoadResult load_result = load_or_compile_ane_model(
-          model, identifier, ane_instance, execution_options_, mil, @{
-            @"weight_data.bin" : data_blob,
-            @"weight_scale.bin" : scale_blob,
-          },
-          @"ANE", @"ANE model");
-      directory_ = [load_result.staging_directory copy];
-      cache_lock_entry_ = [load_result.cache_lock_entry copy];
-      model_ = [model retain];
-
-      input_surface_ = make_surface(static_cast<size_t>(input_dim_) *
-                                    sequence_length_ * sizeof(_Float16));
-      output_surface_ = make_surface(static_cast<size_t>(output_dim_) *
-                                     sequence_length_ * sizeof(_Float16));
-      if (!input_surface_ || !output_surface_) {
-        throw std::runtime_error("ANE IOSurface allocation failed.");
-      }
-      input_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-          surface_class, @selector(objectWithIOSurface:),
-          input_surface_) retain];
-      output_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-          surface_class, @selector(objectWithIOSurface:),
-          output_surface_) retain];
-
-      auto &mlx_device = metal::device(Device::gpu);
-      id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
-          mlx_device.mtl_device()));
-      event_ = [device newSharedEvent];
-      input_buffer_ = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-          device, @selector(newBufferWithIOSurface:), input_surface_);
-      output_buffer_ = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-          device, @selector(newBufferWithIOSurface:), output_surface_);
-      if (!event_ || !input_buffer_ || !output_buffer_) {
-        throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
-      }
-
-      request_ =
-          [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
-              request_class,
-              @selector(requestWithInputs:inputIndices:outputs:outputIndices:
-                        weightsBuffer:perfStats:procedureIndex:),
-              @[ input_object_ ], @[ @0 ], @[ output_object_ ], @[ @0 ], nil,
-              nil, @0) retain];
-      if (!request_) {
-        throw std::runtime_error("ANE request creation failed.");
-      }
+    } catch (...) {
+      cleanup();
+      throw;
     }
   }
 
@@ -896,196 +1182,426 @@ public:
        const float *down_weight, int hidden_dim, int output_dim, int input_dim,
        int sequence_length, int ane_instance)
       : input_dim_(input_dim), output_dim_(output_dim),
-        sequence_length_(sequence_length) {
-    @autoreleasepool {
-      load_ane_framework();
-      execution_options_ = [ane_execution_options(ane_instance) copy];
-      auto gate = fp16_rows(gate_weight, hidden_dim, input_dim);
-      auto up = fp16_rows(up_weight, hidden_dim, input_dim);
-      auto down = fp16_rows(down_weight, output_dim, hidden_dim);
-      weight_bytes_ =
-          (gate.size() + up.size() + down.size()) * sizeof(_Float16);
-      NSMutableData *weight_blob = [NSMutableData dataWithLength:64];
-      const uint64_t gate_offset = append_blob_chunk(
-          weight_blob, gate.data(), gate.size() * sizeof(gate.front()), 1);
-      const uint64_t up_offset = append_blob_chunk(
-          weight_blob, up.data(), up.size() * sizeof(up.front()), 1);
-      const uint64_t down_offset = append_blob_chunk(
-          weight_blob, down.data(), down.size() * sizeof(down.front()), 1);
-      auto *weight_header = static_cast<uint32_t *>(weight_blob.mutableBytes);
-      weight_header[0] = 3;
-      weight_header[1] = 2;
-      NSData *mil = [fp16_swiglu_down_mil(
-                          input_dim, hidden_dim, output_dim, sequence_length,
-                          gate_offset, up_offset, down_offset)
-          dataUsingEncoding:NSUTF8StringEncoding];
-      NSDictionary *weights = @{
-        @"@model_path/weights/weight.bin" :
-            @{ @"offset" : @0, @"data" : weight_blob },
-      };
+        sequence_length_(sequence_length), ane_instance_(ane_instance) {
+    try {
+      @autoreleasepool {
+        load_ane_framework();
+        execution_options_ = [ane_execution_options(ane_instance) copy];
+        auto gate = fp16_rows(gate_weight, hidden_dim, input_dim);
+        auto up = fp16_rows(up_weight, hidden_dim, input_dim);
+        auto down = fp16_rows(down_weight, output_dim, hidden_dim);
+        weight_bytes_ =
+            (gate.size() + up.size() + down.size()) * sizeof(_Float16);
+        NSMutableData *weight_blob = [NSMutableData dataWithLength:64];
+        const uint64_t gate_offset = append_blob_chunk(
+            weight_blob, gate.data(), gate.size() * sizeof(gate.front()), 1);
+        const uint64_t up_offset = append_blob_chunk(
+            weight_blob, up.data(), up.size() * sizeof(up.front()), 1);
+        const uint64_t down_offset = append_blob_chunk(
+            weight_blob, down.data(), down.size() * sizeof(down.front()), 1);
+        auto *weight_header = static_cast<uint32_t *>(weight_blob.mutableBytes);
+        weight_header[0] = 3;
+        weight_header[1] = 2;
+        NSData *mil = [fp16_swiglu_down_mil(
+                            input_dim, hidden_dim, output_dim, sequence_length,
+                            gate_offset, up_offset, down_offset)
+            dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *weights = @{
+          @"@model_path/weights/weight.bin" :
+              @{ @"offset" : @0, @"data" : weight_blob },
+        };
 
-      Class descriptor_class =
-          NSClassFromString(@"_ANEInMemoryModelDescriptor");
-      Class model_class = NSClassFromString(@"_ANEInMemoryModel");
-      Class request_class = NSClassFromString(@"_ANERequest");
-      Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
-      if (!descriptor_class || !model_class || !request_class ||
-          !surface_class) {
-        throw std::runtime_error(
-            "Required private ANE classes are unavailable.");
+        Class descriptor_class =
+            NSClassFromString(@"_ANEInMemoryModelDescriptor");
+        Class model_class = NSClassFromString(@"_ANEInMemoryModel");
+        Class request_class = NSClassFromString(@"_ANERequest");
+        Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
+        if (!descriptor_class || !model_class || !request_class ||
+            !surface_class) {
+          throw std::runtime_error(
+              "Required private ANE classes are unavailable.");
+        }
+
+        id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+            descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
+            mil, weights, nil);
+        id model = ((id (*)(Class, SEL, id))objc_msgSend)(
+            model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
+        if (!model) {
+          throw std::runtime_error(
+              "Private ANE in-memory model creation failed.");
+        }
+
+        id identifier = ((id (*)(id, SEL))objc_msgSend)(
+            model, @selector(hexStringIdentifier));
+        AneLoadResult load_result = load_or_compile_ane_model(
+            model, identifier, ane_instance, execution_options_, mil, @{
+              @"weight.bin" : weight_blob,
+            },
+            @"ANE", @"ANE model");
+        directory_ = [load_result.staging_directory copy];
+        cache_lock_entry_ = [load_result.cache_lock_entry copy];
+
+        model_ = [model retain];
+
+        input_surface_ = make_ane_io_surface(
+            static_cast<size_t>(input_dim_), static_cast<size_t>(sequence_length_));
+        output_surface_ = make_ane_io_surface(
+            static_cast<size_t>(output_dim_), static_cast<size_t>(sequence_length_));
+        if (!input_surface_ || !output_surface_) {
+          throw std::runtime_error("ANE IOSurface allocation failed.");
+        }
+        IOSurfaceIncrementUseCount(input_surface_);
+        IOSurfaceIncrementUseCount(output_surface_);
+        input_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+            surface_class, @selector(objectWithIOSurface:),
+            input_surface_) retain];
+        output_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+            surface_class, @selector(objectWithIOSurface:),
+            output_surface_) retain];
+        if (!input_object_ || !output_object_) {
+          throw std::runtime_error("ANE IOSurfaceObject creation failed.");
+        }
+
+        auto &mlx_device = metal::device(Device::gpu);
+        id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
+            mlx_device.mtl_device()));
+        event_ = [device newSharedEvent];
+        event_done_ = [device newSharedEvent];
+        input_buffer_ = wrap_iosurface_public(device, input_surface_);
+        output_buffer_ = wrap_iosurface_public(device, output_surface_);
+        if (!event_ || !event_done_ || !input_buffer_ || !output_buffer_) {
+          throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
+        }
+        client_ = [((id (*)(Class, SEL))objc_msgSend)(
+            NSClassFromString(@"_ANEClient"), @selector(sharedConnection)) retain];
+        raw_model_ = [model_ respondsToSelector:@selector(model)]
+                         ? [((id (*)(id, SEL))objc_msgSend)(model_, @selector(model)) retain]
+                         : nil;
+        ios_ev_g2a_ = bridge_mtl_shared_event(event_, &ev_handle_g2a_);
+        ios_ev_a2g_ = bridge_mtl_shared_event(event_done_, &ev_handle_a2g_);
+
+        input_indices_ = [@[ @0 ] retain];
+        output_indices_ = [@[ @0 ] retain];
+        if (!input_object_ || !output_object_) {
+          throw std::runtime_error("ANE IOSurfaceObject creation failed.");
+        }
+        request_ =
+            [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+                request_class,
+                @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                          weightsBuffer:perfStats:procedureIndex:),
+                @[ input_object_ ], input_indices_, @[ output_object_ ],
+                output_indices_, nil, nil, @0) retain];
+        if (!request_) {
+          throw std::runtime_error("ANE request creation failed.");
+        }
+        // Pre-map DMA surfaces with cacheInference:YES bounded to <= 8/24 slots.
+        try_map_iosurfaces_locked();
       }
-
-      id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
-          descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
-          mil, weights, nil);
-      id model = ((id (*)(Class, SEL, id))objc_msgSend)(
-          model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
-      if (!model) {
-        throw std::runtime_error(
-            "Private ANE in-memory model creation failed.");
-      }
-
-      id identifier = ((id (*)(id, SEL))objc_msgSend)(
-          model, @selector(hexStringIdentifier));
-      AneLoadResult load_result = load_or_compile_ane_model(
-          model, identifier, ane_instance, @{}, mil, @{
-            @"weight.bin" : weight_blob,
-          },
-          @"ANE", @"ANE model");
-      directory_ = [load_result.staging_directory copy];
-      cache_lock_entry_ = [load_result.cache_lock_entry copy];
-
-      model_ = [model retain];
-
-      input_surface_ = make_surface(static_cast<size_t>(input_dim_) *
-                                    sequence_length_ * sizeof(_Float16));
-      output_surface_ = make_surface(static_cast<size_t>(output_dim_) *
-                                     sequence_length_ * sizeof(_Float16));
-      if (!input_surface_ || !output_surface_) {
-        throw std::runtime_error("ANE IOSurface allocation failed.");
-      }
-      input_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-          surface_class, @selector(objectWithIOSurface:),
-          input_surface_) retain];
-      output_object_ = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
-          surface_class, @selector(objectWithIOSurface:),
-          output_surface_) retain];
-
-      auto &mlx_device = metal::device(Device::gpu);
-      id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
-          mlx_device.mtl_device()));
-      event_ = [device newSharedEvent];
-      input_buffer_ = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-          device, @selector(newBufferWithIOSurface:), input_surface_);
-      output_buffer_ = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(
-          device, @selector(newBufferWithIOSurface:), output_surface_);
-      if (!event_ || !input_buffer_ || !output_buffer_) {
-        throw std::runtime_error("Metal could not wrap the ANE IOSurfaces.");
-      }
-
-      request_ =
-          [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
-              request_class,
-              @selector(requestWithInputs:inputIndices:outputs:outputIndices:
-                        weightsBuffer:perfStats:procedureIndex:),
-              @[ input_object_ ], @[ @0 ], @[ output_object_ ], @[ @0 ], nil,
-              nil, @0) retain];
-      if (!request_) {
-        throw std::runtime_error("ANE request creation failed.");
-      }
+    } catch (...) {
+      cleanup();
+      throw;
     }
   }
 
   Impl(std::shared_ptr<SharedAneProgram> program, int input_dim, int output_dim,
        int sequence_length, int procedure_index)
       : input_dim_(input_dim), output_dim_(output_dim),
-        sequence_length_(sequence_length), shared_program_(std::move(program)) {
+        sequence_length_(sequence_length),
+        ane_instance_(program ? program->ane_instance_ : 0),
+        shared_program_(std::move(program)) {
+    try {
+      if (!shared_program_) {
+        throw std::invalid_argument("SharedAneProgram must not be null.");
+      }
+      @autoreleasepool {
+        model_ = [shared_program_->model_ retain];
+        execution_options_ = [shared_program_->execution_options_ copy];
+        Class request_class = NSClassFromString(@"_ANERequest");
+        if (!request_class) {
+          throw std::runtime_error("Required private _ANERequest class is unavailable.");
+        }
+
+        const auto &input = shared_program_->io_surface(
+            false, static_cast<size_t>(input_dim_) * sequence_length_ *
+                       sizeof(_Float16));
+        const auto &output = shared_program_->io_surface(
+            true, static_cast<size_t>(output_dim_) * sequence_length_ *
+                      sizeof(_Float16));
+        if (!input.object || !output.object) {
+          throw std::runtime_error("ANE shared IOSurfaceObject is null.");
+        }
+
+        auto &mlx_device = metal::device(Device::gpu);
+        id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
+            mlx_device.mtl_device()));
+        event_ = [device newSharedEvent];
+        event_done_ = [device newSharedEvent];
+        if (!event_ || !event_done_) {
+          throw std::runtime_error("Metal could not create the ANE event.");
+        }
+        client_ = [((id (*)(Class, SEL))objc_msgSend)(
+            NSClassFromString(@"_ANEClient"), @selector(sharedConnection)) retain];
+        ios_ev_g2a_ = bridge_mtl_shared_event(event_, &ev_handle_g2a_);
+        ios_ev_a2g_ = bridge_mtl_shared_event(event_done_, &ev_handle_a2g_);
+
+        id ane_model =
+            ((id (*)(id, SEL))objc_msgSend)(model_, @selector(model));
+        raw_model_ = [ane_model retain];
+        NSIndexSet *input_index_set =
+            ((id (*)(id, SEL, unsigned int))objc_msgSend)(
+                ane_model, @selector(inputSymbolIndicesForProcedureIndex:),
+                procedure_index);
+        NSIndexSet *output_index_set =
+            ((id (*)(id, SEL, unsigned int))objc_msgSend)(
+                ane_model, @selector(outputSymbolIndicesForProcedureIndex:),
+                procedure_index);
+        if (input_index_set.count != 1 || output_index_set.count != 1) {
+          throw std::runtime_error("ANE procedure has unexpected I/O symbols.");
+        }
+        input_symbol_index_ = static_cast<uint32_t>(input_index_set.firstIndex);
+        output_symbol_index_ = static_cast<uint32_t>(output_index_set.firstIndex);
+        input_indices_ = [@[ @(input_symbol_index_) ] retain];
+        output_indices_ = [@[ @(output_symbol_index_) ] retain];
+        if (!input.object || !output.object) {
+          throw std::runtime_error("ANE shared IOSurfaceObject is null.");
+        }
+        request_ =
+            [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+                request_class,
+                @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                          weightsBuffer:perfStats:procedureIndex:),
+                @[ input.object ], input_indices_, @[ output.object ],
+                output_indices_, nil, nil, @(procedure_index)) retain];
+        if (!request_) {
+          throw std::runtime_error("ANE procedure request creation failed.");
+        }
+        // Take the shared references last so a failed constructor leaves the
+        // program's pool counts unchanged.
+        CFRetain(input.surface);
+        CFRetain(output.surface);
+        IOSurfaceIncrementUseCount(input.surface);
+        IOSurfaceIncrementUseCount(output.surface);
+        input_surface_ = input.surface;
+        output_surface_ = output.surface;
+        input_object_ = [input.object retain];
+        output_object_ = [output.object retain];
+        input_buffer_ = [input.buffer retain];
+        output_buffer_ = [output.buffer retain];
+        procedure_index_ = procedure_index;
+        try_map_iosurfaces_locked();
+      }
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void try_map_iosurfaces_locked() {
+    if (iosurfaces_mapped_ || !client_ || !raw_model_ || !request_) {
+      return;
+    }
+    SEL map_sel =
+        @selector(mapIOSurfacesWithModel:request:cacheInference:error:);
+    if (![client_ respondsToSelector:map_sel]) {
+      return;
+    }
+    auto &st = ane_sync_state();
+    uint32_t prev = st.mapped_dma_slots.load(std::memory_order_relaxed);
+    while (prev < kMaxMappedDmaSlots) {
+      if (st.mapped_dma_slots.compare_exchange_weak(
+              prev, prev + 1u, std::memory_order_acq_rel)) {
+        NSError *me = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, id, id, BOOL, NSError **))objc_msgSend)(
+            client_, map_sel, raw_model_, request_, YES, &me);
+        if (ok) {
+          iosurfaces_mapped_ = true;
+        } else {
+          st.mapped_dma_slots.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        return;
+      }
+    }
+  }
+
+  bool uses_shared_events() const {
+    return use_shared_events_.load(std::memory_order_acquire);
+  }
+
+  void set_shared_events_enabled(bool enabled) {
+    use_shared_events_.store(enabled, std::memory_order_release);
+  }
+
+  bool drain_dma(uint64_t timeout_ms) {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    const bool settled = completion_cv_.wait_for(
+        lock, std::chrono::milliseconds(timeout_ms),
+        [this] { return completed_ >= submitted_; });
+    if (!settled) {
+      quarantined_.store(true, std::memory_order_release);
+      if (completion_error_.empty()) {
+        completion_error_ = "ANE DMA drain timed out; quarantining resources";
+      }
+    }
+    return settled;
+  }
+
+  bool bind_shared_input_from(const AneLinearModel::Impl &source) {
+    if (&source == this) {
+      return true;
+    }
+    std::scoped_lock lock(state_mutex_, source.state_mutex_);
+    if (!source.input_surface_ || !source.input_object_ ||
+        !source.input_buffer_ || !output_object_ ||
+        source.input_dim_ != input_dim_ ||
+        source.sequence_length_ != sequence_length_) {
+      return false;
+    }
+    if (submitted_ != completed_ ||
+        quarantined_.load(std::memory_order_acquire) ||
+        source.quarantined_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    // Build the replacement _ANERequest BEFORE unmapping or releasing our
+    // existing input IOSurface/object/buffer so a nil request fails cleanly
+    // without leaving request_ referencing a released input_object_.
+    Class request_class = NSClassFromString(@"_ANERequest");
+    if (!request_class || !source.input_object_ || !output_object_) {
+      return false;
+    }
+    NSArray *in_idxs = input_indices_ ? input_indices_ : @[ @(input_symbol_index_) ];
+    NSArray *out_idxs = output_indices_ ? output_indices_ : @[ @(output_symbol_index_) ];
+    id new_req =
+        [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+            request_class,
+            @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                      weightsBuffer:perfStats:procedureIndex:),
+            @[ source.input_object_ ], in_idxs, @[ output_object_ ], out_idxs,
+            nil, nil, @(procedure_index_)) retain];
+    if (!new_req) {
+      return false;
+    }
+    if (iosurfaces_mapped_ && client_ && raw_model_ && request_) {
+      SEL unmap_sel = @selector(unmapIOSurfacesWithModel:request:);
+      if ([client_ respondsToSelector:unmap_sel]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(
+            client_, unmap_sel, raw_model_, request_);
+      }
+      ane_sync_state().mapped_dma_slots.fetch_sub(1u, std::memory_order_acq_rel);
+      iosurfaces_mapped_ = false;
+    }
+    if (input_surface_) {
+      IOSurfaceDecrementUseCount(input_surface_);
+      CFRelease(input_surface_);
+    }
+    [input_object_ release];
+    [input_buffer_ release];
+    CFRetain(source.input_surface_);
+    IOSurfaceIncrementUseCount(source.input_surface_);
+    input_surface_ = source.input_surface_;
+    input_object_ = [source.input_object_ retain];
+    input_buffer_ = [source.input_buffer_ retain];
+    [request_ release];
+    request_ = new_req;
+    try_map_iosurfaces_locked();
+    return true;
+  }
+
+  void cleanup() noexcept {
     @autoreleasepool {
-      model_ = [shared_program_->model_ retain];
-      execution_options_ = [shared_program_->execution_options_ copy];
-      Class request_class = NSClassFromString(@"_ANERequest");
-
-      const auto &input = shared_program_->io_surface(
-          false, static_cast<size_t>(input_dim_) * sequence_length_ *
-                     sizeof(_Float16));
-      const auto &output = shared_program_->io_surface(
-          true, static_cast<size_t>(output_dim_) * sequence_length_ *
-                    sizeof(_Float16));
-
-      auto &mlx_device = metal::device(Device::gpu);
-      id<MTLDevice> device = (__bridge id<MTLDevice>)(static_cast<void *>(
-          mlx_device.mtl_device()));
-      event_ = [device newSharedEvent];
-      if (!event_) {
-        throw std::runtime_error("Metal could not create the ANE event.");
+      if (iosurfaces_mapped_ && client_ && raw_model_ && request_) {
+        SEL unmap_sel = @selector(unmapIOSurfacesWithModel:request:);
+        if ([client_ respondsToSelector:unmap_sel]) {
+          ((void (*)(id, SEL, id, id))objc_msgSend)(
+              client_, unmap_sel, raw_model_, request_);
+        }
+        ane_sync_state().mapped_dma_slots.fetch_sub(1u,
+                                                    std::memory_order_acq_rel);
+        iosurfaces_mapped_ = false;
       }
-
-      id ane_model =
-          ((id (*)(id, SEL))objc_msgSend)(model_, @selector(model));
-      NSIndexSet *input_index_set =
-          ((id (*)(id, SEL, unsigned int))objc_msgSend)(
-              ane_model, @selector(inputSymbolIndicesForProcedureIndex:),
-              procedure_index);
-      NSIndexSet *output_index_set =
-          ((id (*)(id, SEL, unsigned int))objc_msgSend)(
-              ane_model, @selector(outputSymbolIndicesForProcedureIndex:),
-              procedure_index);
-      if (input_index_set.count != 1 || output_index_set.count != 1) {
-        throw std::runtime_error("ANE procedure has unexpected I/O symbols.");
+      {
+        std::lock_guard<std::mutex> compile_lock(aned_compile_mutex());
+        if (model_ && !shared_program_) {
+          NSError *error = nil;
+          ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
+              model_, @selector(unloadWithQoS:error:), 21, &error);
+        }
+        remove_ane_staging_directory(directory_, cache_lock_entry_);
       }
-      NSArray *input_indices = @[ @(input_index_set.firstIndex) ];
-      NSArray *output_indices = @[ @(output_index_set.firstIndex) ];
-      request_ =
-          [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
-              request_class,
-              @selector(requestWithInputs:inputIndices:outputs:outputIndices:
-                        weightsBuffer:perfStats:procedureIndex:),
-              @[ input.object ], input_indices, @[ output.object ],
-              output_indices, nil, nil, @(procedure_index)) retain];
-      if (!request_) {
-        throw std::runtime_error("ANE procedure request creation failed.");
+      [cached_hw_req_ release];
+      cached_hw_req_ = nil;
+      [retained_cb_ release];
+      retained_cb_ = nil;
+      [request_ release];
+      request_ = nil;
+      [input_indices_ release];
+      input_indices_ = nil;
+      [output_indices_ release];
+      output_indices_ = nil;
+      [execution_options_ release];
+      execution_options_ = nil;
+      [ios_ev_g2a_ release];
+      ios_ev_g2a_ = nil;
+      [ios_ev_a2g_ release];
+      ios_ev_a2g_ = nil;
+      [ev_handle_g2a_ release];
+      ev_handle_g2a_ = nil;
+      [ev_handle_a2g_ release];
+      ev_handle_a2g_ = nil;
+      [event_ release];
+      event_ = nil;
+      [event_done_ release];
+      event_done_ = nil;
+      [raw_model_ release];
+      raw_model_ = nil;
+      [client_ release];
+      client_ = nil;
+      [input_buffer_ release];
+      input_buffer_ = nil;
+      [output_buffer_ release];
+      output_buffer_ = nil;
+      [input_object_ release];
+      input_object_ = nil;
+      [output_object_ release];
+      output_object_ = nil;
+      if (input_surface_) {
+        IOSurfaceDecrementUseCount(input_surface_);
+        CFRelease(input_surface_);
+        input_surface_ = nullptr;
       }
-      // Take the shared references last so a failed constructor leaves the
-      // program's pool counts unchanged.
-      CFRetain(input.surface);
-      CFRetain(output.surface);
-      input_surface_ = input.surface;
-      output_surface_ = output.surface;
-      input_object_ = [input.object retain];
-      output_object_ = [output.object retain];
-      input_buffer_ = [input.buffer retain];
-      output_buffer_ = [output.buffer retain];
+      if (output_surface_) {
+        IOSurfaceDecrementUseCount(output_surface_);
+        CFRelease(output_surface_);
+        output_surface_ = nullptr;
+      }
+      [model_ release];
+      model_ = nil;
+      [directory_ release];
+      directory_ = nil;
+      [cache_lock_entry_ release];
+      cache_lock_entry_ = nil;
     }
   }
 
   ~Impl() {
-    @autoreleasepool {
-      {
-        std::unique_lock<std::mutex> lock(state_mutex_);
-        completion_cv_.wait_for(lock, std::chrono::seconds(10),
-                                [this] { return completed_ >= submitted_; });
+    bool settled = false;
+    {
+      std::unique_lock<std::mutex> lock(state_mutex_);
+      settled = completion_cv_.wait_for(
+          lock, std::chrono::seconds(10),
+          [this] { return completed_ >= submitted_; });
+      if (!settled) {
+        quarantined_.store(true, std::memory_order_release);
       }
-      if (model_ && !shared_program_) {
-        NSError *error = nil;
-        ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
-            model_, @selector(unloadWithQoS:error:), 21, &error);
-      }
-      remove_ane_staging_directory(directory_, cache_lock_entry_);
-      [request_ release];
-      [execution_options_ release];
-      [event_ release];
-      [input_buffer_ release];
-      [output_buffer_ release];
-      [input_object_ release];
-      [output_object_ release];
-      if (input_surface_)
-        CFRelease(input_surface_);
-      if (output_surface_)
-        CFRelease(output_surface_);
-      [model_ release];
-      [directory_ release];
-      [cache_lock_entry_ release];
     }
+    if (!settled || quarantined_.load(std::memory_order_acquire)) {
+      // NEVER unloadWithQoS: or CFRelease IOSurfaces while aned/FW DMA may
+      // still be active (prevents macOS 26/27 DMA UAF / kernel panic).
+      NSLog(@"oMLX: quarantining ANE model resources after DMA timeout");
+      return;
+    }
+    cleanup();
   }
 
   bool has_error() {
@@ -1095,6 +1611,10 @@ public:
 
   AneLinearModel::Ticket begin(MTL::CommandBuffer *command_buffer) {
     std::unique_lock<std::mutex> lock(state_mutex_);
+    if (quarantined_.load(std::memory_order_acquire)) {
+      throw std::runtime_error(
+          "ANE model resources are quarantined after DMA timeout");
+    }
     if (!completion_error_.empty()) {
       throw std::runtime_error("Prior ANE evaluation failed: " +
                                completion_error_);
@@ -1107,6 +1627,7 @@ public:
       const bool settled = completion_cv_.wait_for(
           lock, kAneWaitTimeout, [this] { return completed_ >= submitted_; });
       if (!settled) {
+        quarantined_.store(true, std::memory_order_release);
         if (completion_error_.empty()) {
           completion_error_ = "a prior ANE evaluation never completed";
         }
@@ -1132,6 +1653,130 @@ public:
   }
 
   void evaluate_and_signal(AneLinearModel::Ticket ticket) {
+    const auto hw_cfg = ane_get_hw_sync_config();
+    const bool try_shared_events =
+        use_shared_events_.load(std::memory_order_acquire) && ios_ev_g2a_ &&
+        ios_ev_a2g_ && client_ && raw_model_ && input_object_ &&
+        output_object_ &&
+        [client_ respondsToSelector:@selector(doEvaluateDirectWithModel:options:request:qos:error:)];
+    auto dispatch_direct_or_qos = [&](id req, NSDictionary *opts,
+                                      NSError **err_out) -> BOOL {
+      if (client_ && raw_model_ &&
+          [client_ respondsToSelector:@selector(doEvaluateDirectWithModel:options:request:qos:error:)]) {
+        return ((BOOL (*)(id, SEL, id, id, id, unsigned int,
+                          NSError **))objc_msgSend)(
+            client_,
+            @selector(doEvaluateDirectWithModel:options:request:qos:error:),
+            raw_model_, opts, req, 21, err_out);
+      }
+      return ((BOOL (*)(id, SEL, unsigned int, id, id,
+                        NSError **))objc_msgSend)(
+          model_, @selector(evaluateWithQoS:options:request:error:), 21, opts,
+          req, err_out);
+    };
+
+    if (try_shared_events) {
+      Class cls_req = NSClassFromString(@"_ANERequest");
+      Class cls_se = NSClassFromString(@"_ANESharedEvents");
+      Class cls_wev = NSClassFromString(@"_ANESharedWaitEvent");
+      Class cls_sev = NSClassFromString(@"_ANESharedSignalEvent");
+      if (cls_req && cls_se && cls_wev && cls_sev) {
+        NSArray *in_idxs =
+            input_indices_ ? input_indices_ : @[ @(input_symbol_index_) ];
+        NSArray *out_idxs =
+            output_indices_ ? output_indices_ : @[ @(output_symbol_index_) ];
+        id wait_ev = ((id (*)(Class, SEL, uint64_t, id, uint64_t))objc_msgSend)(
+            cls_wev, @selector(waitEventWithValue:sharedEvent:eventType:),
+            ticket.ready, ios_ev_g2a_, 0ULL);
+        id sig_ev =
+            ((id (*)(Class, SEL, uint64_t, uint32_t, uint64_t, id))objc_msgSend)(
+                cls_sev,
+                @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:),
+                ticket.done, output_symbol_index_, 0ULL, ios_ev_a2g_);
+        id se = nil;
+        if (sig_ev != nil && wait_ev != nil) {
+          se = ((id (*)(Class, SEL, id, id))objc_msgSend)(
+              cls_se, @selector(sharedEventsWithSignalEvents:waitEvents:),
+              @[ sig_ev ], @[ wait_ev ]);
+        }
+        id req_hw = nil;
+        if (se != nil && input_object_ != nil && output_object_ != nil) {
+          req_hw = ((id (*)(Class, SEL, id, id, id, id, id, id, id, id,
+                            id))objc_msgSend)(
+              cls_req,
+              @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                        weightsBuffer:perfStats:procedureIndex:sharedEvents:
+                        transactionHandle:),
+              @[ input_object_ ], in_idxs, @[ output_object_ ], out_idxs, nil,
+              nil, @(procedure_index_), se, @(ticket.done));
+        }
+        if (req_hw) {
+          // Mandatory retained completionHandler (macOS 26.6.2+ EXC_BAD_ACCESS
+          // at 0x10 inside _ANEProgramForEvaluation when omitted!).
+          {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!retained_cb_) {
+              retained_cb_ = [^(BOOL ok_cb, NSError *err_cb) {
+                (void)ok_cb;
+                (void)err_cb;
+              } copy];
+            }
+            [cached_hw_req_ release];
+            cached_hw_req_ = [req_hw retain];
+          }
+          ((void (*)(id, SEL, id))objc_msgSend)(
+              req_hw, @selector(setCompletionHandler:), retained_cb_);
+          NSDictionary *hw_opts =
+              ane_merge_hw_sync_options(execution_options_, true);
+          NSError *hw_err = nil;
+          BOOL ok = NO;
+          if (shared_program_) {
+            std::lock_guard<std::mutex> program_lock(
+                shared_program_->evaluation_mutex_);
+            ok = dispatch_direct_or_qos(req_hw, hw_opts, &hw_err);
+          } else {
+            ok = dispatch_direct_or_qos(req_hw, hw_opts, &hw_err);
+          }
+          if (ok) {
+            const auto deadline =
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(hw_cfg.watchdog_timeout_ms);
+            while ([event_done_ signaledValue] < ticket.done) {
+              if (std::chrono::steady_clock::now() >= deadline) {
+                // Quarantine hung HW shared-event resources and disable
+                // shared-events WITHOUT latching completion_error_ so
+                // subsequent begin() calls fall back cleanly to CPU-wait!
+                quarantined_.store(true, std::memory_order_release);
+                use_shared_events_.store(false, std::memory_order_release);
+                NSLog(@"oMLX: ANE shared-event wait hit %u ms watchdog; "
+                      @"quarantining slot resources and falling back to "
+                      @"CPU-wait path",
+                      hw_cfg.watchdog_timeout_ms);
+                {
+                  std::lock_guard<std::mutex> lock(state_mutex_);
+                  ++completed_;
+                }
+                [event_ setSignaledValue:ticket.done];
+                completion_cv_.notify_all();
+                return;
+              }
+              std::this_thread::yield();
+            }
+            {
+              std::lock_guard<std::mutex> lock(state_mutex_);
+              ++completed_;
+            }
+            [event_ setSignaledValue:ticket.done];
+            completion_cv_.notify_all();
+            return;
+          }
+          // Fall back automatically to CPU-wait path on HW sync rejection.
+          use_shared_events_.store(false, std::memory_order_release);
+        }
+      }
+    }
+
+    // CPU-wait fallback path (uses doEvaluateDirectWithModel: when available).
     const auto deadline = std::chrono::steady_clock::now() + kAneWaitTimeout;
     while ([event_ signaledValue] < ticket.ready) {
       if (std::chrono::steady_clock::now() >= deadline) {
@@ -1153,15 +1798,9 @@ public:
     if (shared_program_) {
       std::lock_guard<std::mutex> program_lock(
           shared_program_->evaluation_mutex_);
-      ok = ((BOOL (*)(id, SEL, unsigned int, id, id,
-                      NSError **))objc_msgSend)(
-          model_, @selector(evaluateWithQoS:options:request:error:), 21,
-          execution_options_, request_, &error);
+      ok = dispatch_direct_or_qos(request_, execution_options_, &error);
     } else {
-      ok = ((BOOL (*)(id, SEL, unsigned int, id, id,
-                      NSError **))objc_msgSend)(
-          model_, @selector(evaluateWithQoS:options:request:error:), 21,
-          execution_options_, request_, &error);
+      ok = dispatch_direct_or_qos(request_, execution_options_, &error);
     }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1173,6 +1812,9 @@ public:
     // A CPU-side MTLSharedEvent signal wakes the independent merge command
     // buffer without imposing ANE's private request-wide shared-event fence,
     // which serializes concurrent GPU work on current macOS drivers.
+    if (event_done_) {
+      [event_done_ setSignaledValue:ticket.done];
+    }
     [event_ setSignaledValue:ticket.done];
     completion_cv_.notify_all();
   }
@@ -1249,9 +1891,15 @@ public:
   int input_dim_;
   int output_dim_;
   int sequence_length_;
+  int ane_instance_ = 0;
+  int procedure_index_ = 0;
+  uint32_t input_symbol_index_ = 0u;
+  uint32_t output_symbol_index_ = 0u;
   // Program weight payload for this procedure, wired by the ANE driver.
   size_t weight_bytes_ = 0;
   id model_ = nil;
+  id raw_model_ = nil;
+  id client_ = nil;
   NSString *directory_ = nil;
   NSString *cache_lock_entry_ = nil;
   IOSurfaceRef input_surface_ = nullptr;
@@ -1261,24 +1909,92 @@ public:
   id<MTLBuffer> input_buffer_ = nil;
   id<MTLBuffer> output_buffer_ = nil;
   id<MTLSharedEvent> event_ = nil;
+  id<MTLSharedEvent> event_done_ = nil;
+  id ios_ev_g2a_ = nil;
+  id ios_ev_a2g_ = nil;
+  MTLSharedEventHandle *ev_handle_g2a_ = nil;
+  MTLSharedEventHandle *ev_handle_a2g_ = nil;
+  NSArray *input_indices_ = nil;
+  NSArray *output_indices_ = nil;
   id request_ = nil;
+  id cached_hw_req_ = nil;
+  void (^retained_cb_)(BOOL, NSError *) = nil;
   NSDictionary *execution_options_ = nil;
+  bool iosurfaces_mapped_ = false;
+  std::atomic<bool> use_shared_events_{false}; // Opt-in until W0-6 P3 silicon gate passes
+  std::atomic<bool> quarantined_{false};
   uint64_t next_event_value_ = 1;
   uint64_t submitted_ = 0;
   uint64_t completed_ = 0;
   std::string completion_error_;
-  std::mutex state_mutex_;
+  mutable std::mutex state_mutex_;
   std::condition_variable completion_cv_;
   std::shared_ptr<SharedAneProgram> shared_program_;
 };
 
+namespace {
+
+struct AneModelSyncEntry {
+  void *impl_ptr = nullptr;
+  bool (*bind_fn)(void *dst_impl, const void *src_impl) = nullptr;
+};
+
+std::mutex &ane_model_impl_registry_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::unordered_map<const AneLinearModel *, AneModelSyncEntry> &
+ane_model_impl_registry() {
+  static std::unordered_map<const AneLinearModel *, AneModelSyncEntry> reg;
+  return reg;
+}
+
+bool try_bind_shared_input_between(const std::shared_ptr<AneLinearModel> &dst,
+                                   const std::shared_ptr<AneLinearModel> &src) {
+  if (!dst || !src || dst == src) {
+    return false;
+  }
+  AneModelSyncEntry dst_entry{};
+  AneModelSyncEntry src_entry{};
+  {
+    std::lock_guard<std::mutex> lock(ane_model_impl_registry_mutex());
+    auto &reg = ane_model_impl_registry();
+    auto it_d = reg.find(dst.get());
+    auto it_s = reg.find(src.get());
+    if (it_d == reg.end() || it_s == reg.end()) {
+      return false;
+    }
+    dst_entry = it_d->second;
+    src_entry = it_s->second;
+  }
+  return (dst_entry.impl_ptr && src_entry.impl_ptr && dst_entry.bind_fn)
+             ? dst_entry.bind_fn(dst_entry.impl_ptr, src_entry.impl_ptr)
+             : false;
+}
+
+} // namespace
+
 AneLinearModel::AneLinearModel(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
-AneLinearModel::~AneLinearModel() = default;
+    : impl_(std::move(impl)) {
+  std::lock_guard<std::mutex> lock(ane_model_impl_registry_mutex());
+  ane_model_impl_registry()[this] = AneModelSyncEntry{
+      impl_.get(),
+      +[](void *dst_p, const void *src_p) -> bool {
+        return static_cast<Impl *>(dst_p)->bind_shared_input_from(
+            *static_cast<const Impl *>(src_p));
+      },
+  };
+}
+AneLinearModel::~AneLinearModel() {
+  std::lock_guard<std::mutex> lock(ane_model_impl_registry_mutex());
+  ane_model_impl_registry().erase(this);
+}
 bool AneLinearModel::has_error() { return impl_->has_error(); }
 int AneLinearModel::input_dim() const { return impl_->input_dim_; }
 int AneLinearModel::output_dim() const { return impl_->output_dim_; }
 int AneLinearModel::sequence_length() const { return impl_->sequence_length_; }
+int AneLinearModel::ane_instance() const { return impl_->ane_instance_; }
 size_t AneLinearModel::weight_bytes() const { return impl_->weight_bytes_; }
 MTL::Buffer *AneLinearModel::input_buffer() const {
   return reinterpret_cast<MTL::Buffer *>(impl_->input_buffer_);
@@ -1417,11 +2133,29 @@ bool ane_available() {
       id<MTLDevice> device =
           (__bridge id<MTLDevice>)(static_cast<void *>(d.mtl_device()));
       return descriptor && model && request &&
-             [device respondsToSelector:@selector(newBufferWithIOSurface:)];
+             ([device respondsToSelector:
+                          @selector(newBufferWithBytesNoCopy:length:options:deallocator:)] ||
+              [device respondsToSelector:@selector(newBufferWithIOSurface:)]);
     } catch (...) {
       return false;
     }
   }
+}
+
+void ane_set_hw_sync_config(const AneHwSyncConfig &config) {
+  auto &st = ane_sync_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  st.cfg = config;
+}
+
+AneHwSyncConfig ane_get_hw_sync_config() {
+  auto &st = ane_sync_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  return st.cfg;
+}
+
+uint32_t ane_mapped_dma_slots_in_use() {
+  return ane_sync_state().mapped_dma_slots.load(std::memory_order_relaxed);
 }
 
 void ane_profile_set_enabled(bool enabled) {
@@ -1459,17 +2193,24 @@ std::shared_ptr<AneLinearModel> ane_compile_linear(
   if (!ane_available()) {
     throw std::runtime_error("Private ANE runtime is unavailable.");
   }
-  if (weight.dtype() != float32 || weight.ndim() != 2 ||
-      !row_contiguous(weight)) {
+  if (weight.dtype() != float32 || weight.ndim() != 2) {
     throw std::invalid_argument(
         "ANE compile weight must be a contiguous rank-2 float32 MLX array.");
   }
   if (sequence_length <= 1 || weight.shape(0) <= 0 || weight.shape(1) <= 0) {
     throw std::invalid_argument("Invalid fixed shape for ANE linear model.");
   }
+  array weight_eval = weight;
+  weight_eval.eval();
+  if (weight_eval.ndim() != 2 || !row_contiguous(weight_eval) ||
+      weight_eval.data_size() < weight_eval.size()) {
+    throw std::invalid_argument(
+        "ANE compile weight must be a contiguous rank-2 float32 MLX array.");
+  }
   auto impl = std::make_unique<AneLinearModel::Impl>(
-      weight.data<float>(), static_cast<int>(weight.shape(0)),
-      static_cast<int>(weight.shape(1)), sequence_length, false, ane_instance);
+      weight_eval.data<float>(), static_cast<int>(weight_eval.shape(0)),
+      static_cast<int>(weight_eval.shape(1)), sequence_length, false,
+      ane_instance);
   return std::shared_ptr<AneLinearModel>(new AneLinearModel(std::move(impl)));
 }
 
@@ -1498,18 +2239,25 @@ AneLinearBankBuilder::~AneLinearBankBuilder() = default;
 
 void AneLinearBankBuilder::add(const array &weight) {
   if (weight.dtype() != float32 || weight.ndim() != 2 ||
-      !row_contiguous(weight) || weight.shape(0) <= 0 ||
-      weight.shape(1) <= 0) {
+      weight.shape(0) <= 0 || weight.shape(1) <= 0) {
+    throw std::invalid_argument(
+        "ANE bank weights must be contiguous rank-2 float32 MLX arrays.");
+  }
+  array weight_eval = weight;
+  weight_eval.eval();
+  if (weight_eval.ndim() != 2 || !row_contiguous(weight_eval) ||
+      weight_eval.data_size() < weight_eval.size()) {
     throw std::invalid_argument(
         "ANE bank weights must be contiguous rank-2 float32 MLX arrays.");
   }
   // Quantize to the INT8 program format now so the caller can drop the fp32
   // staging array immediately; the retained chunk is a quarter of its size.
   Impl::Chunk chunk{
-      quantize_rows(weight.data<float>(), static_cast<int>(weight.shape(0)),
-                    static_cast<int>(weight.shape(1))),
-      static_cast<int>(weight.shape(1)),
-      static_cast<int>(weight.shape(0)),
+      quantize_rows(weight_eval.data<float>(),
+                    static_cast<int>(weight_eval.shape(0)),
+                    static_cast<int>(weight_eval.shape(1))),
+      static_cast<int>(weight_eval.shape(1)),
+      static_cast<int>(weight_eval.shape(0)),
   };
   impl_->chunks.emplace_back(std::move(chunk));
 }
@@ -1582,7 +2330,8 @@ AneLinearBankBuilder::compile(int ane_instance, int start, int stop) {
         },
         @"ANE procedure bank", @"ANE procedure bank");
     auto program = std::make_shared<SharedAneProgram>(model, load_result,
-                                                      execution_options);
+                                                      execution_options,
+                                                      ane_instance);
     std::vector<std::shared_ptr<AneLinearModel>> result;
     result.reserve(span);
     for (int index = 0; index < span; ++index) {
@@ -1616,14 +2365,20 @@ ane_compile_fp16_linear(const array &weight, int sequence_length) {
   if (!ane_available()) {
     throw std::runtime_error("Private ANE runtime is unavailable.");
   }
-  if (weight.dtype() != float32 || weight.ndim() != 2 ||
-      !row_contiguous(weight) || sequence_length <= 1) {
+  if (weight.dtype() != float32 || weight.ndim() != 2 || sequence_length <= 1) {
+    throw std::invalid_argument(
+        "ANE fp16 weight must be a contiguous rank-2 float32 MLX array.");
+  }
+  array weight_eval = weight;
+  weight_eval.eval();
+  if (weight_eval.ndim() != 2 || !row_contiguous(weight_eval) ||
+      weight_eval.data_size() < weight_eval.size()) {
     throw std::invalid_argument(
         "ANE fp16 weight must be a contiguous rank-2 float32 MLX array.");
   }
   auto impl = std::make_unique<AneLinearModel::Impl>(
-      weight.data<float>(), static_cast<int>(weight.shape(0)),
-      static_cast<int>(weight.shape(1)), sequence_length, true);
+      weight_eval.data<float>(), static_cast<int>(weight_eval.shape(0)),
+      static_cast<int>(weight_eval.shape(1)), sequence_length, true);
   return std::shared_ptr<AneLinearModel>(new AneLinearModel(std::move(impl)));
 }
 
@@ -1703,35 +2458,45 @@ private:
 };
 
 array ane_planar(const array &x, const std::shared_ptr<AneLinearModel> &model) {
-  if (!model || x.ndim() != 2 || x.dtype() != float16 || !row_contiguous(x) ||
+  if (!model || x.ndim() != 2 || x.dtype() != float16 ||
       x.shape(0) != model->input_dim() || x.shape(1) != model->sequence_length() ||
       model->sequence_length() % 32) {
     throw std::invalid_argument("ANE planar I/O requires contiguous FP16 [channels, tile] input");
   }
   if (model->has_error()) throw std::runtime_error("ANE program has a prior execution failure");
   // A host wait inside eval_gpu cannot advance lazy producers on other streams.
-  // Serving already evaluates packing before submitting the GPU MLP suffix.
+  // Evaluate BEFORE checking row_contiguous / data_size so unscheduled MLX views are materialized!
   array input = x;
   input.eval();
-  // Keep transfers independent of the already-submitted GPU MLP suffix.
-  static const auto transfer_stream = new_thread_unsafe_stream(Device::gpu);
+  if (input.ndim() != 2 || !row_contiguous(input) || input.data_size() < input.size()) {
+    throw std::invalid_argument("ANE planar I/O requires contiguous FP16 [channels, tile] input");
+  }
+  // Keep transfers independent per physical ANE die (NP-12 :1717 fix).
+  const auto transfer_stream = ane_planar_transfer_stream(model->ane_instance());
   return array({model->output_dim(), model->sequence_length()}, float16,
       std::make_shared<AnePlanarPrimitive>(transfer_stream, model), {input});
 }
 
 std::shared_ptr<AneLinearModel> ane_compile_program(
     const std::string &mil_source, const array &weight_blob,
-    int input_dim, int output_dim, int sequence_length) {
+    int input_dim, int output_dim, int sequence_length, int ane_instance) {
   if (!ane_available()) throw std::runtime_error("Private ANE runtime is unavailable.");
   if (mil_source.empty() || weight_blob.dtype() != mlx::core::uint8 || weight_blob.ndim() != 1 ||
-      !row_contiguous(weight_blob) || weight_blob.size() < 128 ||
+      weight_blob.size() < 128 ||
       input_dim <= 0 || output_dim <= 0 || sequence_length < 2 ||
       sequence_length % 32) {
     throw std::invalid_argument("Invalid generated ANE program.");
   }
+  const int validated_instance = validated_ane_instance(ane_instance);
+  array blob_eval = weight_blob;
+  blob_eval.eval();
+  if (blob_eval.ndim() != 1 || !row_contiguous(blob_eval) || blob_eval.data_size() < blob_eval.size()) {
+    throw std::invalid_argument("Invalid generated ANE program: weight_blob must be contiguous.");
+  }
   @autoreleasepool {
+    NSDictionary *options = ane_execution_options(validated_instance);
     NSData *mil = [NSData dataWithBytes:mil_source.data() length:mil_source.size()];
-    NSData *blob = [NSData dataWithBytes:weight_blob.data<uint8_t>() length:weight_blob.size()];
+    NSData *blob = [NSData dataWithBytes:blob_eval.data<uint8_t>() length:blob_eval.size()];
     NSDictionary *weights = @{@"@model_path/weights/weight.bin" : @{@"offset" : @0, @"data" : blob}};
     Class descriptors = NSClassFromString(@"_ANEInMemoryModelDescriptor");
     Class models = NSClassFromString(@"_ANEInMemoryModel");
@@ -1741,16 +2506,430 @@ std::shared_ptr<AneLinearModel> ane_compile_program(
         models, @selector(inMemoryModelWithDescriptor:), descriptor);
     if (!model) throw std::runtime_error("Generated ANE program creation failed.");
     id identifier = ((id (*)(id, SEL))objc_msgSend)(model, @selector(hexStringIdentifier));
-    NSDictionary *options = ane_execution_options(0);
     AneLoadResult loaded = load_or_compile_ane_model(
-        model, identifier, 0, options, mil, @{@"weight.bin" : blob},
+        model, identifier, ane_instance, options, mil, @{@"weight.bin" : blob},
         @"K2 ANE program", @"K2 ANE program");
-    auto program = std::make_shared<SharedAneProgram>(model, loaded, options);
+    auto program = std::make_shared<SharedAneProgram>(model, loaded, options, ane_instance);
     auto impl = std::make_unique<AneLinearModel::Impl>(
         program, input_dim, output_dim, sequence_length, 0);
     impl->weight_bytes_ = weight_blob.size();
     return std::shared_ptr<AneLinearModel>(new AneLinearModel(std::move(impl)));
   }
+}
+
+namespace {
+
+size_t checked_fp16_shape_bytes(const std::vector<int> &shape) {
+  if (shape.empty()) {
+    throw std::invalid_argument("ANE tensor shape must be non-empty.");
+  }
+  size_t elems = 1;
+  for (int d : shape) {
+    if (d <= 0) {
+      throw std::invalid_argument("ANE tensor shape dimensions must be positive.");
+    }
+    const size_t ud = static_cast<size_t>(d);
+    if (elems > (std::numeric_limits<size_t>::max() / sizeof(_Float16)) / ud) {
+      throw std::overflow_error("ANE tensor byte size overflow.");
+    }
+    elems *= ud;
+  }
+  return elems * sizeof(_Float16);
+}
+
+} // namespace
+
+class AneMultiIOProgram::Impl {
+public:
+  struct State {
+    id model = nil;
+    NSString *directory = nil;
+    NSString *cache_lock_entry = nil;
+    NSDictionary *execution_options = nil;
+    id request = nil;
+    std::vector<IOSurfaceRef> input_surfaces;
+    std::vector<id> input_objects;
+    std::vector<IOSurfaceRef> output_surfaces;
+    std::vector<id> output_objects;
+    std::vector<std::vector<int>> input_shapes;
+    std::vector<size_t> input_bytes;
+    std::vector<std::vector<int>> output_shapes;
+    std::vector<size_t> output_bytes;
+    int ane_instance = 0;
+    size_t weight_bytes = 0;
+    std::mutex error_mutex;
+    std::string latched_error;
+
+    ~State() {
+      @autoreleasepool {
+        {
+          std::lock_guard<std::mutex> compile_lock(aned_compile_mutex());
+          if (model) {
+            NSError *err = nil;
+            if ([model respondsToSelector:@selector(unloadWithQoS:error:)]) {
+              ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
+                  model, @selector(unloadWithQoS:error:), 21, &err);
+            }
+          }
+          remove_ane_staging_directory(directory, cache_lock_entry);
+        }
+        [request release];
+        [execution_options release];
+        for (id obj : input_objects) [obj release];
+        for (id obj : output_objects) [obj release];
+        for (IOSurfaceRef s : input_surfaces) {
+          if (s) CFRelease(s);
+        }
+        for (IOSurfaceRef s : output_surfaces) {
+          if (s) CFRelease(s);
+        }
+        [model release];
+        [directory release];
+        [cache_lock_entry release];
+      }
+    }
+  };
+
+  Impl(const std::string &mil_source, const array &weight_blob,
+       const std::vector<std::vector<int>> &input_shapes,
+       const std::vector<std::vector<int>> &output_shapes, int ane_instance)
+      : state_(std::make_shared<State>()) {
+    @autoreleasepool {
+      load_ane_framework();
+      NSDictionary *options = ane_execution_options(ane_instance);
+      state_->ane_instance = ane_instance;
+      state_->execution_options = [options copy];
+      state_->input_shapes = input_shapes;
+      state_->output_shapes = output_shapes;
+      state_->input_bytes.reserve(input_shapes.size());
+      for (const auto &sh : input_shapes) {
+        state_->input_bytes.push_back(checked_fp16_shape_bytes(sh));
+      }
+      state_->output_bytes.reserve(output_shapes.size());
+      for (const auto &sh : output_shapes) {
+        state_->output_bytes.push_back(checked_fp16_shape_bytes(sh));
+      }
+
+      NSData *mil = [NSData dataWithBytes:mil_source.data()
+                                   length:mil_source.size()];
+      NSDictionary *weights = @{};
+      NSDictionary<NSString *, NSData *> *weight_files = @{};
+      if (weight_blob.size() > 0) {
+        if (weight_blob.size() < 128) {
+          throw std::invalid_argument(
+              "ANE multi-IO weight blob must be empty or at least 128 bytes.");
+        }
+        NSData *blob = [NSData dataWithBytes:weight_blob.data<uint8_t>()
+                                      length:weight_blob.size()];
+        weights = @{
+          @"@model_path/weights/weight.bin" : @{@"offset" : @0, @"data" : blob}
+        };
+        weight_files = @{@"weight.bin" : blob};
+        state_->weight_bytes = weight_blob.size();
+      }
+
+      Class descriptor_class =
+          NSClassFromString(@"_ANEInMemoryModelDescriptor");
+      Class model_class = NSClassFromString(@"_ANEInMemoryModel");
+      Class request_class = NSClassFromString(@"_ANERequest");
+      Class surface_class = NSClassFromString(@"_ANEIOSurfaceObject");
+      if (!descriptor_class || !model_class || !request_class ||
+          !surface_class) {
+        throw std::runtime_error(
+            "Required private ANE classes are unavailable.");
+      }
+
+      id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+          descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
+          mil, weights, nil);
+      id model = ((id (*)(Class, SEL, id))objc_msgSend)(
+          model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
+      if (!model) {
+        throw std::runtime_error(
+            "Private ANE multi-IO in-memory model creation failed.");
+      }
+      id identifier = ((id (*)(id, SEL))objc_msgSend)(
+          model, @selector(hexStringIdentifier));
+      AneLoadResult loaded = load_or_compile_ane_model(
+          model, identifier, ane_instance, state_->execution_options, mil,
+          weight_files, @"ANE multi-IO program", @"ANE multi-IO program");
+      state_->model = [model retain];
+      state_->directory = [loaded.staging_directory copy];
+      state_->cache_lock_entry = [loaded.cache_lock_entry copy];
+
+      NSMutableArray *in_objs =
+          [NSMutableArray arrayWithCapacity:state_->input_bytes.size()];
+      NSMutableArray *in_idxs =
+          [NSMutableArray arrayWithCapacity:state_->input_bytes.size()];
+      for (size_t i = 0; i < state_->input_bytes.size(); ++i) {
+        IOSurfaceRef s = make_surface(state_->input_bytes[i]);
+        if (!s) {
+          throw std::runtime_error("ANE multi-IO input IOSurface allocation failed.");
+        }
+        state_->input_surfaces.push_back(s);
+        id obj = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+            surface_class, @selector(objectWithIOSurface:), s) retain];
+        if (!obj) {
+          throw std::runtime_error("ANE multi-IO input surface wrapper failed.");
+        }
+        state_->input_objects.push_back(obj);
+        [in_objs addObject:obj];
+        [in_idxs addObject:@(i)];
+      }
+
+      NSMutableArray *out_objs =
+          [NSMutableArray arrayWithCapacity:state_->output_bytes.size()];
+      NSMutableArray *out_idxs =
+          [NSMutableArray arrayWithCapacity:state_->output_bytes.size()];
+      for (size_t i = 0; i < state_->output_bytes.size(); ++i) {
+        IOSurfaceRef s = make_surface(state_->output_bytes[i]);
+        if (!s) {
+          throw std::runtime_error("ANE multi-IO output IOSurface allocation failed.");
+        }
+        state_->output_surfaces.push_back(s);
+        id obj = [((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(
+            surface_class, @selector(objectWithIOSurface:), s) retain];
+        if (!obj) {
+          throw std::runtime_error("ANE multi-IO output surface wrapper failed.");
+        }
+        state_->output_objects.push_back(obj);
+        [out_objs addObject:obj];
+        [out_idxs addObject:@(i)];
+      }
+
+      state_->request =
+          [((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+              request_class,
+              @selector(requestWithInputs:inputIndices:outputs:outputIndices:
+                        weightsBuffer:perfStats:procedureIndex:),
+              in_objs, in_idxs, out_objs, out_idxs, nil, nil, @0) retain];
+      if (!state_->request) {
+        throw std::runtime_error("ANE multi-IO request creation failed.");
+      }
+    }
+  }
+
+  bool has_error() {
+    std::lock_guard<std::mutex> lock(state_->error_mutex);
+    return !state_->latched_error.empty();
+  }
+
+  std::vector<array> evaluate(const std::vector<array> &inputs) {
+    if (has_error()) {
+      std::lock_guard<std::mutex> lock(state_->error_mutex);
+      throw std::runtime_error("Prior ANE multi-IO evaluation failed: " +
+                               state_->latched_error);
+    }
+    if (inputs.size() != state_->input_shapes.size()) {
+      throw std::invalid_argument("ANE multi-IO input count mismatch.");
+    }
+    std::vector<std::vector<uint8_t>> host_inputs(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      array arr = inputs[i];
+      if (arr.dtype() != float16) {
+        throw std::invalid_argument(
+            "ANE multi-IO inputs must be row-contiguous float16 arrays.");
+      }
+      if (static_cast<size_t>(arr.ndim()) != state_->input_shapes[i].size()) {
+        throw std::invalid_argument("ANE multi-IO input rank mismatch.");
+      }
+      for (size_t d = 0; d < state_->input_shapes[i].size(); ++d) {
+        if (arr.shape(static_cast<int>(d)) != state_->input_shapes[i][d]) {
+          throw std::invalid_argument("ANE multi-IO input shape mismatch.");
+        }
+      }
+      arr.eval();
+      if (!row_contiguous(arr) || arr.data_size() < arr.size()) {
+        throw std::invalid_argument(
+            "ANE multi-IO inputs must be row-contiguous float16 arrays.");
+      }
+      const size_t nbytes = state_->input_bytes[i];
+      host_inputs[i].resize(nbytes);
+      std::memcpy(host_inputs[i].data(), arr.data<uint8_t>(), nbytes);
+    }
+
+    struct EvalResult {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      bool ok = false;
+      std::string error;
+      std::vector<std::vector<uint8_t>> outputs;
+    };
+    auto result = std::make_shared<EvalResult>();
+    auto in_copy = std::make_shared<std::vector<std::vector<uint8_t>>>(
+        std::move(host_inputs));
+    auto st = state_;
+    dispatch_queue_t die_q = ane_die_dispatch_queue(st->ane_instance);
+    auto finish_eval = [result]() {
+      {
+        std::lock_guard<std::mutex> lock(result->mu);
+        result->done = true;
+      }
+      result->cv.notify_one();
+    };
+
+    dispatch_async(die_q, ^{
+      @autoreleasepool {
+        {
+          std::lock_guard<std::mutex> lock(st->error_mutex);
+          if (!st->latched_error.empty()) {
+            result->ok = false;
+            result->error =
+                "Prior ANE multi-IO evaluation failed: " + st->latched_error;
+            finish_eval();
+            return;
+          }
+        }
+        bool lock_failed = false;
+        for (size_t i = 0; i < st->input_surfaces.size(); ++i) {
+          IOSurfaceRef s = st->input_surfaces[i];
+          if (IOSurfaceLock(s, 0, nullptr) != kIOReturnSuccess) {
+            lock_failed = true;
+            break;
+          }
+          void *base = IOSurfaceGetBaseAddress(s);
+          if (!base) {
+            IOSurfaceUnlock(s, 0, nullptr);
+            lock_failed = true;
+            break;
+          }
+          std::memcpy(base, (*in_copy)[i].data(), st->input_bytes[i]);
+          IOSurfaceUnlock(s, 0, nullptr);
+        }
+        if (lock_failed) {
+          result->ok = false;
+          result->error = "ANE multi-IO input IOSurfaceLock failed";
+          {
+            std::lock_guard<std::mutex> lock(st->error_mutex);
+            if (st->latched_error.empty()) {
+              st->latched_error = result->error;
+            }
+          }
+          finish_eval();
+          return;
+        }
+        NSError *err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, unsigned int, id, id,
+                             NSError **))objc_msgSend)(
+            st->model, @selector(evaluateWithQoS:options:request:error:), 21,
+            st->execution_options, st->request, &err);
+        if (!ok) {
+          result->ok = false;
+          result->error = error_text(@"ANE multi-IO evaluation failed", err);
+          std::lock_guard<std::mutex> lock(st->error_mutex);
+          if (st->latched_error.empty()) {
+            st->latched_error = result->error;
+          }
+        } else {
+          result->outputs.resize(st->output_surfaces.size());
+          bool read_failed = false;
+          for (size_t i = 0; i < st->output_surfaces.size(); ++i) {
+            IOSurfaceRef s = st->output_surfaces[i];
+            const size_t nbytes = st->output_bytes[i];
+            result->outputs[i].resize(nbytes);
+            if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+              read_failed = true;
+              break;
+            }
+            const void *base = IOSurfaceGetBaseAddress(s);
+            if (!base) {
+              IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+              read_failed = true;
+              break;
+            }
+            std::memcpy(result->outputs[i].data(), base, nbytes);
+            IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+          }
+          if (read_failed) {
+            result->ok = false;
+            result->error = "ANE multi-IO output IOSurfaceLock failed";
+            std::lock_guard<std::mutex> lock(st->error_mutex);
+            if (st->latched_error.empty()) {
+              st->latched_error = result->error;
+            }
+          } else {
+            result->ok = true;
+          }
+        }
+        finish_eval();
+      }
+    });
+
+    bool finished = false;
+    {
+      std::unique_lock<std::mutex> lock(result->mu);
+      finished = result->cv.wait_for(
+          lock, kAneWaitTimeout, [&] { return result->done; });
+    }
+    if (!finished) {
+      std::lock_guard<std::mutex> lock(st->error_mutex);
+      st->latched_error = "ANE multi-IO evaluation timed out";
+      throw std::runtime_error("ANE multi-IO evaluation timed out.");
+    }
+    if (!result->ok) {
+      throw std::runtime_error(result->error);
+    }
+
+    std::vector<array> out_arrays;
+    out_arrays.reserve(state_->output_shapes.size());
+    for (size_t i = 0; i < state_->output_shapes.size(); ++i) {
+      Shape sh(state_->output_shapes[i].begin(), state_->output_shapes[i].end());
+      const auto *ptr =
+          reinterpret_cast<const float16_t *>(result->outputs[i].data());
+      out_arrays.emplace_back(ptr, sh, float16);
+    }
+    return out_arrays;
+  }
+
+  std::shared_ptr<State> state_;
+};
+
+AneMultiIOProgram::AneMultiIOProgram(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+AneMultiIOProgram::~AneMultiIOProgram() = default;
+int AneMultiIOProgram::ane_instance() const {
+  return impl_->state_->ane_instance;
+}
+size_t AneMultiIOProgram::input_count() const {
+  return impl_->state_->input_shapes.size();
+}
+size_t AneMultiIOProgram::output_count() const {
+  return impl_->state_->output_shapes.size();
+}
+size_t AneMultiIOProgram::weight_bytes() const {
+  return impl_->state_->weight_bytes;
+}
+bool AneMultiIOProgram::has_error() { return impl_->has_error(); }
+std::vector<array>
+AneMultiIOProgram::evaluate(const std::vector<array> &inputs) {
+  return impl_->evaluate(inputs);
+}
+
+std::shared_ptr<AneMultiIOProgram> ane_compile_multi_io_program(
+    const std::string &mil_source, const array &weight_blob,
+    const std::vector<std::vector<int>> &input_shapes,
+    const std::vector<std::vector<int>> &output_shapes, int ane_instance) {
+  if (!ane_available()) {
+    throw std::runtime_error("Private ANE runtime is unavailable.");
+  }
+  if (mil_source.empty() || weight_blob.dtype() != mlx::core::uint8 ||
+      weight_blob.ndim() != 1 ||
+      input_shapes.empty() || output_shapes.empty()) {
+    throw std::invalid_argument("Invalid multi-IO ANE program arguments.");
+  }
+  const int validated_instance = validated_ane_instance(ane_instance);
+  array blob_eval = weight_blob;
+  if (blob_eval.size() > 0) {
+    blob_eval.eval();
+    if (blob_eval.ndim() != 1 || !row_contiguous(blob_eval) || blob_eval.data_size() < blob_eval.size()) {
+      throw std::invalid_argument("Invalid multi-IO ANE program: weight_blob must be contiguous.");
+    }
+  }
+  auto impl = std::make_unique<AneMultiIOProgram::Impl>(
+      mil_source, blob_eval, input_shapes, output_shapes, validated_instance);
+  return std::shared_ptr<AneMultiIOProgram>(
+      new AneMultiIOProgram(std::move(impl)));
 }
 
 std::shared_ptr<AneLinearModel> ane_compile_swiglu_down(
@@ -1760,8 +2939,7 @@ std::shared_ptr<AneLinearModel> ane_compile_swiglu_down(
     throw std::runtime_error("Private ANE runtime is unavailable.");
   }
   for (const auto *weight : {&gate_weight, &up_weight, &down_weight}) {
-    if (weight->dtype() != float32 || weight->ndim() != 2 ||
-        !row_contiguous(*weight)) {
+    if (weight->dtype() != float32 || weight->ndim() != 2) {
       throw std::invalid_argument(
           "ANE SwiGLU weights must be contiguous rank-2 float32 arrays.");
     }
@@ -1774,9 +2952,23 @@ std::shared_ptr<AneLinearModel> ane_compile_swiglu_down(
       down_weight.shape(1) != hidden_dim) {
     throw std::invalid_argument("Invalid fixed shape for ANE SwiGLU model.");
   }
+  array gate_eval = gate_weight;
+  array up_eval = up_weight;
+  array down_eval = down_weight;
+  gate_eval.eval();
+  up_eval.eval();
+  down_eval.eval();
+  if (gate_eval.ndim() != 2 || !row_contiguous(gate_eval) ||
+      gate_eval.data_size() < gate_eval.size() || up_eval.ndim() != 2 ||
+      !row_contiguous(up_eval) || up_eval.data_size() < up_eval.size() ||
+      down_eval.ndim() != 2 || !row_contiguous(down_eval) ||
+      down_eval.data_size() < down_eval.size()) {
+    throw std::invalid_argument(
+        "ANE SwiGLU weights must be contiguous rank-2 float32 arrays.");
+  }
   auto impl = std::make_unique<AneLinearModel::Impl>(
-      gate_weight.data<float>(), up_weight.data<float>(),
-      down_weight.data<float>(), hidden_dim, output_dim, input_dim,
+      gate_eval.data<float>(), up_eval.data<float>(),
+      down_eval.data<float>(), hidden_dim, output_dim, input_dim,
       sequence_length, ane_instance);
   return std::shared_ptr<AneLinearModel>(new AneLinearModel(std::move(impl)));
 }
@@ -1809,8 +3001,7 @@ void AneFusedBankBuilder::add(const array &gate_weight, const array &up_weight,
                               const array &down_weight) {
   for (const auto *weight : {&gate_weight, &up_weight, &down_weight}) {
     if (weight->dtype() != float32 || weight->ndim() != 2 ||
-        !row_contiguous(*weight) || weight->shape(0) <= 0 ||
-        weight->shape(1) <= 0) {
+        weight->shape(0) <= 0 || weight->shape(1) <= 0) {
       throw std::invalid_argument(
           "ANE SwiGLU/down bank weights must be contiguous float32 matrices.");
     }
@@ -1819,6 +3010,20 @@ void AneFusedBankBuilder::add(const array &gate_weight, const array &up_weight,
       down_weight.shape(1) != gate_weight.shape(0)) {
     throw std::invalid_argument("ANE SwiGLU/down bank shape mismatch.");
   }
+  array gate_eval = gate_weight;
+  array up_eval = up_weight;
+  array down_eval = down_weight;
+  gate_eval.eval();
+  up_eval.eval();
+  down_eval.eval();
+  if (gate_eval.ndim() != 2 || !row_contiguous(gate_eval) ||
+      gate_eval.data_size() < gate_eval.size() || up_eval.ndim() != 2 ||
+      !row_contiguous(up_eval) || up_eval.data_size() < up_eval.size() ||
+      down_eval.ndim() != 2 || !row_contiguous(down_eval) ||
+      down_eval.data_size() < down_eval.size()) {
+    throw std::invalid_argument(
+        "ANE SwiGLU/down bank weights must be contiguous float32 matrices.");
+  }
   // Convert to the fp16 program format now so the caller can drop the fp32
   // staging arrays immediately; the retained chunk is half their size.
   const auto to_fp16 = [](const array &weight) {
@@ -1826,12 +3031,12 @@ void AneFusedBankBuilder::add(const array &gate_weight, const array &up_weight,
                      static_cast<int>(weight.shape(1)));
   };
   Impl::Chunk chunk{
-      to_fp16(gate_weight),
-      to_fp16(up_weight),
-      to_fp16(down_weight),
-      {static_cast<int>(gate_weight.shape(1)),
-       static_cast<int>(gate_weight.shape(0)),
-       static_cast<int>(down_weight.shape(0))},
+      to_fp16(gate_eval),
+      to_fp16(up_eval),
+      to_fp16(down_eval),
+      {static_cast<int>(gate_eval.shape(1)),
+       static_cast<int>(gate_eval.shape(0)),
+       static_cast<int>(down_eval.shape(0))},
   };
   impl_->chunks.emplace_back(std::move(chunk));
 }
@@ -1901,7 +3106,8 @@ AneFusedBankBuilder::compile(int ane_instance, int start, int stop) {
         @"ANE SwiGLU/down bank", @"ANE SwiGLU/down bank");
 
     auto program = std::make_shared<SharedAneProgram>(model, load_result,
-                                                      execution_options);
+                                                      execution_options,
+                                                      ane_instance);
     std::vector<std::shared_ptr<AneLinearModel>> result;
     result.reserve(shapes.size());
     for (size_t index = 0; index < shapes.size(); ++index) {
@@ -2470,7 +3676,8 @@ public:
       encoder.set_bytes(M, 2);
       encoder.set_bytes(K, 3);
     }
-    encoder.dispatch_threads(MTL::Size(K, M, 1), MTL::Size(16, 16, 1));
+    encoder.dispatch_threadgroups(MTL::Size((K + 31) / 32, (M + 31) / 32, 1),
+                                  MTL::Size(32, 32, 1));
     encoder.end_encoding();
 
     auto *producer_buffer = encoder.get_command_buffer();
@@ -2821,6 +4028,14 @@ public:
       }
     }
 
+    // Share ONE planar input IOSurface across peer dies (inst=1,2) BEFORE
+    // encoding the 32x32 tiled pack so [K, M] is written only once.
+    if (model0_ && model1_ && model0_ != model1_ &&
+        model0_->input_buffer() != model1_->input_buffer() &&
+        model0_->input_dim() == model1_->input_dim() &&
+        model0_->sequence_length() == model1_->sequence_length()) {
+      (void)try_bind_shared_input_between(model1_, model0_);
+    }
     auto library =
         device.get_library("omlx_quant_matmul_kernels", binary_dir());
     auto pack = device.get_kernel(
@@ -2840,7 +4055,8 @@ public:
       encoder.set_bytes(M, 3);
       encoder.set_bytes(K, 4);
     }
-    encoder.dispatch_threads(MTL::Size(K, M, 1), MTL::Size(16, 16, 1));
+    encoder.dispatch_threadgroups(MTL::Size((K + 31) / 32, (M + 31) / 32, 1),
+                                  MTL::Size(32, 32, 1));
     encoder.end_encoding();
 
     auto *producer_buffer = encoder.get_command_buffer();
@@ -3191,6 +4407,14 @@ public:
       cpu_output->set_data(allocator::malloc(cpu_output->nbytes()));
     }
 
+    // Share ONE planar input IOSurface across peer dies (inst=1,2) BEFORE
+    // encoding the 32x32 tiled pack so [K, M] is written only once.
+    if (model_ && model1_ && model_ != model1_ &&
+        model_->input_buffer() != model1_->input_buffer() &&
+        model_->input_dim() == model1_->input_dim() &&
+        model_->sequence_length() == model1_->sequence_length()) {
+      (void)try_bind_shared_input_between(model1_, model_);
+    }
     auto library =
         device.get_library("omlx_quant_matmul_kernels", binary_dir());
     auto pack = device.get_kernel(
@@ -3209,8 +4433,9 @@ public:
       encoder.set_bytes(M, 2);
       encoder.set_bytes(input_dim, 3);
     }
-    encoder.dispatch_threads(MTL::Size(input_dim, M, 1),
-                             MTL::Size(16, 16, 1));
+    encoder.dispatch_threadgroups(
+        MTL::Size((input_dim + 31) / 32, (M + 31) / 32, 1),
+        MTL::Size(32, 32, 1));
     encoder.end_encoding();
     if (cpu_input) {
       auto cpu_pack = device.get_kernel(
@@ -3495,11 +4720,11 @@ int append_up_suffix(std::vector<array> &inputs, const array &gpu_weight,
   }
   if (!up_weight || !up_scales || !up_biases ||
       up_weight->dtype() != gpu_weight.dtype() ||
-      up_weight->shape() != gpu_weight.shape() ||
+      up_weight->ndim() != 2 || up_weight->shape() != gpu_weight.shape() ||
       up_scales->dtype() != gpu_scales.dtype() ||
-      up_scales->shape() != gpu_scales.shape() ||
+      up_scales->ndim() != 2 || up_scales->shape() != gpu_scales.shape() ||
       up_biases->dtype() != gpu_biases.dtype() ||
-      up_biases->shape() != gpu_biases.shape() ||
+      up_biases->ndim() != 2 || up_biases->shape() != gpu_biases.shape() ||
       !row_contiguous(*up_weight) || !row_contiguous(*up_scales) ||
       !row_contiguous(*up_biases) || rows % 64) {
     throw std::invalid_argument(
@@ -3531,7 +4756,8 @@ array cpu_fp16_affine_qmm_t(
       cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
       gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
       !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() || !row_contiguous(gpu_scales) ||
+      gpu_biases.dtype() != x.dtype() || gpu_scales.ndim() != 2 ||
+      gpu_biases.ndim() != 2 || !row_contiguous(gpu_scales) ||
       !row_contiguous(gpu_biases) || gpu_scales.shape() != gpu_biases.shape() ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8 ||
@@ -3569,8 +4795,9 @@ array ane_affine_qmm_t(
       !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
       gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
       gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
+      gpu_biases.ndim() != 2 || gpu_biases.shape() != gpu_scales.shape() ||
+      !row_contiguous(gpu_weight) || !row_contiguous(gpu_scales) ||
+      !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8) {
     throw std::invalid_argument("Unsupported ANE hybrid qmm configuration.");
@@ -3607,9 +4834,9 @@ array ane_cpu_fp16_affine_qmm_t(
       cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
       gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
       !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() ||
-      gpu_scales.shape() != gpu_biases.shape() || !row_contiguous(gpu_scales) ||
-      !row_contiguous(gpu_biases) ||
+      gpu_biases.dtype() != x.dtype() || gpu_scales.ndim() != 2 ||
+      gpu_biases.ndim() != 2 || gpu_scales.shape() != gpu_biases.shape() ||
+      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8 ||
       cpu_threads < 0 || cpu_threads > 64) {
@@ -3659,8 +4886,9 @@ array ane_affine_swiglu_t(
       !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
       gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
       gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
+      gpu_biases.ndim() != 2 || gpu_biases.shape() != gpu_scales.shape() ||
+      !row_contiguous(gpu_weight) || !row_contiguous(gpu_scales) ||
+      !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8) {
     throw std::invalid_argument(
@@ -3706,9 +4934,9 @@ array ane_cpu_fp16_swiglu_t(
       cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
       gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
       !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() ||
-      gpu_scales.shape() != gpu_biases.shape() || !row_contiguous(gpu_scales) ||
-      !row_contiguous(gpu_biases) ||
+      gpu_biases.dtype() != x.dtype() || gpu_scales.ndim() != 2 ||
+      gpu_biases.ndim() != 2 || gpu_scales.shape() != gpu_biases.shape() ||
+      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8 ||
       cpu_threads < 0 || cpu_threads > 64) {
@@ -3781,8 +5009,9 @@ array ane_dual_affine_qmm_t(
       !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
       gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
       gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
+      gpu_biases.ndim() != 2 || gpu_biases.shape() != gpu_scales.shape() ||
+      !row_contiguous(gpu_weight) || !row_contiguous(gpu_scales) ||
+      !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8) {
     throw std::invalid_argument(
@@ -3824,7 +5053,8 @@ array ane_dual_cpu_fp16_affine_qmm_t(
       cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
       gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
       !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() || gpu_scales.shape() != gpu_biases.shape() ||
+      gpu_biases.dtype() != x.dtype() || gpu_scales.ndim() != 2 ||
+      gpu_biases.ndim() != 2 || gpu_scales.shape() != gpu_biases.shape() ||
       !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8 ||
@@ -3872,8 +5102,8 @@ array ane_dual_cpu_fp16_swiglu_t(
       cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
       gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
       !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() ||
-      gpu_scales.shape() != gpu_biases.shape() ||
+      gpu_biases.dtype() != x.dtype() || gpu_scales.ndim() != 2 ||
+      gpu_biases.ndim() != 2 || gpu_scales.shape() != gpu_biases.shape() ||
       !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8 ||
@@ -3927,8 +5157,9 @@ array ane_dual_affine_swiglu_t(
       !row_contiguous(x) || gpu_weight.dtype() != mlx::core::uint32 ||
       gpu_scales.dtype() != x.dtype() || gpu_biases.dtype() != x.dtype() ||
       gpu_weight.ndim() != 2 || gpu_scales.ndim() != 2 ||
-      gpu_biases.shape() != gpu_scales.shape() || !row_contiguous(gpu_weight) ||
-      !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
+      gpu_biases.ndim() != 2 || gpu_biases.shape() != gpu_scales.shape() ||
+      !row_contiguous(gpu_weight) || !row_contiguous(gpu_scales) ||
+      !row_contiguous(gpu_biases) ||
       (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
       (group_size != 64 && group_size != 128) || variant != 8) {
     throw std::invalid_argument(
@@ -3995,7 +5226,8 @@ array ane_dual_cpu_fp16_q4_swiglu_t(
       cpu_weight.ndim() != 2 || !row_contiguous(cpu_weight) ||
       gpu_weight.dtype() != mlx::core::uint32 || gpu_weight.ndim() != 2 ||
       !row_contiguous(gpu_weight) || gpu_scales.dtype() != x.dtype() ||
-      gpu_biases.dtype() != x.dtype() || gpu_scales.shape() != gpu_biases.shape() ||
+      gpu_biases.dtype() != x.dtype() || gpu_scales.ndim() != 2 ||
+      gpu_biases.ndim() != 2 || gpu_scales.shape() != gpu_biases.shape() ||
       !row_contiguous(gpu_scales) || !row_contiguous(gpu_biases) ||
       (group_size != 64 && group_size != 128) || variant != 8 ||
       cpu_threads < 0 || cpu_threads > 64) {
@@ -4044,7 +5276,8 @@ array ane_q4_swiglu_down_t(
                             const array &biases, int input_dim) {
     return weight.dtype() == mlx::core::uint32 && scales.dtype() == x.dtype() &&
            biases.dtype() == x.dtype() && weight.ndim() == 2 &&
-           scales.ndim() == 2 && biases.shape() == scales.shape() &&
+           scales.ndim() == 2 && biases.ndim() == 2 &&
+           biases.shape() == scales.shape() &&
            row_contiguous(weight) && row_contiguous(scales) &&
            row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
            scales.shape(0) == weight.shape(0) &&
@@ -4096,7 +5329,8 @@ array ane_dual_q4_swiglu_down_t(
                             const array &biases, int input_dim) {
     return weight.dtype() == mlx::core::uint32 && scales.dtype() == x.dtype() &&
            biases.dtype() == x.dtype() && weight.ndim() == 2 &&
-           scales.ndim() == 2 && biases.shape() == scales.shape() &&
+           scales.ndim() == 2 && biases.ndim() == 2 &&
+           biases.shape() == scales.shape() &&
            row_contiguous(weight) && row_contiguous(scales) &&
            row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
            scales.shape(0) == weight.shape(0) &&
@@ -4154,7 +5388,8 @@ array ane_dual_cpu_fp16_q4_swiglu_down_t(
                             const array &biases, int input_dim) {
     return weight.dtype() == mlx::core::uint32 && scales.dtype() == x.dtype() &&
            biases.dtype() == x.dtype() && weight.ndim() == 2 &&
-           scales.ndim() == 2 && biases.shape() == scales.shape() &&
+           scales.ndim() == 2 && biases.ndim() == 2 &&
+           biases.shape() == scales.shape() &&
            row_contiguous(weight) && row_contiguous(scales) &&
            row_contiguous(biases) && weight.shape(1) * 8 == input_dim &&
            scales.shape(0) == weight.shape(0) &&

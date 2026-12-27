@@ -22,11 +22,11 @@ using namespace mlx::core;
 using namespace mlx::steel;
 
 bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
+  return arr.ndim() == 0 || arr.strides(-1) == 1;
 }
 
 bool row_contiguous(const array& arr) {
-  return arr.flags().row_contiguous && arr.strides(-1) == 1;
+  return arr.ndim() == 0 || (arr.flags().row_contiguous && arr.strides(-1) == 1);
 }
 
 class Fa256AttentionPrimitive : public Primitive {

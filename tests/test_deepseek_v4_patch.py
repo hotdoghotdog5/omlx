@@ -11,6 +11,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+pytestmark = pytest.mark.gpu
+
 
 @pytest.fixture(scope="module")
 def applied_patch():

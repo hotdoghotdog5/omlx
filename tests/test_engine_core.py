@@ -523,8 +523,11 @@ class TestEngineCoreAbortRequest:
 
                 request_id = await engine.add_request(prompt="Hello")
 
-                # Request should be in scheduler waiting
-                assert request_id in engine.scheduler.requests
+                # Request should be admitted into the scheduler (mailbox or active map)
+                assert (
+                    request_id in engine.scheduler.requests
+                    or request_id in engine.scheduler._pending_ids
+                )
 
                 await engine.abort_request(request_id)
 
@@ -536,6 +539,7 @@ class TestEngineCoreAbortRequest:
 
                 # Scheduler state must be fully cleaned
                 assert request_id not in engine.scheduler.requests
+                assert request_id not in engine.scheduler._pending_ids
                 assert request_id not in engine.scheduler.running
                 assert request_id not in engine.scheduler.request_id_to_uid
 

@@ -16,7 +16,10 @@ from typing import Any
 
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
-from ..api.utils import clean_special_tokens, detect_and_strip_partial
+from ..api.utils import (
+    detect_and_strip_partial,
+    remove_special_tokens_preserve_whitespace,
+)
 from ..lora_adapters import apply_adapter
 from ..model_settings import (
     a8_prefill_on,
@@ -30,6 +33,10 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..speculative.dspine import (
+    attach_drafter as attach_dspine_drafter,
+)
+from ..speculative.dspine import detach_drafter as detach_dspine_drafter
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (
@@ -107,6 +114,7 @@ class BatchedEngine(BaseEngine):
         self._model = None
         self._tokenizer = None
         self._prefix_tokens = None
+        self._turn_trie = None
         self._engine = None
         self._loaded = False
         self._dflash_drafter: Any | None = None
@@ -371,6 +379,9 @@ class BatchedEngine(BaseEngine):
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
+        from ..utils.prefix_tokens import create_turn_checkpoint_trie
+
+        self._turn_trie = create_turn_checkpoint_trie(self._tokenizer)
 
         # Apply post-load transforms (e.g., IndexCache for DSA models)
         from ..utils.model_loading import (
@@ -456,10 +467,33 @@ class BatchedEngine(BaseEngine):
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
         if lora_path:
-            wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._model, lora_path
-            )
-            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
+            native_eng = getattr(self._model, "_metal41_engine", None)
+            if native_eng is None:
+                native_eng = getattr(self._model, "_native_metal41_engine", None)
+            if native_eng is None:
+                lm_obj = getattr(self._model, "language_model", None)
+                native_eng = getattr(lm_obj, "_native_metal41_engine", None) if lm_obj is not None else None
+            if native_eng is not None and getattr(native_eng, "has_loaded_weights", False):
+                lora_res = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    native_eng.load_wo_b_lora_adapter,
+                    lora_path,
+                    self._model,
+                )
+                logger.info(
+                    "Native Metal 4.1 LoRA adapter %s: %d layers (r=%d, scale=%.4f, %.2f MiB, sig=%s)",
+                    lora_path,
+                    lora_res["num_layers"],
+                    lora_res["rank"],
+                    lora_res["scale"],
+                    lora_res["bytes"] / (1024.0 * 1024.0),
+                    lora_res.get("signature", ""),
+                )
+            else:
+                wrapped = await loop.run_in_executor(
+                    get_mlx_executor(), apply_adapter, self._model, lora_path
+                )
+                logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
 
         # Supported MoE gate+up regroup: concatenate the routed experts'
         # gate and up projections so decode runs 2 gather_qmm launches per
@@ -822,6 +856,13 @@ class BatchedEngine(BaseEngine):
                 get_mlx_executor(), attach_specprefill_draft, self, draft_path
             )
 
+        # UP4-P9 (RT2-D5-07): Eagerly warm xgrammar TokenizerInfo/GrammarCompiler off the
+        # asyncio event loop so the first structured-output request does not freeze 156.7 ms.
+        try:
+            await loop.run_in_executor(None, lambda: self.grammar_compiler)
+        except Exception:
+            logger.debug("Eager GrammarCompiler init skipped", exc_info=True)
+
         self._loaded = True
         logger.info(f"BatchedEngine loaded: {self._model_name}")
 
@@ -839,8 +880,16 @@ class BatchedEngine(BaseEngine):
         return self._model
 
     def set_dflash_drafter(self, drafter: Any) -> None:
-        """Attach a DFlash block drafter to the Lightning MTP decode path."""
-        attach_drafter(self._dflash_host(), drafter)
+        """Attach a block drafter to the Lightning MTP decode path.
+
+        A DSpine drafter declares its own chain ceiling and may have to turn
+        CED prefill off on its target, so it attaches through its own module.
+        """
+        host = self._dflash_host()
+        if getattr(drafter, "kind", None) == "dspine":
+            attach_dspine_drafter(host, drafter)
+        else:
+            attach_drafter(host, drafter)
         self._dflash_drafter = drafter
         logger.info(
             "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",
@@ -888,7 +937,10 @@ class BatchedEngine(BaseEngine):
                     "ANE prefill state release failed during stop", exc_info=True
                 )
         if self._dflash_drafter is not None and self._model is not None:
-            detach_drafter(self._dflash_host())
+            if getattr(self._dflash_drafter, "kind", None) == "dspine":
+                detach_dspine_drafter(self._dflash_host())
+            else:
+                detach_drafter(self._dflash_host())
         _clear_teardown_references(
             self,
             none_attrs=(
@@ -896,6 +948,7 @@ class BatchedEngine(BaseEngine):
                 "_model",
                 "_tokenizer",
                 "_prefix_tokens",
+                "_turn_trie",
                 "_grammar_compiler",
                 "_dflash_drafter",
                 "specprefill_draft_path",
@@ -1034,6 +1087,13 @@ class BatchedEngine(BaseEngine):
         )
         return token_ids
 
+    def shed_turn_trie_memory(self, target_bytes: int | None = None) -> int:
+        """Evict unpinned TurnCheckpointRadixTrie leaves down to target watermark (default 256 MiB)."""
+        trie = getattr(self, "_turn_trie", None)
+        if trie is None:
+            return 0
+        return int(trie.shed_to_watermark(target_bytes))
+
     def prepare_chat_prompt(
         self,
         messages: list[dict[str, Any]],
@@ -1042,10 +1102,72 @@ class BatchedEngine(BaseEngine):
         is_partial: bool | None = None,
         add_generation_prompt: bool | None = None,
         add_special_tokens: bool | None = None,
+        ingress_digests: Any = None,
     ) -> tuple[str, list[int]]:
         """Render and tokenize a chat prompt for reuse within one request."""
+        raw_messages = messages
         messages = self._preprocess_messages(messages)
         template_tools = convert_tools_for_template(tools) if tools else None
+        trie = getattr(self, "_turn_trie", None)
+        if (
+            trie is not None
+            and not is_partial
+            and add_special_tokens is None
+            and getattr(self, "model_type", None) == "deepseek_v41"
+        ):
+            ct = dict(chat_template_kwargs or {})
+            thinking_mode = str(ct.get("thinking_mode", "thinking"))
+            if thinking_mode in ("thinking", "chat") and ct.get("context") is None:
+                drop_thinking = bool(ct.get("drop_thinking", True))
+                reasoning_effort = ct.get("reasoning_effort")
+                add_gen = (
+                    bool(add_generation_prompt)
+                    if add_generation_prompt is not None
+                    else bool(ct.get("add_generation_prompt", True))
+                )
+                cont_final = bool(ct.get("continue_final_message", False))
+                msgs_unchanged = messages is raw_messages and not template_tools
+                dig_chain = (
+                    ingress_digests.message_chain_digests
+                    if (ingress_digests is not None and msgs_unchanged)
+                    else None
+                )
+                dig_raw = (
+                    ingress_digests.message_raw_xxh3
+                    if (ingress_digests is not None and msgs_unchanged)
+                    else None
+                )
+                dig_tools = (
+                    ingress_digests.tools_digest
+                    if (
+                        ingress_digests is not None
+                        and bool(template_tools)
+                        and ingress_digests.has_tools
+                    )
+                    else None
+                )
+                dig_rf = (
+                    ingress_digests.response_format_digest
+                    if (
+                        ingress_digests is not None
+                        and ingress_digests.has_response_format
+                    )
+                    else None
+                )
+                trie_res = trie.encode_messages(
+                    messages,
+                    thinking_mode=thinking_mode,
+                    reasoning_effort=reasoning_effort,
+                    drop_thinking=drop_thinking,
+                    add_generation_prompt=add_gen,
+                    continue_final_message=cont_final,
+                    tools=template_tools,
+                    message_chain_digests=dig_chain,
+                    message_raw_xxh3=dig_raw,
+                    tools_sha256=dig_tools,
+                    response_format_sha256=dig_rf,
+                )
+                return (trie_res.prompt_text or ""), trie_res.to_py_int_list()
         prompt = self._apply_chat_template(
             messages,
             template_tools,
@@ -1054,8 +1176,9 @@ class BatchedEngine(BaseEngine):
             add_generation_prompt=add_generation_prompt,
         )
         if add_special_tokens is None:
+            pt_cache = getattr(self, "_prefix_tokens", None)
             return prompt, encode_prompt(
-                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+                self._tokenizer, getattr(pt_cache, "cache", pt_cache), prompt
             )
         return prompt, list(
             self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
@@ -1214,7 +1337,7 @@ class BatchedEngine(BaseEngine):
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = remove_special_tokens_preserve_whitespace(output.output_text)
 
         return GenerationOutput(
             text=text,
@@ -1311,7 +1434,7 @@ class BatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = remove_special_tokens_preserve_whitespace(output.output_text)
 
                 # Set finished_normally BEFORE yield, because the consumer
                 # may stop iterating after receiving the final output,
@@ -1323,6 +1446,11 @@ class BatchedEngine(BaseEngine):
                 yield GenerationOutput(
                     text=text,
                     new_text=output.new_text,
+                    new_token_ids=(
+                        list(tids)
+                        if (tids := getattr(output, "new_token_ids", None))
+                        else None
+                    ),
                     prompt_tokens=output.prompt_tokens,
                     completion_tokens=output.completion_tokens,
                     finished=output.finished,
@@ -1411,6 +1539,7 @@ class BatchedEngine(BaseEngine):
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
         prepared = kwargs.pop("_prepared_prompt", None)
+        kwargs.pop("_prepared_prompt_fp", None)
         prompt = (
             prepared[0]
             if prepared is not None
@@ -1508,6 +1637,8 @@ class BatchedEngine(BaseEngine):
         self,
         prompt: str,
         request_id: str | None = None,
+        *,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Early prefill memory check for plain /v1/completions calls.
@@ -1516,16 +1647,26 @@ class BatchedEngine(BaseEngine):
         """
         if not self._loaded:
             await self.start()
-        try:
-            num_tokens = len(self._tokenizer.encode(prompt))
-        except Exception as e:
-            logger.warning(
-                "BatchedEngine.preflight_completion: tokenizer.encode raised "
-                "%s; skipping prefill memory check, real completion path "
-                "will surface the error",
-                type(e).__name__,
-            )
-            return
+        if prompt_token_ids is not None:
+            num_tokens = len(prompt_token_ids)
+        else:
+            tokenizer = self._tokenizer
+            if tokenizer is None:
+                logger.warning(
+                    "BatchedEngine.preflight_completion: tokenizer is not loaded; "
+                    "skipping prefill memory check"
+                )
+                return
+            try:
+                num_tokens = len(tokenizer.encode(prompt))
+            except Exception as e:
+                logger.warning(
+                    "BatchedEngine.preflight_completion: tokenizer.encode raised "
+                    "%s; skipping prefill memory check, real completion path "
+                    "will surface the error",
+                    type(e).__name__,
+                )
+                return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_completion")
@@ -1578,6 +1719,7 @@ class BatchedEngine(BaseEngine):
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
         prepared = kwargs.pop("_prepared_prompt", None)
+        kwargs.pop("_prepared_prompt_fp", None)
         prompt = (
             prepared[0]
             if prepared is not None
@@ -1605,9 +1747,12 @@ class BatchedEngine(BaseEngine):
         system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
+        # UP7-P1: Bind stream_prompt before dropping large message/prepared_prompt refs.
+        stream_prompt = prepared[1] if prepared is not None else prompt
+        del messages, ct_kwargs, prepared, prompt
 
         async for output in self.stream_generate(
-            prompt=prepared[1] if prepared is not None else prompt,
+            prompt=stream_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,

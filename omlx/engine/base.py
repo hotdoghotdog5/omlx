@@ -210,6 +210,7 @@ class GenerationOutput:
     finish_reason: Optional[str] = "stop"
     # For streaming
     new_text: str = ""
+    new_token_ids: Optional[list[int]] = None
     finished: bool = True
     # For tool calling (Harmony and other models)
     tool_calls: Optional[List[Dict[str, Any]]] = None

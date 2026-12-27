@@ -18,6 +18,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -32,13 +33,10 @@ from .psutil_compat import get_macos_vm_stats, get_total_memory
 
 logger = logging.getLogger(__name__)
 
-try:
-    import mlx.core as mx
-
-    HAS_MLX = True
-except ImportError:  # pragma: no cover - exercised only without MLX
-    mx = None  # type: ignore[assignment]
-    HAS_MLX = False
+# RT2-D5-15 / UP7-P12: never import or call mlx.* from the background
+# SystemSampler thread (keeps GIL/Metal executor completely unperturbed).
+HAS_MLX = False
+mx = None
 
 IS_DARWIN = sys.platform == "darwin"
 
@@ -190,15 +188,14 @@ class _CPUReader:
 def _cluster_map(cpu_count: int) -> tuple[bool, ...]:
     """Map logical CPU index to "is an efficiency core".
 
-    Reads the IODeviceTree cluster-type, because assuming the efficiency cores
-    occupy a contiguous low-index prefix is wrong on fused-die parts: an M3
-    Ultra reports 8 efficiency cores but lays them out as two groups of four at
-    indices 0-3 and 16-19, with performance cores in between.
+    UP7-P12: avoids the -70.8 ms ``ioreg`` subprocess spawn on the live sampler
+    path by default, resolving ``hw.perflevel1.logicalcpu`` via sysctl. Set
+    ``OMLX_SAMPLER_USE_IOREG=1`` to opt into the full IODeviceTree scan.
     """
-    mapping = _cluster_map_from_ioreg()
-    if mapping is not None and len(mapping) == cpu_count:
-        return mapping
-    # Contiguous-prefix fallback. Correct on every non-Ultra part.
+    if os.environ.get("OMLX_SAMPLER_USE_IOREG", "").strip() in ("1", "true", "yes"):
+        mapping = _cluster_map_from_ioreg()
+        if mapping is not None and len(mapping) == cpu_count:
+            return mapping
     e_count = _sysctl_int("hw.perflevel1.logicalcpu")
     if e_count and 0 < e_count <= cpu_count:
         return tuple(i < e_count for i in range(cpu_count))
@@ -255,96 +252,22 @@ def _sysctl_int(name: str) -> int | None:
 
 
 class _GPUReader:
-    """IOAccelerator PerformanceStatistics via the IOKit registry."""
+    """Stubbed GPU utilization reader (UP7-P12 removes noisy IOKit polling).
+
+    Polling ``IOAccelerator`` ``PerformanceStatistics["Device Utilization %"]``
+    is removed per UP7-P12 / RT2-D5 to eliminate driver registry contention and
+    misleading synthetic utilization spikes; Metal 4.1 hardware timings are
+    captured directly via ``omlx.wall_ring`` ``MTL4CommitFeedback`` events.
+    """
 
     def __init__(self) -> None:
         self._ok = False
         self._service = 0
-        if not IS_DARWIN:
-            return
-        try:
-            self._iokit = ctypes.CDLL(
-                "/System/Library/Frameworks/IOKit.framework/IOKit"
-            )
-            self._cf = ctypes.CDLL(
-                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-            )
-            self._cf.CFStringCreateWithCString.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_char_p,
-                ctypes.c_uint32,
-            ]
-            self._cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-            self._cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            self._cf.CFDictionaryGetValue.restype = ctypes.c_void_p
-            self._cf.CFNumberGetValue.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            ]
-            self._cf.CFNumberGetValue.restype = ctypes.c_bool
-            self._cf.CFRelease.argtypes = [ctypes.c_void_p]
-            self._iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
-            self._iokit.IOServiceMatching.restype = ctypes.c_void_p
-            self._iokit.IOServiceGetMatchingService.argtypes = [
-                ctypes.c_uint,
-                ctypes.c_void_p,
-            ]
-            self._iokit.IOServiceGetMatchingService.restype = ctypes.c_uint
-            self._iokit.IORegistryEntryCreateCFProperty.argtypes = [
-                ctypes.c_uint,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_uint32,
-            ]
-            self._iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
-            self._iokit.IOObjectRelease.argtypes = [ctypes.c_uint]
-
-            matching = self._iokit.IOServiceMatching(b"IOAccelerator")
-            if not matching:
-                return
-            self._service = self._iokit.IOServiceGetMatchingService(0, matching)
-            if not self._service:
-                return
-            # Cached: creating these per sample would dominate the sample cost.
-            self._k_stats = self._cfstr("PerformanceStatistics")
-            self._k_util = self._cfstr("Device Utilization %")
-            self._ok = True
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"GPU sampling unavailable: {e}")
-            self._ok = False
-
-    def _cfstr(self, value: str) -> ctypes.c_void_p:
-        return self._cf.CFStringCreateWithCString(None, value.encode(), 0x08000100)
 
     def sample(self) -> float | None:
-        if not self._ok:
-            return None
-        stats = None
-        try:
-            stats = self._iokit.IORegistryEntryCreateCFProperty(
-                self._service, self._k_stats, None, 0
-            )
-            if not stats:
-                return None
-            num = self._cf.CFDictionaryGetValue(stats, self._k_util)
-            if not num:
-                return None
-            out = ctypes.c_int64(0)
-            if not self._cf.CFNumberGetValue(num, 4, ctypes.byref(out)):
-                return None
-            return max(0.0, min(1.0, out.value / 100.0))
-        except Exception:  # noqa: BLE001
-            return None
-        finally:
-            if stats:
-                self._cf.CFRelease(stats)
+        return None
 
     def close(self) -> None:
-        if self._service:
-            with contextlib.suppress(Exception):
-                self._iokit.IOObjectRelease(self._service)
-            self._service = 0
         self._ok = False
 
 
@@ -447,12 +370,19 @@ class SystemSampler:
         self._thermal.close()
 
     def _run(self) -> None:
+        # UP7-P11 (RT2-D5-15): Run sampler on Tier-2 QOS_CLASS_UTILITY (NO PRIO_DARWIN_BG!).
+        try:
+            from .macos_qos import QosTier, apply_thread_qos_tier
+
+            apply_thread_qos_tier(QosTier.TIER2_PY_MAINTENANCE)
+        except Exception as exc:
+            logger.debug("system-sampler QoS setup skipped: %s", exc)
         # Event.wait rather than sleep so stop() returns without waiting out
         # the remainder of the current tick.
         while not self._stop.wait(self.interval_s):
             try:
                 sample = self._collect()
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 logger.debug(f"System sample failed: {e}")
                 continue
             with self._lock:
@@ -460,17 +390,9 @@ class SystemSampler:
 
     def _collect(self) -> _Sample:
         cpu_total, cpu_p, cpu_e = self._cpu.sample()
+        # UP7-P11 (RT2-D5-15): Zero mx.* calls from the background sampler thread!
         mlx_active = 0
         mlx_cache = 0
-        if HAS_MLX:
-            try:
-                # Reads a process-global allocator counter. Deliberately never
-                # calls reset_peak_memory() — that is also process-global and
-                # would zero the benchmark's own peak mid-test.
-                mlx_active = int(mx.get_active_memory())
-                mlx_cache = int(mx.get_cache_memory())
-            except Exception:  # noqa: BLE001
-                pass
         sys_used = 0
         sys_wired = 0
         vm = get_macos_vm_stats()

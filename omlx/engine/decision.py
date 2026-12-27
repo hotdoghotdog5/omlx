@@ -136,8 +136,9 @@ class DecisionEngine(BaseNonStreamingEngine):
             done_tokens = 0
             try:
                 while True:
+                    contended = await self._fairness.async_wait_turn()
                     finished, value = await loop.run_in_executor(
-                        get_mlx_executor(), self._step, steps
+                        get_mlx_executor(), self._step, steps, contended
                     )
                     if finished:
                         return value
@@ -156,9 +157,14 @@ class DecisionEngine(BaseNonStreamingEngine):
             return self._prefill_step
         return max(_CONTENDED_CHUNK_FLOOR, min(self._prefill_step, cap))
 
-    def _step(self, steps: Generator[int, None, dict]) -> tuple[bool, Any]:
+    def _step(
+        self,
+        steps: Generator[int, None, dict],
+        contended: bool | None = None,
+    ) -> tuple[bool, Any]:
         """Advance the request by one prefill chunk on the executor."""
-        contended = self._fairness.wait_turn()
+        if contended is None:
+            contended = self._fairness.wait_turn()
         start = time.perf_counter()
         tokens = 0
         try:

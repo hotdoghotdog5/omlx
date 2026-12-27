@@ -22,8 +22,10 @@ break-at-first-invisible rule.
 
 DeepSeek V4.1 reuses the kernel on its decoded KV rows with two template
 switches: ``QT`` reads the query token-major ``[L, H, 512]`` instead of
-``[H, L, 512]``, and ``PLO = 0`` drops the low fp16 piece of P, since V4.1's
-reference already rounds P to bf16 before P V.
+``[H, L, 512]``, and ``PLO = 0`` drops the low piece and uses ``PT = bfloat16_t``
+so P matches V4.1's official ``bfloat16_t(p)`` PV boundary (0 drift vs
+``rounded_packed_attention``, eliminating the 2.88x FP16-P drift while shrinking
+TG SRAM to 10.03 KiB).
 """
 
 from __future__ import annotations
@@ -63,7 +65,7 @@ _SOURCE = """
     const int L = params[5];
     const int K = params[6];
     const int H = params[7];
-    const int SLOTS = W + K;
+    const int SLOTS = W + ((ratio == 0 || NP == 0 || K == 0) ? 0 : K);
     const float scale = scalep[0];
     const int qi = int(threadgroup_position_in_grid.x);
     const int hh = int(threadgroup_position_in_grid.y);
@@ -80,7 +82,7 @@ _SOURCE = """
     const int base = offset + L - NS;
     const int j0 = max(base, p_abs - W + 1) - base;
     const int n_local = p_abs - base - j0 + 1;
-    const int pvis = min((p_abs + 1) / ratio, NP);
+    const int pvis = (ratio == 0 || NP == 0) ? 0 : min((p_abs + 1) / ratio, NP);
 
     const short qid = short(lane >> 2);
     const short fm = short((qid & 4) | ((lane >> 1) & 3));
@@ -95,8 +97,9 @@ _SOURCE = """
     threadgroup float red_sum[2][4][16];
     // P pieces per (head group, 16-slot step, lane): the 8 values of the
     // lane's fragment slots (rows fm, fm + 8 x slots fn .. fn + 3).
-    threadgroup half p_hi[2][BK / 16][32 * 8];
-    threadgroup half p_lo[2][BK / 16][32 * 8];
+    // When PLO=false, PT=bfloat16_t and p_lo collapses to 2 B -> 10.03 KiB total SRAM!
+    threadgroup PT p_hi[2][BK / 16][32 * 8];
+    threadgroup PT p_lo[PLO ? 2 : 1][PLO ? (BK / 16) : 1][PLO ? (32 * 8) : 1];
 
     constexpr auto qk_desc = matmul2d_descriptor(
         16, 32, 16, false, true, true,
@@ -107,9 +110,9 @@ _SOURCE = """
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<pv_desc, execution_simdgroup> pv_op;
 
-    auto pa = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
-    auto pm = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
-    auto pb = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
+    auto pa = pv_op.template get_left_input_cooperative_tensor<PT, T, float>();
+    auto pm = pv_op.template get_left_input_cooperative_tensor<PT, T, float>();
+    auto pb = pv_op.template get_right_input_cooperative_tensor<PT, T, float>();
     auto o0 = pv_op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
     auto o1 = pv_op.template get_destination_cooperative_tensor<
@@ -127,10 +130,10 @@ _SOURCE = """
     float m_run[2] = {-INFINITY, -INFINITY};
     float l_run[2] = {0.0f, 0.0f};
 
-    const device T* qr0 = q + (QT ? ulong(qi) * H + head0 + fm
-                                  : ulong(head0 + fm) * L + qi) * D + fn;
-    const device T* qr1 = q + (QT ? ulong(qi) * H + head0 + fm + 8
-                                  : ulong(head0 + fm + 8) * L + qi) * D + fn;
+    const device T* qr0 = q + (QT ? ulong(qi) * ulong(H) + ulong(head0 + fm)
+                                  : ulong(head0 + fm) * ulong(L) + ulong(qi)) * ulong(D) + ulong(fn);
+    const device T* qr1 = q + (QT ? ulong(qi) * ulong(H) + ulong(head0 + fm + 8)
+                                  : ulong(head0 + fm + 8) * ulong(L) + ulong(qi)) * ulong(D) + ulong(fn);
 
     // Slot s of the query: window row s for s < W, then top-k entry s - W.
     auto stage = [&](int t, int b) {
@@ -140,7 +143,7 @@ _SOURCE = """
             if (slot < W) {
                 row = slot < n_local ? j0 + slot : -1;
             } else if (slot < SLOTS) {
-                const uint idx = topk[ulong(qi) * K + slot - W];
+                const uint idx = topk[ulong(qi) * ulong(K) + ulong(slot - W)];
                 row = idx < uint(pvis) ? int(idx) : -1;
             }
             sel[b][tid] = row;
@@ -243,25 +246,26 @@ _SOURCE = """
             factor[i] = m_run[i] == -INFINITY ? 0.0f : exp(m_run[i] - mnew[i]);
             m_run[i] = mnew[i];
         }
-        // ---- P of this quarter, once: exp, fp16 hi + lo pieces, row sums.
+        // ---- P of this quarter, once: exp, PT hi (+ optional lo when PLO), row sums.
+        // Official V4.1 (PLO=false) rounds P via bfloat16_t(e), eliminating 2.88x FP16-P drift.
         float rs[2] = {0.0f, 0.0f};
         for (short tn = 0; tn < 2; ++tn) {
-            vec<half, 8> h, lo;
+            vec<PT, 8> h, lo;
             for (short i = 0; i < 2; ++i) {
                 for (short j = 0; j < 4; ++j) {
                     const float e = ok[tn][j]
                         ? exp(float(sc[tn * 8 + i * 4 + j]) * scale - mnew[i])
                         : 0.0f;
-                    const half hi = half(e);
+                    const PT hi = PT(e);
                     h[i * 4 + j] = hi;
-                    lo[i * 4 + j] = PLO ? half(e - float(hi)) : half(0.0f);
+                    lo[i * 4 + j] = PLO ? PT(e - float(hi)) : PT(0.0f);
                     rs[i] += e;
                 }
             }
             const int ks = j4 * 2 + tn;
-            *(threadgroup vec<half, 8>*)(&p_hi[hg][ks][lane * 8]) = h;
+            *(threadgroup vec<PT, 8>*)(&p_hi[hg][ks][lane * 8]) = h;
             if (PLO) {
-                *(threadgroup vec<half, 8>*)(&p_lo[hg][ks][lane * 8]) = lo;
+                *(threadgroup vec<PT, 8>*)(&p_lo[hg][ks][lane * 8]) = lo;
             }
         }
         for (short i = 0; i < 2; ++i) {
@@ -292,12 +296,12 @@ _SOURCE = """
         }
         const int n_ks = (tile_slots + 15) / 16;
         for (short ks = 0; ks < n_ks; ++ks) {
-            const vec<half, 8> h = *(const threadgroup vec<half, 8>*)(&p_hi[hg][ks][lane * 8]);
+            const vec<PT, 8> h = *(const threadgroup vec<PT, 8>*)(&p_hi[hg][ks][lane * 8]);
             for (short e = 0; e < 8; ++e) {
                 pa[e] = h[e];
             }
             if (PLO) {
-                const vec<half, 8> lo = *(const threadgroup vec<half, 8>*)(&p_lo[hg][ks][lane * 8]);
+                const vec<PT, 8> lo = *(const threadgroup vec<PT, 8>*)(&p_lo[hg][ks][lane * 8]);
                 for (short e = 0; e < 8; ++e) {
                     pm[e] = lo[e];
                 }
@@ -305,9 +309,9 @@ _SOURCE = """
             const int k0 = ks * 16 + fm;
             const int k1 = ks * 16 + fm + 8;
             const device T* v0 = (t * BK + k0 < W ? kv : pooled)
-                + ulong(max(sel[buf][k0], 0)) * D + j4 * 128 + fn;
+                + ulong(max(sel[buf][k0], 0)) * ulong(D) + ulong(j4 * 128 + fn);
             const device T* v1 = (t * BK + k1 < W ? kv : pooled)
-                + ulong(max(sel[buf][k1], 0)) * D + j4 * 128 + fn;
+                + ulong(max(sel[buf][k1], 0)) * ulong(D) + ulong(j4 * 128 + fn);
             for (short np = 0; np < 4; ++np) {
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short j = 0; j < 4; ++j) {
@@ -338,6 +342,10 @@ _SOURCE = """
                 }
             }
         }
+        // Explicit end-of-PV barrier prevents AGX compiler back-edge TG-hoisting races.
+        if (t + 1 < n_tiles) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     for (short i = 0; i < 2; ++i) {
@@ -346,7 +354,7 @@ _SOURCE = """
         // row is zero, as in the native kernel.
         const float denom = l_run[i] + exp(float(sinks[head]) - m_run[i]);
         const float inv = denom == 0.0f ? 0.0f : 1.0f / denom;
-        device T* orow = out + (ulong(head) * L + qi) * D + j4 * 128 + fn;
+        device T* orow = out + (ulong(head) * ulong(L) + ulong(qi)) * ulong(D) + ulong(j4 * 128 + fn);
         for (short tn = 0; tn < 2; ++tn) {
             for (short j = 0; j < 4; ++j) {
                 const short e = tn * 8 + i * 4 + j;
@@ -410,7 +418,8 @@ def sparse_topk_attention_nax(
     ``q_token_major``); kv: [1, 1, S, 512] bf16 local rows (row 0 is absolute
     position ``offset + L - S``); pooled: [1, P, 512] bf16; topk: [1, L, K]
     uint32, temporally sorted; sinks: [H]. ``p_lo=False`` feeds P V a single
-    fp16 piece of P. Returns [1, H, L, 512] bf16.
+    bfloat16 piece of P (matching official ``bfloat16_t(p)`` PV rounding).
+    Returns [1, H, L, 512] bf16.
     """
     key = (bool(q_token_major), bool(p_lo))
     if key in _BROKEN or not nax_sparse_attention_available() or q.ndim != 4:
@@ -468,7 +477,12 @@ def sparse_topk_attention_nax(
                 params,
                 mx.array([scale], dtype=mx.float32),
             ],
-            template=[("T", mx.bfloat16), ("QT", key[0]), ("PLO", key[1])],
+            template=[
+                ("T", mx.bfloat16),
+                ("PT", mx.float16 if key[1] else mx.bfloat16),
+                ("QT", key[0]),
+                ("PLO", key[1]),
+            ],
             grid=(length * 256, heads // _HEADS_PER_GROUP, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(heads, length, _D)],

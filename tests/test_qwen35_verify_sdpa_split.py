@@ -23,6 +23,8 @@ from omlx.patches.qwen35_verify_sdpa_split import (
     _wide_causal_sdpa,
 )
 
+pytestmark = pytest.mark.gpu
+
 HQ, HKV, HD = 24, 4, 256
 
 

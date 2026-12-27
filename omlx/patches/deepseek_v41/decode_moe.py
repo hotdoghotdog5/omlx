@@ -22,24 +22,78 @@ quantization, the seven expert GEMMs, SwiGLU and the combine run in three kernel
 selected experts' packed MXFP4 / MXFP8 / affine weights read in place (weight_format).
 """
 
+import os
 from functools import cache
 
 import mlx.core as mx
 
-from . import decode_nax as DN
+from .activation import quantize_paired_swiglu_activation, quantize_swiglu_activation
+from .convert import expand_2d_mxfp8_scales_for_dequant, is_mxfp8_2d_scale_tensor
+from .routing import combine_sorted_experts
 
-_HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
+_HEADER = r"""
+#include <metal_simdgroup_matrix>
+constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+inline float e8m0(uchar s) { return s == 0 ? 0x1p-127f : as_type<float>(uint(s) << 23); }
+inline float e4m3(uint code) {
+    const uint a = code & 127u, e = a >> 3, m = a & 7u;
+    const float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
+    return (code & 128u) ? -v : v;
+}
+// act_quant scale for an amax already floored at 1e-4 (kernel.py fast_round_scale).
+inline float act_scale(float amax) {
+    const uint b = as_type<uint>(amax * (1.0f / 448.0f));
+    const int e = int((b >> 23) & 0xFFu) - 127 + int((b & 0x7FFFFFu) != 0u);
+    return as_type<float>(uint(e + 127) << 23);
+}
+// E4M3FN round-to-nearest-even of a value already clamped to [-448, 448].
+inline float round_e4m3(float v) {
+    const float a = abs(v);
+    const int step_e = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
+    const float step = as_type<float>(uint(step_e + 127) << 23);
+    const float q = min(rint(a / step) * step, 448.0f);
+    return v < 0.0f ? -q : q;
+}
+// One act_quant(inplace) element: x / s clamped, cast to fp8, times s, cast to bf16.
+inline float act_quant_value(float x, float s) {
+    return float(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
+}
+// Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
+// mantissa bits into an fp16 encoding gives value * 2^-8 (E4M3) or value * 2^-14 (E2M1) for
+// normal and subnormal codes alike. Products with act_quant-ed inputs (<= 4 significant bits,
+// magnitude >= 2^-31) are exact in fp32 either way, and multiplying the group partial by 2^8 /
+// 2^14 before the e8m0 scale is exact (no overflow or underflow at these magnitudes), so the
+// per-group partial equals the reference's partial * scale for the same summation order.
+// Codes are decoded two at a time: two codes 16 bits apart in a packed word become the two
+// fp16 halves of one half2 with the same 32-bit masks and shifts, half the integer work of
+// decoding them one by one (decode issue bounds these GEMVs: B=1..8 decode +4..9%).
+// v[j] = E2M1 code j (bits 4j..4j+3) of p, times 2^-14.
+inline void fp4_decode8(uint p, thread float* v) {
+    for (int j = 0; j < 4; ++j) {
+        const uint q = p >> (4 * j);
+        const float2 f = float2(as_type<half2>(((q & 0x00080008u) << 12) | ((q & 0x00070007u) << 9)));
+        v[j] = f.x; v[j + 4] = f.y;
+    }
+}
+// v[j] = E4M3 code j (bits 8j..8j+7) of p, times 2^-8.
+inline void fp8_decode4(uint p, thread float* v) {
+    const float2 f02 = float2(as_type<half2>(((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7)));
+    const uint q = p >> 8;
+    const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
+    v[0] = f02.x; v[1] = f13.x; v[2] = f02.y; v[3] = f13.y;
+}
 // ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
 // fp32 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
 // loaded once per step and reused for all ROWS rows. fp32 accumulation order is free.
 // The last step may cover fewer lanes (a tensor-parallel 1152-wide down projection).
-template <int K, int ROWS, typename W, typename S, typename X>
+template <int K, int ROWS, bool S2D = false, typename W, typename S, typename X>
 inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
     static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
     for (uint k = lane * 8; k < uint(K); k += 256) {
         float xv[8];
-        for (int i = 0; i < 8; ++i) xv[i] = float(x[k + i]);
+        for (int i = 0; i < 8; ++i) xv[i] = x[k + i];
         for (int r = 0; r < ROWS; ++r) {
             const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
             const uint p0 = wr[0], p1 = wr[1];
@@ -47,7 +101,8 @@ inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
             float wv[8];
             fp8_decode4(p0, wv); fp8_decode4(p1, wv + 4);
             for (int j = 0; j < 8; ++j) a += wv[j] * xv[j];
-            acc[r] += (a * 256.0f) * e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
+            const size_t sr = S2D ? size_t((row0 + r) >> 5) : size_t(row0 + r);
+            acc[r] += (a * 256.0f) * e8m0(s[sr * (K / 32) + k / 32]);
         }
     }
     for (int r = 0; r < ROWS; ++r) acc[r] = simd_sum(acc[r]);
@@ -58,7 +113,7 @@ inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
 // step and each vector's 8 values are loaded once and applied to all ROWS rows: loading x
 // per (row, vector) made the activation loads 4x the needed ones, which bound the kernel
 // from NB = 4 up (wo_b at NB = 8: 35 GB/s).
-template <int K, int ROWS, int NB, typename W, typename S, typename X>
+template <int K, int ROWS, int NB, bool S2D = false, typename W, typename S, typename X>
 inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread float* acc) {
     static_assert(K % 32 == 0, "K must be a multiple of the 32-wide scale groups");
     for (int i = 0; i < ROWS * NB; ++i) acc[i] = 0.0f;
@@ -68,7 +123,8 @@ inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread flo
             const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
             const uint p0 = wr[0], p1 = wr[1];
             fp8_decode4(p0, wv[r]); fp8_decode4(p1, wv[r] + 4);
-            sc[r] = e8m0(s[size_t(row0 + r) * (K / 32) + k / 32]);
+            const size_t sr = S2D ? size_t((row0 + r) >> 5) : size_t(row0 + r);
+            sc[r] = e8m0(s[sr * (K / 32) + k / 32]);
         }
         for (int b = 0; b < NB; ++b) {
             const auto xb = x + size_t(b) * XS + k;
@@ -94,7 +150,7 @@ inline void fp8_rows_nb(W w, S s, uint row0, X x, uint XS, uint lane, thread flo
 // equal: on real 1017 weights both match bf16(exact float64 dot) on >= 99.9% of outputs and
 // stay far inside the fp32 accumulation bound K * 2^-24 * sum|w x| (mma_accuracy.py).
 // It has threadgroup barriers: every simdgroup of the threadgroup must call it.
-template <int K, int KS, int NB, typename W, typename S, typename X>
+template <int K, int KS, int NB, bool S2D = false, typename W, typename S, typename X>
 inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
                      threadgroup float* red, threadgroup float* tile) {
     constexpr int G = K / 32;
@@ -105,7 +161,8 @@ inline void fp8_mma8(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
     simdgroup_matrix<float, 8, 8> acc, part, a, b;
     acc.thread_elements()[0] = 0.0f; acc.thread_elements()[1] = 0.0f;
     const device uchar* wrow = reinterpret_cast<const device uchar*>(w + size_t(r0 + fm) * (K / 4));
-    const auto srow = s + size_t(r0 + fm) * G;
+    const size_t sr = S2D ? size_t((r0 + fm) >> 5) : size_t(r0 + fm);
+    const auto srow = s + sr * G;
     const bool v0 = int(fn) < NB, v1 = int(fn + 1) < NB;
     const auto x0 = x + size_t(v0 ? fn : 0) * XS;
     const auto x1 = x + size_t(v1 ? fn + 1 : 0) * XS;
@@ -149,7 +206,7 @@ inline void fp4_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
     for (uint k = lane * 8 * NW; k < uint(K); k += 256 * NW) {
         float xv[8 * NW];
-        for (int i = 0; i < 8 * NW; ++i) xv[i] = float(x[k + i]);
+        for (int i = 0; i < 8 * NW; ++i) xv[i] = x[k + i];
         for (int r = 0; r < ROWS; ++r) {
             const auto wr = w + size_t(row0 + r) * (K / 8) + k / 8;
             float a = 0.0f;
@@ -439,7 +496,7 @@ inline void aff_mma8(W w, S s, B b, uint r0, X x, uint XS, uint lane, uint ks,
 // into two column tiles (vectors 0..7 -> tile0, 8..15 -> tile1). Each tile keeps the 8-vector
 // helper's per-vector arithmetic, so a vector gets the same value as from fp8_mma8 / aff_mma8.
 // red holds 2 * KS * 64 floats. Every simdgroup of the threadgroup must call it.
-template <int K, int KS, int NB, typename W, typename S, typename X>
+template <int K, int KS, int NB, bool S2D = false, typename W, typename S, typename X>
 inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
                       threadgroup float* red, threadgroup float* tile0, threadgroup float* tile1) {
     constexpr int G = K / 32;
@@ -450,7 +507,8 @@ inline void fp8_mma16(W w, S s, uint r0, X x, uint XS, uint lane, uint ks,
     simdgroup_matrix<float, 8, 8> part0, part1, a, b0, b1;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const device uchar* wrow = reinterpret_cast<const device uchar*>(w + size_t(r0 + fm) * (K / 4));
-    const auto srow = s + size_t(r0 + fm) * G;
+    const size_t sr = S2D ? size_t((r0 + fm) >> 5) : size_t(r0 + fm);
+    const auto srow = s + sr * G;
     const bool v2 = int(fn + 8) < NB, v3 = int(fn + 9) < NB;
     const auto x0 = x + size_t(fn) * XS, x1 = x + size_t(fn + 1) * XS;
     const auto x2 = x + size_t(v2 ? fn + 8 : 0) * XS, x3 = x + size_t(v3 ? fn + 9 : 0) * XS;
@@ -582,6 +640,11 @@ inline void topk_select(const device float* scores, const device float* bias, th
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+
+template <typename T>
+inline void moe_store_val(device T* p, uint idx, float v) {
+    p[idx] = T(v);
+}
 """
 
 # M1: gate scores of NB tokens + act_quant(x) shared by all experts. KS simdgroups split one
@@ -630,7 +693,7 @@ _GATE = r"""
         const uint b = gb / (DIM / 32), g = gb % (DIM / 32);
         const float v = float(x[b * DIM + g * 32 + lane]);
         const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-        store_aq(xq[b * DIM + g * 32 + lane], act_quant_value(v, s));
+        moe_store_val(xq, b * DIM + g * 32 + lane, act_quant_value(v, s));
     }
 """
 
@@ -843,48 +906,6 @@ _UP_NB_MMA = r"""
     }
 """
 
-_UP_NB_ROUTED = r"""
-    threadgroup int chosen[8];
-    threadgroup float hblock[32];
-    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
-    const uint row0 = rb * 32 + sg * 4;
-    const uint b = ys / TOPK, slot = ys % TOPK;
-    const device float* sc_b = scores + b * NE;
-    topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
-    float wsum = 0.0f;
-    for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
-    const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
-    if (tid == 0 && rb == 0 && slot == 0)
-        for (int j = 0; j < TOPK; ++j) {
-            out_idx[b * TOPK + j] = chosen[j];
-            out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-        }
-    const uint e = uint(chosen[slot]);
-    float g4[4], u4[4];
-    R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
-    R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
-    if (lane < 4) {
-        float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
-        if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
-        float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
-        h = rw * h;
-        hblock[sg * 4 + lane] = float(bfloat16_t(h));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        const float v = hblock[lane];
-        const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
-#if R2_OQH
-        hb[at] = bfloat16_t(v);
-#else
-        hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
-#endif
-    }
-"""
-
-
 # Down, routed: one threadgroup per (token x, 4 output rows y), simdgroup = routed slot; the
 # fp32 sum over slots in slot order is kept unrounded for the shared expert's addition.
 # Tokens vary fastest in dispatch order (shared experts' rows read together, as in up).
@@ -939,7 +960,8 @@ _DOWN_S_NB_MMA = r"""
 # (BatchGenerator decode, M3 Ultra, 1017 weights: B=2 -8%, B=4 +4%, B=8 +31% on matrices).
 MMA_MIN_BATCH = 4
 
-MXFP8 = DN.MXFP8
+MXFP8 = ("mxfp8", 8, 32)
+MXFP8_2D = ("mxfp8_2d", 8, 32)
 MXFP4 = ("mxfp4", 4, 32)
 
 
@@ -949,7 +971,7 @@ def use_mma(nb):
 
 def weight_format(p):
     """(mode, bits, group_size) of a projection the fused kernels read, or None: MXFP8 /
-    MXFP4 with group 32, or affine (oQ exports) with bf16 / fp16 scales and biases."""
+    MXFP8_2D / MXFP4 with group 32, or affine (oQ exports) with bf16 / fp16 scales and biases."""
     mode = getattr(p, "mode", None)
     if p is None or not getattr(p, "quantize_input", True):
         return None
@@ -957,8 +979,11 @@ def weight_format(p):
         ok = p.bits in (2, 3, 4, 5, 6, 8) and p.rscale.dtype in (mx.bfloat16, mx.float16)
         return ("oqh", p.bits, 0) if ok else None   # one group per row
     if mode in ("mxfp8", "mxfp4"):
-        fmt = MXFP8 if mode == "mxfp8" else MXFP4
-        return fmt if p.group_size == 32 and "biases" not in p else None
+        if p.group_size != 32 or "biases" in p:
+            return None
+        if mode == "mxfp8":
+            return MXFP8_2D if getattr(p, "is_2d_scales", False) else MXFP8
+        return MXFP4
     if (
         mode == "affine"
         and p.bits in (2, 3, 4, 5, 6, 8)
@@ -985,12 +1010,13 @@ def format_macros(roles):
             nb = f"{helper}_rows_nb<K_, R_, NB_, {bits}, {gs}>(w_, s_, b_, r0_, x_, xs_, l_, acc_)"
             mma = f"aff_mma8<K_, KS_, NB_, {bits}, {gs}>(w_, s_, b_, r0_, x_, xs_, l_, ks_, red_, tile_)"
             mma16 = f"aff_mma16<K_, KS_, NB_, {bits}, {gs}>(w_, s_, b_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
-        elif mode == "mxfp8":
+        elif mode in ("mxfp8", "mxfp8_2d"):
+            s2d = "true" if mode == "mxfp8_2d" else "false"
             wpr, spr = "((K_) / 4)", "((K_) / 32)"
-            rows = "fp8_rows<K_, R_>(w_, s_, r0_, x_, l_, acc_)"
-            nb = "fp8_rows_nb<K_, R_, NB_>(w_, s_, r0_, x_, xs_, l_, acc_)"
-            mma = "fp8_mma8<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, tile_)"
-            mma16 = "fp8_mma16<K_, KS_, NB_>(w_, s_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
+            rows = f"fp8_rows<K_, R_, {s2d}>(w_, s_, r0_, x_, l_, acc_)"
+            nb = f"fp8_rows_nb<K_, R_, NB_, {s2d}>(w_, s_, r0_, x_, xs_, l_, acc_)"
+            mma = f"fp8_mma8<K_, KS_, NB_, {s2d}>(w_, s_, r0_, x_, xs_, l_, ks_, red_, tile_)"
+            mma16 = f"fp8_mma16<K_, KS_, NB_, {s2d}>(w_, s_, r0_, x_, xs_, l_, ks_, red_, t0_, t1_)"
         elif mode == "oqh":
             helper = "aff16" if bits in (3, 5) else "aff8"
             wpr, spr = f"((K_) * {bits} / 32)", "1"
@@ -1021,7 +1047,13 @@ def format_macros(roles):
     return "\n".join(lines) + "\n"
 
 
-format_tag = DN.format_tag
+def format_tag(formats):
+    return "_".join(f"{'m2d' if m == 'mxfp8_2d' else m[0]}{b}g{g}" for m, b, g in formats)
+
+
+def _ephemeral_1d_scales(p):
+    fn = getattr(p, "ephemeral_1d_scales", None)
+    return fn() if callable(fn) else p.scales
 
 
 def _biases(p):
@@ -1046,37 +1078,330 @@ def _oqh_io(formats):
     return formats[0][0] == "oqh", formats[2][0] == "oqh"
 
 
+_GATE_NAX_HDR = _HEADER + """
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+"""
+
+_GATE_NAX_SRC = r"""
+// Metal 4 NAX BF16 MoE gate + act_quant(x) -> BF16 xq for ANY NB (1..64).
+// Grid: ((NE/32) * (KS*32), (NB + 15) / 16, 1), TG: (KS*32, 1, 1).
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tg_n = threadgroup_position_in_grid.x;
+const uint tg_m = threadgroup_position_in_grid.y;
+const uint m0 = tg_m * 16u;
+const uint n0 = tg_n * 32u;
+const int nb_val = nb_buf[0];
+const int m_rem = min(16, nb_val - int(m0));
+
+const uint k_per_sg = uint(DIM) / uint(KS);
+const uint k0 = sg * k_per_sg;
+
+threadgroup bfloat x_tg[KS * 16 * 32];
+threadgroup float acc_s[KS * 16 * 32];
+threadgroup bfloat* x_sg = x_tg + sg * 512u;
+
+constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                          matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc, execution_simdgroup> mm;
+auto tX = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 16>, metal::tensor_inline>(
+    x_sg, metal::extents<int, 32, 16>());
+auto W_full = metal::tensor<device bfloat, metal::extents<int, DIM, NE>, metal::tensor_inline>(
+    const_cast<device bfloat*>((const device bfloat*)w), metal::extents<int, DIM, NE>());
+auto ct = mm.template get_destination_cooperative_tensor<
+    decltype(tX), decltype(W_full.template slice<32, 32>(0, 0)), float>();
+#pragma clang loop unroll(full)
+for (uint i = 0; i < ct.get_capacity(); ++i) {
+    if (ct.is_valid_element(i)) ct[i] = 0.0f;
+}
+
+const uint xr = lane >> 3;
+const uint xc = (lane & 7u) * 4u;
+const device bfloat* xb = (const device bfloat*)x;
+for (uint k = k0; k < k0 + k_per_sg; k += 32u) {
+    #pragma clang loop unroll(full)
+    for (uint r4 = 0; r4 < 16u; r4 += 4u) {
+        const uint rr = r4 + xr;
+        *(threadgroup uint2*)(x_sg + rr * 32u + xc) = (int(rr) < m_rem)
+            ? *(const device uint2*)(xb + size_t(m0 + rr) * size_t(DIM) + k + xc)
+            : uint2(0u, 0u);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto sW = W_full.template slice<32, 32>(int(k), int(n0));
+    mm.run(tX, sW, ct);
+}
+
+auto tC = metal::tensor<threadgroup float, metal::extents<int, 32, 16>, metal::tensor_inline>(
+    acc_s + sg * 512u, metal::extents<int, 32, 16>());
+ct.store(tC);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const float inv_t = 1.0f / temp[0];
+for (uint idx = tid; idx < uint(m_rem * 32); idx += uint(KS * 32)) {
+    const uint r = idx >> 5, c = idx & 31u;
+    float d = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint s = 0; s < uint(KS); ++s) d += acc_s[s * 512u + r * 32u + c];
+    const float raw = d * inv_t;
+    const float y = metal::precise::exp(raw);
+    const float sp = raw > 20.0f ? raw
+        : (y < 1e-4f ? y * (1.0f - y * (0.5f - y * (1.0f / 3.0f))) : metal::precise::log(1.0f + y));
+    scores[(m0 + r) * uint(NE) + (n0 + c)] = metal::precise::sqrt(sp);
+}
+
+const uint n_tg_x = uint(NE) / 32u;
+const uint total_sgs = n_tg_x * uint(KS);
+const uint my_sg = tg_n * uint(KS) + sg;
+const uint groups_per_row = uint(DIM) / 32u;
+const uint total_groups = uint(m_rem) * groups_per_row;
+for (uint gb = my_sg; gb < total_groups; gb += total_sgs) {
+    const uint r = gb / groups_per_row;
+    const uint g = gb % groups_per_row;
+    const uint off = (m0 + r) * uint(DIM) + g * 32u + lane;
+    const float v = float(x[off]);
+    const float sc = act_scale(max(simd_max(abs(v)), 1e-4f));
+    xq[off] = bfloat16_t(act_quant_value(v, sc));
+}
+"""
+
+
+@cache
+def _gate_nax_bf16_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_gate_nax_bf16_rt",
+        input_names=["x", "w", "temp", "nb_buf"],
+        output_names=["scores", "xq"],
+        header=_GATE_NAX_HDR,
+        source=_GATE_NAX_SRC,
+    )
+
+
+# Wave 19: Zero-TG-SRAM Register-Direct BF16 NAX Gate with BN=16 (24 N-tiles for NE=384,
+# filling 80-core M5 Ultra GPU with KS=16 for nb<=16 and KS=8 for nb>=17).
+# Cuts 40L Gate+Route from 2.00-3.08ms -> 1.05-1.50ms (-0.8 to -1.7ms across ALL nb=6..48).
+_GATE_NAX_BN16_HDR = _GATE_NAX_HDR + r"""
+inline short2 v41g_nax_coord(uint lane) {
+    const short qid = short(lane >> 2);
+    const short fm = short((qid & 4) | ((lane >> 1) & 3));
+    const short fn = short(((qid & 2) << 2) | ((lane & 1) << 2));
+    return short2(fn, fm);
+}
+inline void v41g_nax_mma_16x16x16(
+    thread vec<float, 8>& acc,
+    vec<bfloat, 8> A,
+    vec<bfloat, 8> B) {
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; ++i) {
+        ct_a[i] = A[i];
+        ct_b[i] = B[i];
+        ct_b[8 + i] = B[i];
+        ct_c[i] = acc[i];
+        ct_c[8 + i] = 0.0f;
+    }
+    op.run(ct_a, ct_b, ct_c);
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; ++i) acc[i] = ct_c[i];
+}
+"""
+
+_GATE_NAX_BN16_SRC = r"""
+const uint tid  = thread_index_in_threadgroup;
+const uint sg   = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tg_n = threadgroup_position_in_grid.x;
+const uint tg_m = threadgroup_position_in_grid.y;
+const int  nb_val = nb_buf[0];
+
+const uint m0 = tg_m * 16u;
+const uint n0 = tg_n * 16u;
+const int  m_rem = min(16, nb_val - int(m0));
+if (m_rem <= 0) return;
+
+const short2 coord = v41g_nax_coord(lane);
+const int fm = coord.y;
+const int fn = coord.x;
+const int q4 = fn >> 2;
+
+const int n_00 = int(n0) + fm;
+const int n_01 = int(n0) + fm + 8;
+
+const uint k_per_sg = uint(DIM) / uint(KS);
+const uint k0 = sg * k_per_sg;
+
+const int r0 = min(fm, m_rem - 1);
+const int r1 = min(fm + 8, m_rem - 1);
+const bool h1 = (m_rem > 8);
+
+const device bfloat* xb = (const device bfloat*)x;
+const device bfloat* wb = (const device bfloat*)w;
+
+const device bfloat* x0  = xb + ulong(int(m0) + r0) * ulong(DIM) + ulong(k0 + uint(4 * q4));
+const device bfloat* x1  = h1 ? (xb + ulong(int(m0) + r1) * ulong(DIM) + ulong(k0 + uint(4 * q4))) : x0;
+const device bfloat* w00 = wb + ulong(n_00) * ulong(DIM) + ulong(k0 + uint(4 * q4));
+const device bfloat* w01 = wb + ulong(n_01) * ulong(DIM) + ulong(k0 + uint(4 * q4));
+
+vec<float, 8> acc0 = vec<float, 8>(0.0f);
+
+for (uint k = 0u; k < k_per_sg; k += 16u) {
+    vec<bfloat, 8> A0, B0;
+    const vec<bfloat, 4> a0 = as_type<vec<bfloat, 4>>(*(const device uint2*)(x0 + k));
+    const vec<bfloat, 4> a1 = h1 ? as_type<vec<bfloat, 4>>(*(const device uint2*)(x1 + k)) : vec<bfloat, 4>(bfloat(0.0f));
+    A0[0] = a0[0]; A0[1] = a0[1]; A0[2] = a0[2]; A0[3] = a0[3];
+    A0[4] = a1[0]; A0[5] = a1[1]; A0[6] = a1[2]; A0[7] = a1[3];
+
+    const vec<bfloat, 4> b00 = as_type<vec<bfloat, 4>>(*(const device uint2*)(w00 + k));
+    const vec<bfloat, 4> b01 = as_type<vec<bfloat, 4>>(*(const device uint2*)(w01 + k));
+    B0[0] = b00[0]; B0[1] = b00[1]; B0[2] = b00[2]; B0[3] = b00[3];
+    B0[4] = b01[0]; B0[5] = b01[1]; B0[6] = b01[2]; B0[7] = b01[3];
+
+    v41g_nax_mma_16x16x16(acc0, A0, B0);
+}
+
+threadgroup float red[KS * 16 * 16];
+threadgroup float* rp_sg = red + sg * 256u;
+#pragma clang loop unroll(full)
+for (int i = 0; i < 2; ++i) {
+    const int r = fm + 8 * i;
+    if (r < m_rem) {
+        threadgroup float* rp = rp_sg + r * 16 + fn;
+        rp[0] = acc0[4*i+0]; rp[1] = acc0[4*i+1]; rp[2] = acc0[4*i+2]; rp[3] = acc0[4*i+3];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const float inv_t = 1.0f / temp[0];
+for (uint idx = tid; idx < uint(m_rem * 16); idx += uint(KS * 32)) {
+    const uint r = idx >> 4, c = idx & 15u;
+    float d = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint s = 0; s < uint(KS); ++s) d += red[s * 256u + r * 16u + c];
+    const float raw = d * inv_t;
+    const float y = metal::precise::exp(raw);
+    const float sp = raw > 20.0f ? raw
+        : (y < 1e-4f ? y * (1.0f - y * (0.5f - y * (1.0f / 3.0f))) : metal::precise::log(1.0f + y));
+    scores[(m0 + r) * uint(NE) + (n0 + c)] = metal::precise::sqrt(sp);
+}
+
+const uint n_tg_x = uint(NE) / 16u;
+const uint total_sgs = n_tg_x * uint(KS);
+const uint my_sg = tg_n * uint(KS) + sg;
+const uint groups_per_row = uint(DIM) / 32u;
+const uint total_groups = uint(m_rem) * groups_per_row;
+for (uint gb = my_sg; gb < total_groups; gb += total_sgs) {
+    const uint r = gb / groups_per_row;
+    const uint g = gb % groups_per_row;
+    const uint off = (m0 + r) * uint(DIM) + g * 32u + lane;
+    const float v = float(xb[off]);
+    const float sc = act_scale(max(simd_max(abs(v)), 1e-4f));
+    xq[off] = bfloat16_t(act_quant_value(v, sc));
+}
+"""
+
+
+@cache
+def _gate_nax_bn16_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_decode_moe_gate_nax_bn16",
+        input_names=["x", "w", "temp", "nb_buf"],
+        output_names=["scores", "xq"],
+        header=_GATE_NAX_BN16_HDR,
+        source=_GATE_NAX_BN16_SRC,
+    )
+
+
+@cache
+def _const_i32(val: int):
+    a = mx.array([int(val)], dtype=mx.int32)
+    mx.eval(a)
+    return a
+
+
+def _nax_gate_enabled() -> bool:
+    return _env_flag("OMLX_V41_NAX_MOE_GATE", True)
+
+
 @cache
 def _gate_kernel():
     return mx.fast.metal_kernel(name="v41_decode_moe_gate", input_names=["x", "w", "temp"],
                                 output_names=["scores", "xq"], source=_GATE, header=_HEADER)
 
 
-def _gate(moe, x, config, xq_dtype=mx.float32):
+def _gate(moe, x, config, *, out_bf16: bool = False):
     """Gate scores [NB * n_experts] and act_quant(x) [NB * dim] of x: [NB, dim] bf16."""
     nb, dim, ne = x.shape[0], config.dim, config.n_routed_experts
+    if (
+        _nax_gate_enabled()
+        and mx.default_device() != mx.cpu
+        and 9 <= nb <= 128
+        and ne % 16 == 0
+        and dim % 512 == 0
+        and x.dtype == mx.bfloat16
+        and moe.gate.weight.dtype == mx.bfloat16
+    ):
+        # Wave 34: Register-direct BN=16 KS=16 NAX gate beats TG-staged _gate_nax_bf16_kernel
+        # across ALL nb=9..128 (40L: 1.91ms -> 0.66-0.82ms, -1.0 to -1.25ms, 0.00e+00 bit-exact!).
+        ks = 16
+        mt = (nb + 15) // 16
+        scores, xq_bf = _gate_nax_bn16_kernel()(
+            inputs=[mx.contiguous(x), mx.contiguous(moe.gate.weight), _const((getattr(config, "gate_temp", 1.0),)), _const_i32(nb)],
+            template=[("NE", ne), ("DIM", dim), ("KS", ks)],
+            grid=((ne // 16) * (ks * 32), mt, 1),
+            threadgroup=(ks * 32, 1, 1),
+            output_shapes=[(nb * ne,), (nb * dim,)],
+            output_dtypes=[mx.float32, mx.bfloat16],
+        )
+        return scores, (xq_bf if out_bf16 else xq_bf.astype(mx.float32))
+    if (
+        _nax_gate_enabled()
+        and mx.default_device() != mx.cpu
+        and 17 <= nb <= 128
+        and ne % 32 == 0
+        and dim % 256 == 0
+        and x.dtype == mx.bfloat16
+        and moe.gate.weight.dtype == mx.bfloat16
+    ):
+        ks = 8
+        mt = (nb + 15) // 16
+        scores, xq_bf = _gate_nax_bf16_kernel()(
+            inputs=[x, moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),)), _const_i32(nb)],
+            template=[("NE", ne), ("DIM", dim), ("KS", ks)],
+            grid=((ne // 32) * (ks * 32), mt, 1),
+            threadgroup=(ks * 32, 1, 1),
+            output_shapes=[(nb * ne,), (nb * dim,)],
+            output_dtypes=[mx.float32, mx.bfloat16],
+        )
+        return scores, (xq_bf if out_bf16 else xq_bf.astype(mx.float32))
+    if nb > 16:
+        from .quantization import quantize_activation
+        temp = float(getattr(config, "gate_temp", 1.0))
+        raw = (x.astype(mx.float32) @ moe.gate.weight.astype(mx.float32).T) / temp
+        sp = mx.where(raw > 20.0, raw, mx.log1p(mx.exp(mx.minimum(raw, 20.0))))
+        scores = mx.sqrt(sp).reshape(-1)
+        xq = quantize_activation(x, bits=8, group_size=32)
+        return scores, (xq.reshape(-1) if out_bf16 else xq.astype(mx.float32).reshape(-1))
     tpg = 256
     ks = next(k for k in (4, 2, 1) if dim % (256 * k) == 0)
     rows = tpg // 32 // ks
     n_tg = (ne + rows - 1) // rows
+    xq_dt = mx.bfloat16 if out_bf16 else mx.float32
     return _gate_kernel()(
         inputs=[x, moe.gate.weight, _const((getattr(config, "gate_temp", 1.0),))],
         template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
                   ("NB", nb)],
         grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1),
-        output_shapes=[(nb * ne,), (nb * dim,)], output_dtypes=[mx.float32, xq_dtype])
-
-
-@cache
-def _routed_up_kernel(formats):
-    header = format_macros(zip(_ROLES, formats)) + _HEADER
-    tag = format_tag(formats)
-    rot_x, rot_h = _oqh_io(formats)
-    up_inputs = ["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p"] + ["xr"] * rot_x
-    up_outputs = ["hq", "out_idx", "out_w"] + ["hb"] * rot_h
-    return mx.fast.metal_kernel(
-        name=f"v41_decode_moe_up_routed_nb_{tag}", input_names=up_inputs,
-        output_names=up_outputs, source=_UP_NB_ROUTED, header=header)
+        output_shapes=[(nb * ne,), (nb * dim,)], output_dtypes=[mx.float32, xq_dt])
 
 
 @cache
@@ -1106,48 +1431,1713 @@ def _kernels_nb(mma, formats):
     return up, down_r, down_s
 
 
-def fused_decode_moe_nb(moe, x, config, mma=None):
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _gather_qmm_enabled() -> bool:
+    return _env_flag("OMLX_V41_MOE_GATHER_QMM", True)
+
+
+def _gather_qmm_min_nb() -> int:
+    raw = os.environ.get("OMLX_V41_MOE_GATHER_QMM_MIN_NB")
+    if raw is None:
+        return 6
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 4
+
+
+def _moe_tiled_mode() -> str:
+    raw = os.environ.get("OMLX_V41_MOE_TILED_MODE", "off").strip().lower()
+    return raw if raw in ("off", "simd", "nax", "nax_tg", "auto") else "off"
+
+
+def _fused_moe_route_enabled() -> bool:
+    return _env_flag("OMLX_V41_FUSED_MOE_ROUTE", True)
+
+
+def _fused_moe_w13_enabled() -> bool:
+    return _env_flag("OMLX_V41_FUSED_MOE_W13", True)
+
+
+def _lean_moe_w2_enabled() -> bool:
+    return _env_flag("OMLX_V41_LEAN_MOE_W2", True)
+
+
+def _qmm_pad6_enabled() -> bool:
+    return _env_flag("OMLX_V41_QMM_PAD6", True)
+
+
+def qmm_pad6(x, w, scales, biases, *, group_size: int, bits: int, mode: str):
+    """Surgical zero-pad of 3..5 rows -> 6 rows for large 8-bit affine projections
+    (wq_b, wo_b, shared.w13) to hit MLX's Metal 4 NAX qmm fast path instead of slow qmv."""
+    n = int(x.shape[0])
+    scales_use = scales
+    if (
+        mode == "mxfp8"
+        and scales_use is not None
+        and is_mxfp8_2d_scale_tensor(scales_use, int(w.shape[0]), int(x.shape[-1]))
+    ):
+        scales_use = expand_2d_mxfp8_scales_for_dequant(scales_use, int(w.shape[0]))
+    if (
+        _qmm_pad6_enabled()
+        and mode == "affine"
+        and bits == 8
+        and 3 <= n <= 5
+        and int(x.shape[-1]) >= 1024
+        and int(w.shape[0]) * int(x.shape[-1]) >= 20_000_000
+        and mx.default_device() != mx.cpu
+    ):
+        x_pad = mx.pad(x, [(0, 6 - n), (0, 0)])
+        return mx.quantized_matmul(
+            x_pad, w, scales_use, biases, transpose=True, group_size=group_size, bits=bits, mode=mode
+        )[:n]
+    return mx.quantized_matmul(
+        x, w, scales_use, biases, transpose=True, group_size=group_size, bits=bits, mode=mode
+    )
+
+
+_ROUTE_SORT_TILE_SRC = r"""
+const uint nb      = uint(scores_shape[0]);
+const int  m_slots = int(nb) * TOPK;
+const uint tid     = thread_index_in_threadgroup;
+const uint lane    = thread_index_in_simdgroup;
+const uint sg      = simdgroup_index_in_threadgroup;
+
+threadgroup int        sel_e[1024];
+threadgroup float      sel_w[1024];
+threadgroup atomic_int counts[NE];
+threadgroup int        off_e[NE];
+threadgroup int        sg_c_tot[16];
+threadgroup int        sg_t_tot[16];
+
+for (uint e = tid; e < uint(NE); e += 256u) {
+    atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint t = sg; t < nb; t += 8u) {
+    const device float* sc_row = scores + size_t(t) * size_t(NE);
+    constexpr int PER_LANE = (NE + 31) / 32;
+    float bval[PER_LANE];
+    float sval[PER_LANE];
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < PER_LANE; ++j) {
+        const uint e = lane + uint(j) * 32u;
+        if (e < uint(NE)) {
+            const float sv = sc_row[e];
+            sval[j] = sv;
+            bval[j] = sv + float(bias[e]);
+        } else {
+            sval[j] = 0.0f;
+            bval[j] = -INFINITY;
+        }
+    }
+
+    int   top_e[TOPK];
+    float top_s[TOPK];
+    float sum_w = 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < TOPK; ++k) {
+        float best_v = -INFINITY;
+        int   best_e = NE;
+        float best_s = 0.0f;
+        int   best_j = -1;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < PER_LANE; ++j) {
+            const int e = int(lane) + j * 32;
+            if (bval[j] > best_v || (bval[j] == best_v && e < best_e)) {
+                best_v = bval[j];
+                best_e = e;
+                best_s = sval[j];
+                best_j = j;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_xor(best_v, off);
+            const int   oe = simd_shuffle_xor(best_e, off);
+            const float os = simd_shuffle_xor(best_s, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+                best_s = os;
+            }
+        }
+        top_e[k] = best_e;
+        top_s[k] = best_s;
+        sum_w += best_s;
+        if (best_j >= 0 && int(lane) + best_j * 32 == best_e) {
+            bval[best_j] = -INFINITY;
+        }
+    }
+
+    if (lane < uint(TOPK)) {
+        const float rscale = route_scale[0];
+        const float w_norm = (top_s[lane] / (sum_w + 1e-20f)) * rscale;
+        const uint slot = t * uint(TOPK) + lane;
+        const int  e_sel = top_e[lane];
+        sel_e[slot] = e_sel;
+        sel_w[slot] = w_norm;
+        flat_idx_out[slot] = e_sel;
+        w_2d_out[slot] = w_norm;
+        atomic_fetch_add_explicit(&counts[e_sel], 1, memory_order_relaxed);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Parallel exclusive prefix sum of counts & tile counts across NE <= 512 using 256 threads
+const uint e0 = tid;
+const uint e1 = tid + 256u;
+const int c0 = (e0 < uint(NE)) ? atomic_load_explicit(&counts[e0], memory_order_relaxed) : 0;
+const int t0 = (c0 + BM - 1) / BM;
+const int c1 = (e1 < uint(NE)) ? atomic_load_explicit(&counts[e1], memory_order_relaxed) : 0;
+const int t1 = (c1 + BM - 1) / BM;
+
+const int pc0 = simd_prefix_exclusive_sum(c0);
+const int pt0 = simd_prefix_exclusive_sum(t0);
+const int pc1 = simd_prefix_exclusive_sum(c1);
+const int pt1 = simd_prefix_exclusive_sum(t1);
+
+if (lane == 31u) {
+    sg_c_tot[sg]      = pc0 + c0;
+    sg_t_tot[sg]      = pt0 + t0;
+    sg_c_tot[sg + 8u] = pc1 + c1;
+    sg_t_tot[sg + 8u] = pt1 + t1;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0u) {
+    const int vc = (lane < 16u) ? sg_c_tot[lane] : 0;
+    const int vt = (lane < 16u) ? sg_t_tot[lane] : 0;
+    const int p_vc = simd_prefix_exclusive_sum(vc);
+    const int p_vt = simd_prefix_exclusive_sum(vt);
+    if (lane < 16u) {
+        sg_c_tot[lane] = p_vc;
+        sg_t_tot[lane] = p_vt;
+    }
+    if (lane == 16u) {
+        offsets_out[NE] = p_vc;
+        tile_table_out[0] = p_vt;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (e0 < uint(NE)) {
+    const int o0 = sg_c_tot[sg] + pc0;
+    const int to0 = sg_t_tot[sg] + pt0;
+    offsets_out[e0] = o0;
+    off_e[e0] = o0;
+    if (c0 > 0) {
+        int rem = c0;
+        int y = o0;
+        int nt = to0;
+        while (rem > 0) {
+            const int bm = min(BM, rem);
+            tile_table_out[1 + nt * 3 + 0] = int(e0);
+            tile_table_out[1 + nt * 3 + 1] = y;
+            tile_table_out[1 + nt * 3 + 2] = bm;
+            ++nt;
+            y += bm;
+            rem -= bm;
+        }
+    }
+}
+if (e1 < uint(NE)) {
+    const int o1 = sg_c_tot[sg + 8u] + pc1;
+    const int to1 = sg_t_tot[sg + 8u] + pt1;
+    offsets_out[e1] = o1;
+    off_e[e1] = o1;
+    if (c1 > 0) {
+        int rem = c1;
+        int y = o1;
+        int nt = to1;
+        while (rem > 0) {
+            const int bm = min(BM, rem);
+            tile_table_out[1 + nt * 3 + 0] = int(e1);
+            tile_table_out[1 + nt * 3 + 1] = y;
+            tile_table_out[1 + nt * 3 + 2] = bm;
+            ++nt;
+            y += bm;
+            rem -= bm;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int i = int(tid); i < m_slots; i += 256) {
+    const int e = sel_e[i];
+    int rank = 0;
+    for (int j = 0; j < i; ++j) {
+        rank += (sel_e[j] == e) ? 1 : 0;
+    }
+    const int pos = off_e[e] + rank;
+    rhs_sorted_out[pos] = uint(e);
+    tok_idx_out[pos] = i / TOPK;
+    inverse_out[i] = pos;
+    w_sorted_out[pos] = sel_w[i];
+}
+"""
+
+
+@cache
+def _route_sort_tile_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_moe_route_sort_tile",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=[
+            "rhs_sorted_out",
+            "tok_idx_out",
+            "inverse_out",
+            "w_sorted_out",
+            "offsets_out",
+            "tile_table_out",
+            "flat_idx_out",
+            "w_2d_out",
+        ],
+        source=_ROUTE_SORT_TILE_SRC,
+    )
+
+
+# Wave 19: 1024-thread (32-SG) wide route_sort_tile (1 SG per token up to NB=32, max 2/SG at NB=48).
+_ROUTE_SORT_TILE_WIDE_SRC = r"""
+const uint nb      = uint(scores_shape[0]);
+const int  m_slots = int(nb) * TOPK;
+const uint tid     = thread_index_in_threadgroup;
+const uint lane    = thread_index_in_simdgroup;
+const uint sg      = simdgroup_index_in_threadgroup;
+
+threadgroup int        sel_e[1024];
+threadgroup float      sel_w[1024];
+threadgroup atomic_int counts[NE];
+threadgroup int        off_e[NE];
+threadgroup int        sg_c_tot[16];
+threadgroup int        sg_t_tot[16];
+
+if (tid < uint(NE)) {
+    atomic_store_explicit(&counts[tid], 0, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint t = sg; t < nb; t += 32u) {
+    const device float* sc_row = scores + size_t(t) * size_t(NE);
+    constexpr int PER_LANE = (NE + 31) / 32;
+    float bval[PER_LANE];
+    float sval[PER_LANE];
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < PER_LANE; ++j) {
+        const uint e = lane + uint(j) * 32u;
+        if (e < uint(NE)) {
+            const float sv = sc_row[e];
+            sval[j] = sv;
+            bval[j] = sv + float(bias[e]);
+        } else {
+            sval[j] = 0.0f;
+            bval[j] = -INFINITY;
+        }
+    }
+
+    int   top_e[TOPK];
+    float top_s[TOPK];
+    float sum_w = 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < TOPK; ++k) {
+        float best_v = -INFINITY;
+        int   best_e = NE;
+        float best_s = 0.0f;
+        int   best_j = -1;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < PER_LANE; ++j) {
+            const int e = int(lane) + j * 32;
+            if (bval[j] > best_v || (bval[j] == best_v && e < best_e)) {
+                best_v = bval[j];
+                best_e = e;
+                best_s = sval[j];
+                best_j = j;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_xor(best_v, off);
+            const int   oe = simd_shuffle_xor(best_e, off);
+            const float os = simd_shuffle_xor(best_s, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+                best_s = os;
+            }
+        }
+        top_e[k] = best_e;
+        top_s[k] = best_s;
+        sum_w += best_s;
+        if (best_j >= 0 && int(lane) + best_j * 32 == best_e) {
+            bval[best_j] = -INFINITY;
+        }
+    }
+
+    if (lane < uint(TOPK)) {
+        const float rscale = route_scale[0];
+        const float w_norm = (top_s[lane] / (sum_w + 1e-20f)) * rscale;
+        const uint slot = t * uint(TOPK) + lane;
+        const int  e_sel = top_e[lane];
+        sel_e[slot] = e_sel;
+        sel_w[slot] = w_norm;
+        flat_idx_out[slot] = e_sel;
+        w_2d_out[slot] = w_norm;
+        atomic_fetch_add_explicit(&counts[e_sel], 1, memory_order_relaxed);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+int c0 = 0, t0 = 0, pc0 = 0, pt0 = 0;
+if (sg < 16u) {
+    c0 = (tid < uint(NE)) ? atomic_load_explicit(&counts[tid], memory_order_relaxed) : 0;
+    t0 = (c0 + BM - 1) / BM;
+    pc0 = simd_prefix_exclusive_sum(c0);
+    pt0 = simd_prefix_exclusive_sum(t0);
+    if (lane == 31u) {
+        sg_c_tot[sg] = pc0 + c0;
+        sg_t_tot[sg] = pt0 + t0;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0u) {
+    const int vc = (lane < 16u) ? sg_c_tot[lane] : 0;
+    const int vt = (lane < 16u) ? sg_t_tot[lane] : 0;
+    const int p_vc = simd_prefix_exclusive_sum(vc);
+    const int p_vt = simd_prefix_exclusive_sum(vt);
+    if (lane < 16u) {
+        sg_c_tot[lane] = p_vc;
+        sg_t_tot[lane] = p_vt;
+    }
+    if (lane == 16u) {
+        offsets_out[NE] = p_vc;
+        tile_table_out[0] = p_vt;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid < uint(NE)) {
+    const int o0 = sg_c_tot[sg] + pc0;
+    const int to0 = sg_t_tot[sg] + pt0;
+    offsets_out[tid] = o0;
+    off_e[tid] = o0;
+    if (c0 > 0) {
+        int rem = c0;
+        int y = o0;
+        int nt = to0;
+        while (rem > 0) {
+            const int bm = min(BM, rem);
+            tile_table_out[1 + nt * 3 + 0] = int(tid);
+            tile_table_out[1 + nt * 3 + 1] = y;
+            tile_table_out[1 + nt * 3 + 2] = bm;
+            ++nt;
+            y += bm;
+            rem -= bm;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (int(tid) < m_slots) {
+    const int e = sel_e[tid];
+    int rank = 0;
+    for (int j = 0; j < int(tid); ++j) {
+        rank += (sel_e[j] == e) ? 1 : 0;
+    }
+    const int pos = off_e[e] + rank;
+    rhs_sorted_out[pos] = uint(e);
+    tok_idx_out[pos] = int(tid) / TOPK;
+    inverse_out[tid] = pos;
+    w_sorted_out[pos] = sel_w[tid];
+}
+"""
+
+
+@cache
+def _route_sort_tile_wide_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_moe_route_sort_tile_wide",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=[
+            "rhs_sorted_out",
+            "tok_idx_out",
+            "inverse_out",
+            "w_sorted_out",
+            "offsets_out",
+            "tile_table_out",
+            "flat_idx_out",
+            "w_2d_out",
+        ],
+        source=_ROUTE_SORT_TILE_WIDE_SRC,
+    )
+
+
+# Wave 36: 1-stage 512-thread O(1) TG-atomic counting-sort route (for 1 <= nb <= 24;
+# eliminates O(M^2) serial rank loop & 1024-thread register spill; -0.19..-0.29ms/40L, 0.00e+00 exact).
+_ROUTE_1S_CSORT_SRC = r"""
+const uint nb      = uint(scores_shape[0]);
+const int  m_slots = int(nb) * TOPK;
+const uint tid     = thread_index_in_threadgroup;
+const uint lane    = thread_index_in_simdgroup;
+const uint sg      = simdgroup_index_in_threadgroup;
+
+threadgroup int        sel_e[1024];
+threadgroup float      sel_w[1024];
+threadgroup atomic_int counts[NE];
+threadgroup int        sg_c_tot[16];
+threadgroup int        sg_t_tot[16];
+
+if (tid < uint(NE)) {
+    atomic_store_explicit(&counts[tid], 0, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint t = sg; t < nb; t += 16u) {
+    const device float* sc_row = scores + size_t(t) * size_t(NE);
+    constexpr int PER_LANE = (NE + 31) / 32;
+    float bval[PER_LANE];
+    float sval[PER_LANE];
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < PER_LANE; ++j) {
+        const uint e = lane + uint(j) * 32u;
+        if (e < uint(NE)) {
+            const float sv = sc_row[e];
+            sval[j] = sv;
+            bval[j] = sv + float(bias[e]);
+        } else {
+            sval[j] = 0.0f;
+            bval[j] = -INFINITY;
+        }
+    }
+
+    int   top_e[TOPK];
+    float top_s[TOPK];
+    float sum_w = 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (int k = 0; k < TOPK; ++k) {
+        float best_v = -INFINITY;
+        int   best_e = NE;
+        float best_s = 0.0f;
+        int   best_j = -1;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < PER_LANE; ++j) {
+            const int e = int(lane) + j * 32;
+            if (bval[j] > best_v || (bval[j] == best_v && e < best_e)) {
+                best_v = bval[j];
+                best_e = e;
+                best_s = sval[j];
+                best_j = j;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_xor(best_v, off);
+            const int   oe = simd_shuffle_xor(best_e, off);
+            const float os = simd_shuffle_xor(best_s, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+                best_s = os;
+            }
+        }
+        top_e[k] = best_e;
+        top_s[k] = best_s;
+        sum_w += best_s;
+        if (best_j >= 0 && int(lane) + best_j * 32 == best_e) {
+            bval[best_j] = -INFINITY;
+        }
+    }
+
+    if (lane < uint(TOPK)) {
+        const float rscale = route_scale[0];
+        const float w_norm = (top_s[lane] / (sum_w + 1e-20f)) * rscale;
+        const uint slot = t * uint(TOPK) + lane;
+        const int  e_sel = top_e[lane];
+        sel_e[slot] = e_sel;
+        sel_w[slot] = w_norm;
+        flat_idx_out[slot] = e_sel;
+        w_2d_out[slot] = w_norm;
+        atomic_fetch_add_explicit(&counts[e_sel], 1, memory_order_relaxed);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int c0  = (tid < uint(NE)) ? atomic_load_explicit(&counts[tid], memory_order_relaxed) : 0;
+const int t0  = (c0 + BM - 1) / BM;
+const int pc0 = simd_prefix_exclusive_sum(c0);
+const int pt0 = simd_prefix_exclusive_sum(t0);
+if (lane == 31u) {
+    sg_c_tot[sg] = pc0 + c0;
+    sg_t_tot[sg] = pt0 + t0;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0u) {
+    const int vc   = (lane < 16u) ? sg_c_tot[lane] : 0;
+    const int vt   = (lane < 16u) ? sg_t_tot[lane] : 0;
+    const int p_vc = simd_prefix_exclusive_sum(vc);
+    const int p_vt = simd_prefix_exclusive_sum(vt);
+    if (lane < 16u) {
+        sg_c_tot[lane] = p_vc;
+        sg_t_tot[lane] = p_vt;
+    }
+    if (lane == 16u) {
+        offsets_out[NE] = p_vc;
+        tile_table_out[0] = p_vt;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid < uint(NE)) {
+    const int o0  = sg_c_tot[sg] + pc0;
+    const int to0 = sg_t_tot[sg] + pt0;
+    offsets_out[tid] = o0;
+    atomic_store_explicit(&counts[tid], o0, memory_order_relaxed);
+    if (c0 > 0) {
+        int rem = c0;
+        int y   = o0;
+        int nt  = to0;
+        while (rem > 0) {
+            const int bm = min(BM, rem);
+            tile_table_out[1 + nt * 3 + 0] = int(tid);
+            tile_table_out[1 + nt * 3 + 1] = y;
+            tile_table_out[1 + nt * 3 + 2] = bm;
+            ++nt;
+            y += bm;
+            rem -= bm;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int slot = int(tid); slot < m_slots; slot += 512) {
+    const int e = sel_e[slot];
+    const int pos = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
+    rhs_sorted_out[pos] = uint(e);
+    tok_idx_out[pos]    = slot / TOPK;
+    inverse_out[slot]   = pos;
+    w_sorted_out[pos]   = sel_w[slot];
+}
+"""
+
+
+# Wave 36: 2-stage parallel TopK (nb TGs x 32T across GPU cores) + 512-thread register-cached
+# O(1) TG-atomic counting sort (for nb >= 25; -0.45..-0.78ms/40L at nb=40..64, 0.00e+00 exact).
+_ROUTE_S1_TOPK_SRC = r"""
+const uint t    = threadgroup_position_in_grid.x;
+const uint lane = thread_index_in_simdgroup;
+
+const device float* sc_row = scores + size_t(t) * size_t(NE);
+constexpr int PER_LANE = (NE + 31) / 32;
+float bval[PER_LANE];
+float sval[PER_LANE];
+#pragma clang loop unroll(full)
+for (int j = 0; j < PER_LANE; ++j) {
+    const uint e = lane + uint(j) * 32u;
+    if (e < uint(NE)) {
+        const float sv = sc_row[e];
+        sval[j] = sv;
+        bval[j] = sv + float(bias[e]);
+    } else {
+        sval[j] = 0.0f;
+        bval[j] = -INFINITY;
+    }
+}
+
+int   top_e[TOPK];
+float top_s[TOPK];
+float sum_w = 0.0f;
+
+#pragma clang loop unroll(full)
+for (int k = 0; k < TOPK; ++k) {
+    float best_v = -INFINITY;
+    int   best_e = NE;
+    float best_s = 0.0f;
+    int   best_j = -1;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < PER_LANE; ++j) {
+        const int e = int(lane) + j * 32;
+        if (bval[j] > best_v || (bval[j] == best_v && e < best_e)) {
+            best_v = bval[j];
+            best_e = e;
+            best_s = sval[j];
+            best_j = j;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov = simd_shuffle_xor(best_v, off);
+        const int   oe = simd_shuffle_xor(best_e, off);
+        const float os = simd_shuffle_xor(best_s, off);
+        if (ov > best_v || (ov == best_v && oe < best_e)) {
+            best_v = ov;
+            best_e = oe;
+            best_s = os;
+        }
+    }
+    top_e[k] = best_e;
+    top_s[k] = best_s;
+    sum_w += best_s;
+    if (best_j >= 0 && int(lane) + best_j * 32 == best_e) {
+        bval[best_j] = -INFINITY;
+    }
+}
+
+if (lane < uint(TOPK)) {
+    const float rscale = route_scale[0];
+    const float w_norm = (top_s[lane] / (sum_w + 1e-20f)) * rscale;
+    const uint slot = t * uint(TOPK) + lane;
+    flat_idx_out[slot] = top_e[lane];
+    w_2d_out[slot] = w_norm;
+}
+"""
+
+
+_ROUTE_S2_CSORT_SRC = r"""
+const int  m_slots = int(flat_idx_shape[0]);
+const uint tid     = thread_index_in_threadgroup;
+const uint lane    = thread_index_in_simdgroup;
+const uint sg      = simdgroup_index_in_threadgroup;
+
+threadgroup atomic_int counts[NE];
+threadgroup int        sg_c_tot[16];
+threadgroup int        sg_t_tot[16];
+
+if (tid < uint(NE)) {
+    atomic_store_explicit(&counts[tid], 0, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int slot0 = int(tid);
+const int slot1 = int(tid) + 512;
+int   e0 = -1, e1 = -1;
+float w0 = 0.0f, w1 = 0.0f;
+if (slot0 < m_slots) {
+    e0 = flat_idx[slot0];
+    w0 = w_2d[slot0];
+    atomic_fetch_add_explicit(&counts[e0], 1, memory_order_relaxed);
+}
+if (slot1 < m_slots) {
+    e1 = flat_idx[slot1];
+    w1 = w_2d[slot1];
+    atomic_fetch_add_explicit(&counts[e1], 1, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int c0  = (tid < uint(NE)) ? atomic_load_explicit(&counts[tid], memory_order_relaxed) : 0;
+const int t0  = (c0 + BM - 1) / BM;
+const int pc0 = simd_prefix_exclusive_sum(c0);
+const int pt0 = simd_prefix_exclusive_sum(t0);
+if (lane == 31u) {
+    sg_c_tot[sg] = pc0 + c0;
+    sg_t_tot[sg] = pt0 + t0;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0u) {
+    const int vc   = (lane < 16u) ? sg_c_tot[lane] : 0;
+    const int vt   = (lane < 16u) ? sg_t_tot[lane] : 0;
+    const int p_vc = simd_prefix_exclusive_sum(vc);
+    const int p_vt = simd_prefix_exclusive_sum(vt);
+    if (lane < 16u) {
+        sg_c_tot[lane] = p_vc;
+        sg_t_tot[lane] = p_vt;
+    }
+    if (lane == 16u) {
+        offsets_out[NE] = p_vc;
+        tile_table_out[0] = p_vt;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid < uint(NE)) {
+    const int o0  = sg_c_tot[sg] + pc0;
+    const int to0 = sg_t_tot[sg] + pt0;
+    offsets_out[tid] = o0;
+    atomic_store_explicit(&counts[tid], o0, memory_order_relaxed);
+    if (c0 > 0) {
+        int rem = c0;
+        int y   = o0;
+        int nt  = to0;
+        while (rem > 0) {
+            const int bm = min(BM, rem);
+            tile_table_out[1 + nt * 3 + 0] = int(tid);
+            tile_table_out[1 + nt * 3 + 1] = y;
+            tile_table_out[1 + nt * 3 + 2] = bm;
+            ++nt;
+            y += bm;
+            rem -= bm;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (slot0 < m_slots) {
+    const int pos = atomic_fetch_add_explicit(&counts[e0], 1, memory_order_relaxed);
+    rhs_sorted_out[pos] = uint(e0);
+    tok_idx_out[pos]    = slot0 / TOPK;
+    inverse_out[slot0]  = pos;
+    w_sorted_out[pos]   = w0;
+}
+if (slot1 < m_slots) {
+    const int pos = atomic_fetch_add_explicit(&counts[e1], 1, memory_order_relaxed);
+    rhs_sorted_out[pos] = uint(e1);
+    tok_idx_out[pos]    = slot1 / TOPK;
+    inverse_out[slot1]  = pos;
+    w_sorted_out[pos]   = w1;
+}
+"""
+
+
+@cache
+def _route_1s_csort_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_moe_route_1s_csort",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=[
+            "rhs_sorted_out",
+            "tok_idx_out",
+            "inverse_out",
+            "w_sorted_out",
+            "offsets_out",
+            "tile_table_out",
+            "flat_idx_out",
+            "w_2d_out",
+        ],
+        source=_ROUTE_1S_CSORT_SRC,
+    )
+
+
+@cache
+def _route_s1_topk_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_moe_route_s1_topk",
+        input_names=["scores", "bias", "route_scale"],
+        output_names=["flat_idx_out", "w_2d_out"],
+        source=_ROUTE_S1_TOPK_SRC,
+    )
+
+
+@cache
+def _route_s2_csort_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_moe_route_s2_csort",
+        input_names=["flat_idx", "w_2d"],
+        output_names=[
+            "rhs_sorted_out",
+            "tok_idx_out",
+            "inverse_out",
+            "w_sorted_out",
+            "offsets_out",
+            "tile_table_out",
+        ],
+        source=_ROUTE_S2_CSORT_SRC,
+    )
+
+
+_GATE_SPLITK_NAX_SRC = r"""
+constexpr int BM_TILE = USE_32 ? 32 : 16;
+const uint lane = thread_index_in_simdgroup;
+const int tile_n = int(threadgroup_position_in_grid.x);
+const int sk_id = int(threadgroup_position_in_grid.y);
+const int nb = nb_buf[0];
+
+{
+    const int n_tgs_tot = (NE / 32) * SPLIT_K;
+    const int tg_lin = sk_id * (NE / 32) + tile_n;
+    const int n_qgrps = nb * (DIM / 32);
+    for (int gq = tg_lin; gq < n_qgrps; gq += n_tgs_tot) {
+        const ulong off = ulong(gq) * 32ul + ulong(lane);
+        const float v = float(x[off]);
+        const float sc = v41_act_scale_f(max(simd_max(abs(v)), 1e-4f));
+        xq[off] = v41_act_quant_bf16(v, sc);
+    }
+}
+
+const short2 coord = v41_nax_coord(lane);
+const int fm = coord.y;
+const int fn = coord.x;
+const int q4 = fn >> 2;
+const int n0 = tile_n * 32;
+
+const int k_per = DIM / SPLIT_K;
+const int k_start = sk_id * k_per;
+const int k_end = k_start + k_per;
+
+const device bfloat* w00 = gw + ulong(n0 + fm) * ulong(DIM) + ulong(4 * q4);
+const device bfloat* w01 = gw + ulong(n0 + fm + 8) * ulong(DIM) + ulong(4 * q4);
+const device bfloat* w10 = gw + ulong(n0 + 16 + fm) * ulong(DIM) + ulong(4 * q4);
+const device bfloat* w11 = gw + ulong(n0 + 16 + fm + 8) * ulong(DIM) + ulong(4 * q4);
+
+const device bfloat* x0 = x + ulong(min(fm, nb - 1)) * ulong(DIM) + ulong(4 * q4);
+const device bfloat* x1 = x + ulong(min(fm + 8, nb - 1)) * ulong(DIM) + ulong(4 * q4);
+const device bfloat* x2 = USE_32 ? (x + ulong(min(fm + 16, nb - 1)) * ulong(DIM) + ulong(4 * q4)) : x0;
+const device bfloat* x3 = USE_32 ? (x + ulong(min(fm + 24, nb - 1)) * ulong(DIM) + ulong(4 * q4)) : x1;
+const device bfloat* x4 = HAS_TAIL16 ? (x + ulong(min(32 + fm, nb - 1)) * ulong(DIM) + ulong(4 * q4)) : x0;
+const device bfloat* x5 = HAS_TAIL16 ? (x + ulong(min(32 + fm + 8, nb - 1)) * ulong(DIM) + ulong(4 * q4)) : x1;
+
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    BM_TILE, 32, 16, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto ct_c = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ct_a)>,
+    metal::remove_addrspace_t<decltype(ct_b)>,
+    float>();
+#pragma clang loop unroll(full)
+for (short i = 0; i < (USE_32 ? 32 : 16); ++i) ct_c[i] = 0.0f;
+
+constexpr auto desc16 = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 16, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc16, metal::execution_simdgroup> op16;
+auto ct_a16 = op16.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+auto ct_b16 = op16.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto ct_c16 = op16.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ct_a16)>,
+    metal::remove_addrspace_t<decltype(ct_b16)>,
+    float>();
+if (HAS_TAIL16) {
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 16; ++i) ct_c16[i] = 0.0f;
+}
+
+for (int k = k_start; k < k_end; k += 16) {
+    const packed_bfloat4 b00 = *(const device packed_bfloat4*)(w00 + k);
+    const packed_bfloat4 b01 = *(const device packed_bfloat4*)(w01 + k);
+    const packed_bfloat4 b10 = *(const device packed_bfloat4*)(w10 + k);
+    const packed_bfloat4 b11 = *(const device packed_bfloat4*)(w11 + k);
+    ct_b[0] = b00[0]; ct_b[1] = b00[1]; ct_b[2] = b00[2]; ct_b[3] = b00[3];
+    ct_b[4] = b01[0]; ct_b[5] = b01[1]; ct_b[6] = b01[2]; ct_b[7] = b01[3];
+    ct_b[8] = b10[0]; ct_b[9] = b10[1]; ct_b[10] = b10[2]; ct_b[11] = b10[3];
+    ct_b[12] = b11[0]; ct_b[13] = b11[1]; ct_b[14] = b11[2]; ct_b[15] = b11[3];
+
+    const packed_bfloat4 a0 = *(const device packed_bfloat4*)(x0 + k);
+    const packed_bfloat4 a1 = *(const device packed_bfloat4*)(x1 + k);
+    ct_a[0] = a0[0]; ct_a[1] = a0[1]; ct_a[2] = a0[2]; ct_a[3] = a0[3];
+    ct_a[4] = a1[0]; ct_a[5] = a1[1]; ct_a[6] = a1[2]; ct_a[7] = a1[3];
+    if (USE_32) {
+        const packed_bfloat4 a2 = *(const device packed_bfloat4*)(x2 + k);
+        const packed_bfloat4 a3 = *(const device packed_bfloat4*)(x3 + k);
+        ct_a[8]  = a2[0]; ct_a[9]  = a2[1]; ct_a[10] = a2[2]; ct_a[11] = a2[3];
+        ct_a[12] = a3[0]; ct_a[13] = a3[1]; ct_a[14] = a3[2]; ct_a[15] = a3[3];
+    }
+    op.run(ct_a, ct_b, ct_c);
+    if (HAS_TAIL16) {
+        const packed_bfloat4 a4 = *(const device packed_bfloat4*)(x4 + k);
+        const packed_bfloat4 a5 = *(const device packed_bfloat4*)(x5 + k);
+        ct_a16[0] = a4[0]; ct_a16[1] = a4[1]; ct_a16[2] = a4[2]; ct_a16[3] = a4[3];
+        ct_a16[4] = a5[0]; ct_a16[5] = a5[1]; ct_a16[6] = a5[2]; ct_a16[7] = a5[3];
+        #pragma clang loop unroll(full)
+        for (short bi_i = 0; bi_i < 16; ++bi_i) ct_b16[bi_i] = ct_b[bi_i];
+        op16.run(ct_a16, ct_b16, ct_c16);
+    }
+}
+
+const ulong base_sk = ulong(sk_id) * ulong(nb) * ulong(NE);
+if (!USE_32) {
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 2; ++i) {
+        const int r = fm + 8 * i;
+        if (r < nb) {
+            device float* yp = p_scores + base_sk + ulong(r) * ulong(NE) + ulong(n0 + fn);
+            yp[0]  = ct_c[4*i+0];   yp[1]  = ct_c[4*i+1];
+            yp[2]  = ct_c[4*i+2];   yp[3]  = ct_c[4*i+3];
+            yp[16] = ct_c[8+4*i+0]; yp[17] = ct_c[8+4*i+1];
+            yp[18] = ct_c[8+4*i+2]; yp[19] = ct_c[8+4*i+3];
+        }
+    }
+} else {
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 32; ++i) {
+        auto idx = ct_c.get_multidimensional_index(i);
+        const int r = int(idx[1]);
+        if (r < nb) {
+            p_scores[base_sk + ulong(r) * ulong(NE) + ulong(n0 + int(idx[0]))] = ct_c[i];
+        }
+    }
+    if (HAS_TAIL16) {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 2; ++i) {
+            const int r = 32 + fm + 8 * i;
+            if (r < nb) {
+                device float* yp = p_scores + base_sk + ulong(r) * ulong(NE) + ulong(n0 + fn);
+                yp[0]  = ct_c16[4*i+0];   yp[1]  = ct_c16[4*i+1];
+                yp[2]  = ct_c16[4*i+2];   yp[3]  = ct_c16[4*i+3];
+                yp[16] = ct_c16[8+4*i+0]; yp[17] = ct_c16[8+4*i+1];
+                yp[18] = ct_c16[8+4*i+2]; yp[19] = ct_c16[8+4*i+3];
+            }
+        }
+    }
+}
+"""
+
+_ROUTE_SORT_TILE_SPLITK_SRC = (
+    _ROUTE_SORT_TILE_SRC
+    .replace("const uint nb      = uint(scores_shape[0]);", "const uint nb      = uint(p_scores_shape[1]);")
+    .replace("const device float* sc_row = scores + size_t(t) * size_t(NE);", "const float inv_temp = 1.0f / gate_temp[0];")
+    .replace(
+        "const float sv = sc_row[e];",
+        """float raw = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int sk = 0; sk < SPLIT_K; ++sk) {
+                raw += p_scores[(ulong(sk) * ulong(nb) + ulong(t)) * ulong(NE) + ulong(e)];
+            }
+            raw *= inv_temp;
+            const float sp = (raw > 20.0f) ? raw : log(1.0f + exp(raw));
+            const float sv = sqrt(sp);""",
+    )
+)
+
+
+@cache
+def _gate_splitk_nax_kernel():
+    from .moe_expert_tiled import _FUSED_NAX_HDR
+
+    return mx.fast.metal_kernel(
+        name="v41_moe_gate_splitk_nax",
+        input_names=["x", "gw", "nb_buf"],
+        output_names=["p_scores", "xq"],
+        header=_FUSED_NAX_HDR,
+        source=_GATE_SPLITK_NAX_SRC,
+    )
+
+
+@cache
+def _route_sort_tile_splitk_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_moe_route_sort_tile_splitk",
+        input_names=["p_scores", "bias", "route_scale", "gate_temp"],
+        output_names=[
+            "rhs_sorted_out",
+            "tok_idx_out",
+            "inverse_out",
+            "w_sorted_out",
+            "offsets_out",
+            "tile_table_out",
+            "flat_idx_out",
+            "w_2d_out",
+        ],
+        source=_ROUTE_SORT_TILE_SPLITK_SRC,
+    )
+
+
+def _splitk_gate_enabled() -> bool:
+    raw = os.environ.get("OMLX_V41_SPLITK_GATE", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def _shared_splitk_nax_enabled() -> bool:
+    raw = os.environ.get("OMLX_V41_SHARED_SPLITK_NAX", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def _fused_shared_w13_enabled() -> bool:
+    raw = os.environ.get("OMLX_V41_FUSED_SHARED_W13", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def fused_shared_nax_enabled() -> bool:
+    """Fused register-direct Metal 4 NAX 8-bit shared_experts (w1+w3+SwiGLU+act_quant & w2+combine)."""
+    raw = os.environ.get("OMLX_V41_FUSED_SHARED_NAX", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def _get_fused_shared_w13(shared_experts):
+    """Lazily concatenate shared_experts [w1; w3] for a single mx.quantized_matmul launch."""
+    if not _fused_shared_w13_enabled():
+        return None
+    cached = getattr(shared_experts, "_omlx_fused_w13", None)
+    w1, w3 = shared_experts.w1, shared_experts.w3
+    if cached is not None:
+        if cached[0] is w1.weight and cached[1] is w3.weight:
+            return cached[2]
+    if (
+        w1.bits != w3.bits
+        or w1.group_size != w3.group_size
+        or w1.mode != w3.mode
+        or (w1.get("biases") is None) != (w3.get("biases") is None)
+        or getattr(w1, "is_2d_scales", False) != getattr(w3, "is_2d_scales", False)
+    ):
+        return None
+    if getattr(w1, "is_2d_scales", False) and (
+        int(w1.weight.shape[0]) % 32 != 0 or int(w3.weight.shape[0]) % 32 != 0
+    ):
+        return None
+    w13 = mx.concatenate([w1.weight, w3.weight], axis=0)
+    sc13 = mx.concatenate([w1.scales, w3.scales], axis=0)
+    b1, b3 = w1.get("biases"), w3.get("biases")
+    bi13 = mx.concatenate([b1, b3], axis=0) if b1 is not None else None
+    mx.eval(w13, sc13) if bi13 is None else mx.eval(w13, sc13, bi13)
+    res = (w13, sc13, bi13, int(w1.weight.shape[0]))
+    object.__setattr__(shared_experts, "_omlx_fused_w13", (w1.weight, w3.weight, res))
+    return res
+
+
+def _can_use_sorted_gather_qmm(nb: int, formats, config) -> bool:
+    min_nb = _gather_qmm_min_nb()
+    if nb <= 16 and (nb < min_nb or not _gather_qmm_enabled()):
+        return False
+    if mx.default_device() == mx.cpu:
+        return False
+    if config.moe_inter_dim % 32 != 0:
+        return False
+    # Routed experts may be affine (gs in 32/64/128, bits in 2/3/4/6/8) or mxfp4 (gs=32, bits=4);
+    # shared experts may be affine or mxfp8.
+    return (
+        all(f is not None and f[0] in ("affine", "mxfp4") for f in formats[:3])
+        and all(f is not None and f[0] in ("affine", "mxfp8") for f in formats[3:])
+    )
+
+
+def _fused_decode_moe_gather_qmm(moe, x, config, *, return_flat_idx=False):
+    """Expert-coalesced routed MoE via stock MLX sorted mx.gather_qmm(sorted_indices=True).
+
+    Preserves every DeepSeek-V4.1 rounding point:
+      1. Gate + act_quant(x) via _gate() (exact sqrt-softplus scores + group-32 FP8 xq).
+      2. Top-k of (scores + bias) with normalized unbiased routing weights * route_scale.
+      3. Routed w1/w3 via sorted mx.gather_qmm(sorted_indices=True) -> BF16.
+      4. SwiGLU with swiglu_limit + routing-weight multiply BEFORE BF16 cast + group-32
+         FP8 activation round-trip via quantize_swiglu_activation().
+      5. Routed w2 via sorted mx.gather_qmm(sorted_indices=True) -> BF16.
+      6. Shared expert w1/w3/w2 via mx.quantized_matmul + quantize_swiglu_activation().
+      7. FP32 sum of routed + shared -> BF16 via combine_sorted_experts().
+    """
+    nb = x.shape[0]
+    dim, inter, ne, topk = (
+        config.dim,
+        config.moe_inter_dim,
+        config.n_routed_experts,
+        config.n_activated_experts,
+    )
+    m_slots = nb * topk
+    offsets = None
+    tile_table = None
+    # Wave 19: Zero-TG-SRAM BN=16 NAX gate + wide route_sort_tile beats splitk_gate across
+    # nb=9..48 by -0.71 to -1.73ms; keep nb<=8 on Wave 18C rounding for 10/10 exact greedy SHAs.
+    can_bn16_gate = (
+        _nax_gate_enabled()
+        and mx.default_device() != mx.cpu
+        and 9 <= nb <= 128
+        and ne % 16 == 0
+        and dim % 512 == 0
+        and x.dtype == mx.bfloat16
+        and moe.gate.weight.dtype == mx.bfloat16
+    )
+    use_splitk_gate = (
+        not can_bn16_gate
+        and _splitk_gate_enabled()
+        and _fused_moe_route_enabled()
+        and mx.default_device() != mx.cpu
+        and (nb == 8 or 17 <= nb <= 28)
+        and m_slots <= 512
+        and 32 <= ne <= 512
+        and ne % 32 == 0
+        and dim % 256 == 0
+        and 1 <= topk <= 8
+        and x.dtype == mx.bfloat16
+        and moe.gate.weight.dtype == mx.bfloat16
+    )
+    if use_splitk_gate:
+        from .moe_expert_tiled import _nb_i32
+
+        sk_g = 16
+        u32_g = 1 if nb >= 17 else 0
+        ht16_g = 1 if nb > 32 else 0
+        p_scores, xq_bf16 = _gate_splitk_nax_kernel()(
+            inputs=[mx.contiguous(x), mx.contiguous(moe.gate.weight), _nb_i32(nb)],
+            template=[("NE", ne), ("DIM", dim), ("SPLIT_K", sk_g), ("USE_32", u32_g), ("HAS_TAIL16", ht16_g)],
+            grid=((ne // 32) * 32, sk_g, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(sk_g, nb, ne), (nb, dim)],
+            output_dtypes=[mx.float32, mx.bfloat16],
+        )
+        max_tiles = max(1, min(m_slots, (m_slots + ne * 15) // 16))
+        (
+            rhs_sorted,
+            tok_idx,
+            inverse,
+            w_sorted,
+            offsets,
+            tile_table,
+            flat_idx,
+            w_2d_flat,
+        ) = _route_sort_tile_splitk_kernel()(
+            inputs=[
+                p_scores,
+                moe.gate.bias,
+                _const((config.route_scale,)),
+                _const((getattr(config, "gate_temp", 1.0),)),
+            ],
+            template=[("NE", ne), ("TOPK", topk), ("BM", 16), ("SPLIT_K", sk_g)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[
+                (m_slots,), (m_slots,), (m_slots,), (m_slots,),
+                (ne + 1,), (1 + max_tiles * 3,), (m_slots,), (m_slots,),
+            ],
+            output_dtypes=[
+                mx.uint32, mx.int32, mx.int32, mx.float32,
+                mx.int32, mx.int32, mx.int32, mx.float32,
+            ],
+        )
+        idx_2d = flat_idx.reshape(nb, topk)
+        w_2d = w_2d_flat.reshape(nb, topk)
+    else:
+        scores, xq = _gate(moe, x, config, out_bf16=True)
+        xq_bf16 = xq.reshape(nb, dim) if xq.dtype == mx.bfloat16 else xq.reshape(nb, dim).astype(mx.bfloat16)
+
+        if (
+            _fused_moe_route_enabled()
+            and mx.default_device() != mx.cpu
+            and 1 <= nb <= 128
+            and m_slots <= 1024
+            and 1 <= ne <= 512
+            and 1 <= topk <= 8
+        ):
+            max_tiles = max(1, min(m_slots, (m_slots + ne * 15) // 16))
+            if nb >= 25:
+                flat_idx, w_2d_flat = _route_s1_topk_kernel()(
+                    inputs=[scores.reshape(nb, ne), moe.gate.bias, _const((config.route_scale,))],
+                    template=[("NE", ne), ("TOPK", topk)],
+                    grid=(nb * 32, 1, 1),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(m_slots,), (m_slots,)],
+                    output_dtypes=[mx.int32, mx.float32],
+                )
+                (
+                    rhs_sorted,
+                    tok_idx,
+                    inverse,
+                    w_sorted,
+                    offsets,
+                    tile_table,
+                ) = _route_s2_csort_kernel()(
+                    inputs=[flat_idx, w_2d_flat],
+                    template=[("NE", ne), ("TOPK", topk), ("BM", 16)],
+                    grid=(512, 1, 1),
+                    threadgroup=(512, 1, 1),
+                    output_shapes=[
+                        (m_slots,),
+                        (m_slots,),
+                        (m_slots,),
+                        (m_slots,),
+                        (ne + 1,),
+                        (1 + max_tiles * 3,),
+                    ],
+                    output_dtypes=[
+                        mx.uint32,
+                        mx.int32,
+                        mx.int32,
+                        mx.float32,
+                        mx.int32,
+                        mx.int32,
+                    ],
+                )
+            else:
+                (
+                    rhs_sorted,
+                    tok_idx,
+                    inverse,
+                    w_sorted,
+                    offsets,
+                    tile_table,
+                    flat_idx,
+                    w_2d_flat,
+                ) = _route_1s_csort_kernel()(
+                    inputs=[scores.reshape(nb, ne), moe.gate.bias, _const((config.route_scale,))],
+                    template=[("NE", ne), ("TOPK", topk), ("BM", 16)],
+                    grid=(512, 1, 1),
+                    threadgroup=(512, 1, 1),
+                    output_shapes=[
+                        (m_slots,),
+                        (m_slots,),
+                        (m_slots,),
+                        (m_slots,),
+                        (ne + 1,),
+                        (1 + max_tiles * 3,),
+                        (m_slots,),
+                        (m_slots,),
+                    ],
+                    output_dtypes=[
+                        mx.uint32,
+                        mx.int32,
+                        mx.int32,
+                        mx.float32,
+                        mx.int32,
+                        mx.int32,
+                        mx.int32,
+                        mx.float32,
+                    ],
+                )
+            idx_2d = flat_idx.reshape(nb, topk)
+            w_2d = w_2d_flat.reshape(nb, topk)
+        else:
+            scores_2d = scores.reshape(nb, ne)
+            biased = scores_2d + moe.gate.bias
+            idx_2d = mx.argsort(-biased, axis=-1)[:, :topk].astype(mx.int32)
+            raw_w = mx.take_along_axis(scores_2d, idx_2d, axis=-1)
+            w_2d = (raw_w / (mx.sum(raw_w, axis=-1, keepdims=True) + 1e-20)) * config.route_scale
+
+            flat_idx = idx_2d.reshape(-1)
+            order = mx.argsort(flat_idx)
+            inverse = mx.argsort(order)
+            rhs_sorted = flat_idx[order].astype(mx.uint32)
+            tok_idx = (order // topk).astype(mx.int32)
+            w_sorted = w_2d.reshape(-1)[order]
+
+    e, s = moe.experts, moe.shared_experts
+    tiled_mode = _moe_tiled_mode()
+    nax_shape_ok = (
+        mx.default_device() != mx.cpu
+        and e.w1.mode == "affine"
+        and e.w3.mode == "affine"
+        and e.w2.mode == "affine"
+        and dim % 128 == 0
+        and inter % 128 == 0
+        and e.w1.group_size == 64
+        and e.w3.group_size == 64
+        and e.w2.group_size == 64
+        and e.w1.scales.dtype == mx.bfloat16
+        and e.w2.scales.dtype == mx.bfloat16
+        and e.w3.scales.dtype == mx.bfloat16
+        and e.w1.biases.dtype == mx.bfloat16
+        and e.w2.biases.dtype == mx.bfloat16
+        and e.w3.biases.dtype == mx.bfloat16
+    )
+    use_fused_w13 = (
+        tiled_mode in ("off", "auto")
+        and _fused_moe_w13_enabled()
+        and nax_shape_ok
+        and e.w1.bits == e.w3.bits
+        and (
+            (e.w1.bits == 2 and m_slots >= 36)
+            or (e.w1.bits == 3 and m_slots >= 24)
+        )
+    )
+    use_lean_w2 = (
+        tiled_mode in ("off", "auto")
+        and _lean_moe_w2_enabled()
+        and nax_shape_ok
+        and e.w2.bits == 3
+        and m_slots >= 24
+    )
+    use_tiled = (
+        tiled_mode != "off"
+        and e.w1.group_size == 64
+        and e.w3.group_size == 64
+        and e.w2.group_size == 64
+        and e.w1.bits in (2, 3)
+        and e.w3.bits in (2, 3)
+        and e.w2.bits in (2, 3)
+    )
+    tiled_w13 = getattr(e, "_omlx_tiled_w13", None)
+    tiled_w2 = getattr(e, "_omlx_tiled_w2", None)
+    if tiled_w13 is not None and tiled_w2 is not None:
+        from .moe_expert_tiled import (
+            gather_mm_active_tiles,
+            gather_mm_offsets,
+            gather_qmm_fused_w13_tiled_nax,
+            gather_qmm_w2_tiled_nax,
+        )
+        if tile_table is None:
+            if offsets is None:
+                offsets = gather_mm_offsets(rhs_sorted, ne)
+            tile_table = gather_mm_active_tiles(offsets, ne, m_slots, bm=16)
+        w13_pk, b13, n_inter, n_dim, _ = tiled_w13
+        w2_pk, _, _, _, _ = tiled_w2
+        h_r = gather_qmm_fused_w13_tiled_nax(
+            xq_bf16,
+            w13_pk,
+            w_sorted,
+            tok_idx,
+            tile_table,
+            n_out=n_inter,
+            k_in=n_dim,
+            bits=b13,
+            swiglu_limit=config.swiglu_limit,
+            direct_x=False,
+        )
+        routed_sorted = gather_qmm_w2_tiled_nax(
+            h_r,
+            w2_pk,
+            tile_table,
+            n_out=n_dim,
+            k_in=n_inter,
+            ks=2,
+        )
+    elif use_fused_w13 or use_lean_w2:
+        from .moe_expert_tiled import (
+            gather_mm_active_tiles,
+            gather_mm_offsets,
+            gather_qmm_fused_w13_nax,
+            gather_qmm_w2_lean_nax,
+        )
+        if tile_table is None:
+            if offsets is None:
+                offsets = gather_mm_offsets(rhs_sorted, ne)
+            tile_table = gather_mm_active_tiles(offsets, ne, m_slots, bm=16)
+        if use_fused_w13:
+            w13_ks = 1 if e.w1.bits == 2 else 2
+            h_r = gather_qmm_fused_w13_nax(
+                xq_bf16,
+                e.w1.weight,
+                e.w1.scales,
+                e.w1.biases,
+                e.w3.weight,
+                e.w3.scales,
+                e.w3.biases,
+                w_sorted,
+                tok_idx,
+                tile_table,
+                bits=e.w1.bits,
+                swiglu_limit=config.swiglu_limit,
+                ks=w13_ks,
+            )
+        else:
+            x_sorted = xq_bf16[tok_idx][:, None, :]
+            g_r = mx.gather_qmm(
+                x_sorted,
+                e.w1.weight,
+                e.w1.scales,
+                e.w1.biases,
+                rhs_indices=rhs_sorted,
+                transpose=True,
+                group_size=e.w1.group_size,
+                bits=e.w1.bits,
+                mode="affine",
+                sorted_indices=True,
+            )
+            u_r = mx.gather_qmm(
+                x_sorted,
+                e.w3.weight,
+                e.w3.scales,
+                e.w3.biases,
+                rhs_indices=rhs_sorted,
+                transpose=True,
+                group_size=e.w3.group_size,
+                bits=e.w3.bits,
+                mode="affine",
+                sorted_indices=True,
+            )
+            h_r = quantize_swiglu_activation(g_r, u_r, w_sorted, mx.bfloat16, config.swiglu_limit)
+        if use_lean_w2:
+            routed_sorted = gather_qmm_w2_lean_nax(
+                h_r,
+                e.w2.weight,
+                e.w2.scales,
+                e.w2.biases,
+                tile_table,
+                bits=e.w2.bits,
+                bn=32,
+                ks=2,
+            )
+        else:
+            routed_sorted = mx.gather_qmm(
+                h_r,
+                e.w2.weight,
+                e.w2.scales,
+                e.w2.biases,
+                rhs_indices=rhs_sorted,
+                transpose=True,
+                group_size=e.w2.group_size,
+                bits=e.w2.bits,
+                mode="affine",
+                sorted_indices=True,
+            )
+    elif use_tiled:
+        from .moe_expert_tiled import (
+            gather_mm_active_tiles,
+            gather_mm_offsets,
+            gather_qmm_o25e,
+            will_use_tiled,
+        )
+        x_sorted = xq_bf16[tok_idx][:, None, :]
+        need_tiles = (
+            will_use_tiled(m_slots, ne, e.w1.bits, tiled_mode)
+            or will_use_tiled(m_slots, ne, e.w3.bits, tiled_mode)
+            or will_use_tiled(m_slots, ne, e.w2.bits, tiled_mode)
+        )
+        if need_tiles and tile_table is None:
+            if offsets is None:
+                offsets = gather_mm_offsets(rhs_sorted, ne)
+            tile_table = gather_mm_active_tiles(offsets, ne, m_slots, bm=16)
+        elif not need_tiles:
+            offsets = None
+            tile_table = None
+        g_r = gather_qmm_o25e(
+            x_sorted, e.w1.weight, e.w1.scales, e.w1.biases, rhs_sorted,
+            bits=e.w1.bits, group_size=64, mode=tiled_mode, offsets=offsets, tile_table=tile_table,
+        )
+        u_r = gather_qmm_o25e(
+            x_sorted, e.w3.weight, e.w3.scales, e.w3.biases, rhs_sorted,
+            bits=e.w3.bits, group_size=64, mode=tiled_mode, offsets=offsets, tile_table=tile_table,
+        )
+        h_r = quantize_swiglu_activation(g_r, u_r, w_sorted, mx.bfloat16, config.swiglu_limit)
+        routed_sorted = gather_qmm_o25e(
+            h_r, e.w2.weight, e.w2.scales, e.w2.biases, rhs_sorted,
+            bits=e.w2.bits, group_size=64, mode=tiled_mode, offsets=offsets, tile_table=tile_table,
+        )
+    else:
+        x_sorted = xq_bf16[tok_idx][:, None, :]
+        g_r = mx.gather_qmm(
+            x_sorted,
+            e.w1.weight,
+            e.w1.scales,
+            e.w1.get("biases"),
+            rhs_indices=rhs_sorted,
+            transpose=True,
+            group_size=e.w1.group_size,
+            bits=e.w1.bits,
+            mode=e.w1.mode,
+            sorted_indices=True,
+        )
+        u_r = mx.gather_qmm(
+            x_sorted,
+            e.w3.weight,
+            e.w3.scales,
+            e.w3.get("biases"),
+            rhs_indices=rhs_sorted,
+            transpose=True,
+            group_size=e.w3.group_size,
+            bits=e.w3.bits,
+            mode=e.w3.mode,
+            sorted_indices=True,
+        )
+        h_r = quantize_swiglu_activation(g_r, u_r, w_sorted, mx.bfloat16, config.swiglu_limit)
+        routed_sorted = mx.gather_qmm(
+            h_r,
+            e.w2.weight,
+            e.w2.scales,
+            e.w2.get("biases"),
+            rhs_indices=rhs_sorted,
+            transpose=True,
+            group_size=e.w2.group_size,
+            bits=e.w2.bits,
+            mode=e.w2.mode,
+            sorted_indices=True,
+        )
+
+    use_shared_splitk = (
+        _shared_splitk_nax_enabled()
+        and fused_shared_nax_enabled()
+        and mx.default_device() != mx.cpu
+        and nb == 8
+        and topk == 6
+        and s.w1.mode == "affine"
+        and s.w3.mode == "affine"
+        and s.w2.mode == "affine"
+        and s.w1.bits == 8
+        and s.w3.bits == 8
+        and s.w2.bits == 8
+        and s.w1.group_size == 64
+        and s.w3.group_size == 64
+        and s.w2.group_size == 64
+        and s.w1.get("biases") is not None
+        and s.w3.get("biases") is not None
+        and s.w2.get("biases") is not None
+        and dim % 256 == 0
+        and inter % 128 == 0
+        and routed_sorted.dtype == mx.bfloat16
+        and inverse.dtype == mx.uint32
+    )
+    if use_shared_splitk:
+        from .moe_expert_tiled import shared_w13_splitk_nax, shared_w2_combine_splitk_nax
+
+        h_s = shared_w13_splitk_nax(
+            xq_bf16,
+            s.w1.weight, s.w1.scales, s.w1.biases,
+            s.w3.weight, s.w3.scales, s.w3.biases,
+            swiglu_limit=config.swiglu_limit,
+            split_k=4,
+        )
+        out = shared_w2_combine_splitk_nax(
+            h_s,
+            s.w2.weight, s.w2.scales, s.w2.biases,
+            routed_sorted,
+            inverse,
+            split_k=2,
+        )
+        return out, (flat_idx if return_flat_idx else idx_2d), w_2d
+
+    use_shared_reg_nax = (
+        fused_shared_nax_enabled()
+        and mx.default_device() != mx.cpu
+        and 17 <= nb <= 128
+        and topk == 6
+        and s.w1.mode == "affine"
+        and s.w3.mode == "affine"
+        and s.w2.mode == "affine"
+        and s.w1.bits == 8
+        and s.w3.bits == 8
+        and s.w2.bits == 8
+        and s.w1.group_size == 64
+        and s.w3.group_size == 64
+        and s.w2.group_size == 64
+        and s.w1.get("biases") is not None
+        and s.w3.get("biases") is not None
+        and s.w2.get("biases") is not None
+        and dim % 128 == 0
+        and inter % 128 == 0
+        and routed_sorted.dtype == mx.bfloat16
+        and inverse.dtype in (mx.int32, mx.uint32)
+    )
+    if use_shared_reg_nax:
+        inv_u32 = inverse if inverse.dtype == mx.uint32 else inverse.view(mx.uint32)
+        tiled_sh13 = getattr(s, "_omlx_tiled_w13", None)
+        tiled_sh2 = getattr(s, "_omlx_tiled_w2", None)
+        if tiled_sh13 is not None and tiled_sh2 is not None:
+            from .moe_expert_tiled import shared_w13_tiled_nax, shared_w2_combine_tiled_nax
+
+            sw13_pk, sh_inter, sh_dim = tiled_sh13
+            sw2_pk, _, _ = tiled_sh2
+            h_s = shared_w13_tiled_nax(
+                xq_bf16,
+                sw13_pk,
+                n_out=sh_inter,
+                k_in=sh_dim,
+                swiglu_limit=config.swiglu_limit,
+                ks=2,
+            )
+            out = shared_w2_combine_tiled_nax(
+                h_s,
+                sw2_pk,
+                routed_sorted,
+                inv_u32,
+                n_out=sh_dim,
+                k_in=sh_inter,
+                ks=2,
+            )
+            return out, (flat_idx if return_flat_idx else idx_2d), w_2d
+        from .moe_expert_tiled import shared_w13_swiglu_nax, shared_w2_combine_nax
+
+        h_s = shared_w13_swiglu_nax(
+            xq_bf16,
+            s.w1.weight, s.w1.scales, s.w1.biases,
+            s.w3.weight, s.w3.scales, s.w3.biases,
+            swiglu_limit=config.swiglu_limit,
+            ks=2,
+        )
+        out = shared_w2_combine_nax(
+            h_s,
+            s.w2.weight, s.w2.scales, s.w2.biases,
+            routed_sorted,
+            inv_u32,
+            ks=2,
+        )
+        return out, (flat_idx if return_flat_idx else idx_2d), w_2d
+
+    fused_w13 = _get_fused_shared_w13(s)
+    if fused_w13 is not None:
+        w13, sc13, bi13, n_w1 = fused_w13
+        gu_s = qmm_pad6(
+            xq_bf16,
+            w13,
+            sc13,
+            bi13,
+            group_size=s.w1.group_size,
+            bits=s.w1.bits,
+            mode=s.w1.mode,
+        )
+        h_s = quantize_paired_swiglu_activation(gu_s, None, mx.bfloat16, config.swiglu_limit)
+    else:
+        g_s = qmm_pad6(
+            xq_bf16,
+            s.w1.weight,
+            _ephemeral_1d_scales(s.w1),
+            s.w1.get("biases"),
+            group_size=s.w1.group_size,
+            bits=s.w1.bits,
+            mode=s.w1.mode,
+        )
+        u_s = qmm_pad6(
+            xq_bf16,
+            s.w3.weight,
+            _ephemeral_1d_scales(s.w3),
+            s.w3.get("biases"),
+            group_size=s.w3.group_size,
+            bits=s.w3.bits,
+            mode=s.w3.mode,
+        )
+        h_s = quantize_swiglu_activation(g_s, u_s, None, mx.bfloat16, config.swiglu_limit)
+
+    use_shared_w2_nax = (
+        fused_shared_nax_enabled()
+        and mx.default_device() != mx.cpu
+        and 4 <= nb <= 7
+        and topk == 6
+        and s.w2.mode == "affine"
+        and s.w2.bits == 8
+        and s.w2.group_size == 64
+        and s.w2.get("biases") is not None
+        and dim % 128 == 0
+        and inter % 128 == 0
+        and routed_sorted.dtype == mx.bfloat16
+        and inverse.dtype == mx.uint32
+    )
+    if use_shared_w2_nax:
+        from .moe_expert_tiled import shared_w2_combine_nax
+
+        out = shared_w2_combine_nax(
+            h_s,
+            s.w2.weight, s.w2.scales, s.w2.biases,
+            routed_sorted,
+            inverse,
+            ks=2,
+        )
+        return out, (flat_idx if return_flat_idx else idx_2d), w_2d
+
+    shared_out = qmm_pad6(
+        h_s,
+        s.w2.weight,
+        _ephemeral_1d_scales(s.w2),
+        s.w2.get("biases"),
+        group_size=s.w2.group_size,
+        bits=s.w2.bits,
+        mode=s.w2.mode,
+    )
+
+    combined = combine_sorted_experts(routed_sorted, inverse, shared_out[None])
+    if combined is not None:
+        out = combined[0]
+    else:
+        routed = routed_sorted[inverse].reshape(nb, topk, dim)
+        out = (
+            routed.astype(mx.float32).sum(axis=1) + shared_out.astype(mx.float32)
+        ).astype(mx.bfloat16)
+    return out, (flat_idx if return_flat_idx else idx_2d), w_2d
+
+
+def fused_decode_moe_nb(moe, x, config, mma=None, *, return_flat_idx=False):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
     Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
     nb = x.shape[0]
     formats = _formats(moe)
+    if (
+        getattr(moe.experts, "_omlx_tiled_w13", None) is not None
+        or _can_use_sorted_gather_qmm(nb, formats, config)
+    ):
+        return _fused_decode_moe_gather_qmm(moe, x, config, return_flat_idx=return_flat_idx)
     mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
+    up_k, down_r, down_s = _kernels_nb(mma, formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
-    use_nax = (
-        mma
-        and nb <= DN.MAX_ROWS
-        and DN.nax_enabled()
-        and DN.format_supported(formats[3], inter, dim)
-        and DN.format_supported(formats[4], inter, dim)
-        and DN.format_supported(formats[5], dim, inter)
-    )
+    scores, xq = _gate(moe, x, config)
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
-    if use_nax:
-        scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16)
-        _, down_r, _ = _kernels_nb(False, formats)
-        up_r = _routed_up_kernel(formats)
-        lim = _const((config.swiglu_limit,))
-        hq, idx, w, *hb = up_r(
-            inputs=[scores, moe.gate.bias, _const((config.route_scale,)), lim, xq,
-                    *_parts(e.w1), *_parts(e.w3)] + ([e.w1.rotate(x)] if rot_x else []),
-            template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
-            grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
-            output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
-            + [(nb * topk * inter,)] * rot_h,
-            output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
-        hqs = DN.shared_up_nax(xq.reshape(nb, dim), s, lim, config)
-        partial = down_r(
-            inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
-            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
-            grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
-            output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
-        out = DN.shared_down_nax(hqs, partial, s, config)
-        return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
-    up_k, down_r, down_s = _kernels_nb(mma, formats)
-    scores, xq = _gate(moe, x, config)
     hq, hqs, idx, w, *hb = up_k(
         inputs=[scores, moe.gate.bias, _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
                 *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)] + ([e.w1.rotate(x)] if rot_x else []),
@@ -1166,7 +3156,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
         template=[("DIM", dim), ("INTER", inter), ("NB", nb)],
         grid=(dim // 8 * 64, 1, 1), threadgroup=(64, 1, 1),
         output_shapes=[(nb * dim,)], output_dtypes=[mx.bfloat16])[0]
-    return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
+    return out.reshape(nb, dim), (idx if return_flat_idx else idx.reshape(nb, topk)), w.reshape(nb, topk)
 
 
 @cache
@@ -1215,6 +3205,9 @@ def supported(moe, x, config):
 
 def fused_decode_moe(moe, x, config):
     """x: [1, 1, dim] bf16 (ffn_norm output). Returns ([1, 1, dim] bf16, idx, weights)."""
+    if getattr(moe.experts, "_omlx_tiled_w13", None) is not None:
+        out, idx, w = _fused_decode_moe_gather_qmm(moe, x.reshape(1, -1), config)
+        return out.reshape(x.shape), idx.reshape(config.n_activated_experts), w.reshape(config.n_activated_experts)
     formats = _formats(moe)
     up_k, down_k = _kernels(formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts

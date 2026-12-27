@@ -285,7 +285,8 @@ def test_legacy_full_block_can_anchor_v4_delta_chain(tmp_path):
     assert first_metadata is not None
     first_entry = ssd._hot_cache_get(first_block.block_hash)
     assert first_entry is not None
-    assert first_entry["file_metadata"]["omlx_cache_format_version"] == "3"
+    assert first_entry["file_metadata"]["omlx_cache_format_version"] == "6"
+    assert first_entry["file_metadata"]["hash_version"] == "2"
 
     tokens = list(range(3 * BLOCK_SIZE))
     snapshots = {

@@ -1,0 +1,52 @@
+---
+status: READY_FOR_SPARROW_TAB36_WINNER
+architecture:
+  name: dspark_expansion_c4
+  role: builtin_dspark_expansion_arm
+  source_target_layers:
+    - 37
+    - 38
+    - 39
+  n_experts_per_layer: 128
+  topk_routed: 3
+  n_universal_shared: 0
+  block_size_train: 16
+  block_size_ablation:
+    - 24
+  block_size_32_gate_r_min: 0.995
+  pack_format: C4
+  b2_base: 112
+  pure_weights_gib: 7.1776
+  set12_plus_sz7_gib: 21.8617
+  active_gflops_w16: 0.954
+  swiglu_limit: 10.0
+  has_vl_bias: false
+  use_expert_coactivation_loss: false
+  expert_coactivation_weight: 0.0
+  use_global_sparse_kv: false
+  kv_window_tokens: 128
+  post_head_arm: hc_topk64_ac
+  quant_mode: wave2_mxfp8
+  use_aff8_fallback: false
+  use_e_lowrank: false
+  dominated_by: null
+  notes: oQ4e MTP.0..2 (14.2254B params, w2 [112..127] requires C4, 128w KV only).
+post_head:
+  name: hc_topk64_ac
+  kind: hc_topk64_ac
+  lc_rank: 0
+  embed_rank: 0
+  dblast_k: 1
+  dblast_shortlist_c: 0
+  includes_acorr: true
+  includes_par_ac: false
+  includes_hc_topk64: true
+  sample_from_anchor: false
+  eval_or_opd_mode: true
+  target_temp_gt_zero: true
+  alpha_eff_min: null
+  seq_bytes_mb_fp8: 0.0
+  bf16_slot_mb: 411.84
+  extra_latency_b32_ms: 13.57
+  slc_hot_b32: false
+  notes: "Control arm: HC_topk64 + DSV41AttentiveCorrection."

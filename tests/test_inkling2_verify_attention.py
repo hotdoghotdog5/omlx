@@ -10,7 +10,9 @@ import pytest
 from omlx.patches.inkling2 import kernels, verify_attention
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 _HQ, _HKV, _D, _R = 24, 8, 128, 1024
 

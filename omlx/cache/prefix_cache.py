@@ -6,12 +6,14 @@ Provides prefix caching using PagedCacheManager for block-based storage
 with SSD persistence. oMLX only supports paged SSD-based caching.
 """
 
+import hashlib
 import logging
 import math
+import struct
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,10 +28,13 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from .deepseek_v41_delta import CACHE_CLASS as V41_CACHE_CLASS
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
+from .deepseek_v41_delta import V41_KV_SOURCE_LAYER_IDS
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
+from .hash_v2 import DOMAIN_BLK_V2, HashV2Context, SessionHashCursorStore
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
 from .paged_cache import (
@@ -38,7 +43,7 @@ from .paged_cache import (
     CacheBlock,
     PagedCacheManager,
     compute_block_hash,
-    resolve_block_extra_keys,
+    resolve_block_extra_key_ranges,
 )
 from .paged_ssd_cache import (
     _AFFINE4_CACHE_TYPES,
@@ -56,6 +61,142 @@ from .type_registry import CacheTypeRegistry
 
 # Shared with class-level signature eligibility.
 _PM_SAFE_NON_SLICEABLE_SUBS = _PM_BOUNDARY_SUB_CLASSES
+
+# =============================================================================
+# UP6-P8: Single-Owner BlockAwarePrefixCache GPU Pins, Bounded Host win_ring
+# LRU, & Per-Tenant SafeKV Canonical Dedup (Strict 5-Level Acyclic Lock Order)
+#
+# Lock hierarchy (strictly ascending; NEVER invert!):
+#   Level 0: Python GIL (implicit; released across blocking GPU drain)
+#   Level 1: PagedCacheManager._lock             (RLock)
+#   Level 2: BlockAwarePrefixCache._v41_pin_lock (RLock; NEVER acquires Level 1)
+#   Level 3: IntegratedForwardEngine::forward_mu (std::mutex; no Python callback)
+#   Level 4: StatePoolManager::mu                (std::mutex; no Python callback)
+#
+# Back-edge 4 -> 1 is broken via atomic StatePoolManager::reclaimable_gpu_pin_pages.
+# =============================================================================
+V41_WIN_RING_LRU_DEFAULT_CAP = 128  # 128 * 2.578125 MiB = 330.000 MiB pageable RAM (0 B wired!)
+V41_WIN_RING_LRU_MIN_CAP = 64       #  64 * 2.578125 MiB = 165.000 MiB pageable RAM
+V41_WIN_RING_NODE_BYTES = 40 * 128 * 528  # 2,703,360 B = 2.578125 MiB per 40L x 128-row endpoint
+V41_KV_PAGE_ROWS = 128
+V41_KV_ROW_BYTES = 288
+V41_KV_NIBBLE_BYTES = 256
+V41_IDX_ROW_BYTES = 68
+V41_IDX_NIBBLE_BYTES = 64
+V41_KV_PAGE_BYTES = V41_KV_PAGE_ROWS * V41_KV_ROW_BYTES    # 36,864 B
+V41_IDX_PAGE_BYTES = V41_KV_PAGE_ROWS * V41_IDX_ROW_BYTES  #  8,704 B
+V41_PAIRED_PAGE_BYTES = V41_KV_PAGE_BYTES + V41_IDX_PAGE_BYTES  # 45,568 B
+
+
+def v41_canon_fp4_u32(w: int) -> int:
+    """Branchless 4-op SWAR canonicalizer mapping FP4 E2M1 -0.0 (0x8) -> +0.0 (0x0)."""
+    w &= 0xFFFFFFFF
+    m8 = w & (~(w << 1) & 0xFFFFFFFF) & (~(w << 2) & 0xFFFFFFFF) & (~(w << 3) & 0xFFFFFFFF) & 0x88888888
+    return w & (~m8 & 0xFFFFFFFF)
+
+
+def canonicalize_v41_fp4_page_bytes(
+    kv_bytes: bytes | bytearray | memoryview,
+    idx_bytes: bytes | bytearray | memoryview,
+    *,
+    page_rows: int = V41_KV_PAGE_ROWS,
+    kv_row_bytes: int = V41_KV_ROW_BYTES,
+    kv_nibble_bytes: int = V41_KV_NIBBLE_BYTES,
+    idx_row_bytes: int = V41_IDX_ROW_BYTES,
+    idx_nibble_bytes: int = V41_IDX_NIBBLE_BYTES,
+) -> bytes:
+    """Canonicalize FP4 E2M1 nibble payloads (0x8 -> 0x0) while leaving scale bytes untouched."""
+    exp_kv = page_rows * kv_row_bytes
+    exp_idx = page_rows * idx_row_bytes
+    kv_mv = memoryview(kv_bytes)
+    idx_mv = memoryview(idx_bytes)
+    if len(kv_mv) != exp_kv or len(idx_mv) != exp_idx:
+        raise ValueError(
+            f"Unexpected V4.1 page size: kv={len(kv_mv)} (expected {exp_kv}), "
+            f"idx={len(idx_mv)} (expected {exp_idx})"
+        )
+    out = bytearray(exp_kv + exp_idx)
+    out[:exp_kv] = kv_mv
+    out[exp_kv:] = idx_mv
+    for r in range(page_rows):
+        kb = r * kv_row_bytes
+        for off in range(kb, kb + kv_nibble_bytes, 4):
+            (w,) = struct.unpack_from("<I", out, off)
+            struct.pack_into("<I", out, off, v41_canon_fp4_u32(w))
+        ib = exp_kv + r * idx_row_bytes
+        for off in range(ib, ib + idx_nibble_bytes, 4):
+            (w,) = struct.unpack_from("<I", out, off)
+            struct.pack_into("<I", out, off, v41_canon_fp4_u32(w))
+    return bytes(out)
+
+
+def compute_v41_extra_keys(
+    *,
+    tenant_id: str | int,
+    numerics_tag: str = "v41:0nats",
+    lora_id: str | None = None,
+    vision_config_hash: str | None = None,
+    image_mask_sha256: str | None = None,
+    inputs_embeds_sha256: str | None = None,
+) -> tuple[Any, ...]:
+    """Build deterministic SafeKV/VLM/#numerics= cache key salt for BlockAwarePrefixCache."""
+    return (
+        f"tenant={tenant_id}",
+        f"lora={lora_id or ''}",
+        f"numerics={numerics_tag}",
+        f"vis={vision_config_hash or ''}",
+        f"imgmask={image_mask_sha256 or ''}",
+        f"emb={inputs_embeds_sha256 or ''}",
+    )
+
+
+@dataclass
+class _V41SealedBlockPin:
+    """Internal GPU-resident paired-page pin tracked under _v41_pin_lock."""
+
+    block_hash: BlockHash
+    prefix_tokens: int
+    phys_pages_by_src: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+    pinned_page_count: int
+    is_checkpoint_endpoint: bool = False
+    tenant_id: str | int = 0
+    last_access_ns: int = 0
+
+    def flat_phys_pages(self) -> tuple[int, ...]:
+        out: list[int] = []
+        for src_pages in self.phys_pages_by_src:
+            for p in src_pages:
+                if p >= 0:
+                    out.append(int(p))
+        return tuple(out)
+
+
+@dataclass
+class V41EndpointSnapshot:
+    """Bounded pageable host-RAM endpoint snapshot for exact 0.000-nat prefix reuse."""
+
+    block_hash: BlockHash
+    tenant_id: str | int
+    seq_len: int
+    engram_hist: tuple[tuple[int, int, int], tuple[int, int, int]]  # [L1, L14] x 3 (-1 sentinel!)
+    image_mask_digest32: bytes
+    win_len: int
+    win_ring_rows: bytes  # Pageable Python bytes ONLY (NEVER mlock, NEVER MTLBuffer!)
+    partial_kv_row0: bytes = b""
+    partial_gate_row0: bytes = b""
+    dspark_ctx_pos: int = 0
+    dspark_ctx_ring: bytes = b""  # Optional same-tenant warm ring (empty -> reset dst slot)
+    slot_flags: int = 0
+    last_access_ns: int = 0
+
+    @property
+    def nbytes(self) -> int:
+        return (
+            len(self.win_ring_rows)
+            + len(self.partial_kv_row0)
+            + len(self.partial_gate_row0)
+            + len(self.dspark_ctx_ring)
+        )
 
 
 def cachelist_pm_member_plan(
@@ -122,7 +263,7 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # same order as one ordinary request cache while covering the recent branches
 # of an interactive conversation.  The entries are keyed by the *same* chain
 # hash as the backbone block and are dropped with that block/hash lifecycle.
-_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
+_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 6
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
@@ -354,6 +495,24 @@ class BlockAwarePrefixCache(CacheManager):
         # the multi-step LRU operations.
         self._mtp_prefix_snapshots: OrderedDict[bytes, tuple[int, Any]] = OrderedDict()
         self._mtp_prefix_snapshot_lock = threading.RLock()
+        self._session_hash_cursor = SessionHashCursorStore()
+        self.paged_cache.set_hash_v2_kwargs_provider(self._build_live_hash_v2_kwargs)
+
+        # UP6-P8: Single-owner GPU pin sidecar + bounded pageable host-RAM win_ring
+        # endpoint LRU (cap=64..128 => 165..330 MiB, 0 B wired) + deferred unpin queue
+        # so _on_block_hash_dropped NEVER calls back into PagedCacheManager or StatePool::mu.
+        self._v41_pin_lock = threading.RLock()
+        self._v41_sealed_pins: OrderedDict[bytes, _V41SealedBlockPin] = OrderedDict()
+        self._v41_pinned_pages_total: int = 0
+        self._v41_deferred_unpin_queue: deque[tuple[int, ...]] = deque()
+        self._v41_win_ring_lru: OrderedDict[bytes, V41EndpointSnapshot] = OrderedDict()
+        self._v41_win_ring_lru_cap: int = V41_WIN_RING_LRU_DEFAULT_CAP
+        # Per-tenant SafeKV page dedup maps: (tenant_id, kv_src_idx, fmt_tag) -> OrderedDict[digest, (phys_page, canon)]
+        self._v41_tenant_dedup_maps: dict[tuple[Any, int, str], OrderedDict[bytes, tuple[int, bytes]]] = {}
+        self._v41_dedup_phys_index: dict[int, list[tuple[tuple[Any, int, str], bytes]]] = {}
+        self._v41_dedup_total_entries: int = 0
+        self._v41_dedup_max_entries: int = 4096
+        self._v41_state_pool_sync_cb: Callable[[int], None] | None = None
 
         # Callback for restoring cold blocks (deprecated in paged SSD-only mode)
         # Kept for API compatibility
@@ -667,6 +826,8 @@ class BlockAwarePrefixCache(CacheManager):
             # adopts on the first save and sweeps then.
             try:
                 paged_ssd_cache_manager.invalidate_stale_layer_signature()
+                if hasattr(paged_ssd_cache_manager, "invalidate_stale_block_hash_schema"):
+                    paged_ssd_cache_manager.invalidate_stale_block_hash_schema()
             except Exception as e:
                 logger.warning("Stale-signature sweep on manager attach failed: %s", e)
             self._seed_tail_index(paged_ssd_cache_manager)
@@ -864,12 +1025,24 @@ class BlockAwarePrefixCache(CacheManager):
                 block = self.paged_cache.acquire_cached_block(block_id, expected_hash)
                 if block is None:
                     break
-                block_table.block_ids.append(block.block_id)
-                block_table.num_tokens += block.token_count
+                block_table.add_block(
+                    block.block_id, block.token_count, block_hash=block.block_hash
+                )
 
             if block_table.block_ids:
                 num_prefix_tokens = block_table.num_tokens
                 remaining = tokens[num_prefix_tokens:]
+                if not extra_keys and not extra_key_ranges:
+                    live_ctx = self._build_live_hash_v2_context(
+                        domain_sep=DOMAIN_BLK_V2
+                    )
+                    self._session_hash_cursor.advance_from_tokens(
+                        request_id, tokens, live_ctx
+                    )
+                    if num_prefix_tokens > 0:
+                        self.publish_committed_session_hashes(
+                            request_id, num_prefix_tokens - 1
+                        )
                 if record_stats:
                     self.record_cache_result(len(tokens), num_prefix_tokens)
 
@@ -887,7 +1060,12 @@ class BlockAwarePrefixCache(CacheManager):
             self.paged_cache.delete_block_table(request_id)
 
         # Try prefix index for longer matches
-        best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+        best_match = self._find_best_prefix_match(
+            tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
         if best_match:
             prefix_len, matched_block_ids, num_blocks, chain_hashes = best_match
 
@@ -913,8 +1091,9 @@ class BlockAwarePrefixCache(CacheManager):
             if acquired:
                 block_table = self.paged_cache.create_block_table(request_id)
                 for block in acquired:
-                    block_table.block_ids.append(block.block_id)
-                    block_table.num_tokens += block.token_count
+                    block_table.add_block(
+                        block.block_id, block.token_count, block_hash=block.block_hash
+                    )
 
                 matched_tokens = block_table.num_tokens
                 remaining = tokens[matched_tokens:]
@@ -955,7 +1134,12 @@ class BlockAwarePrefixCache(CacheManager):
             extra_key_ranges=extra_key_ranges,
         )
         if not hashes:
-            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+            best_match = self._find_best_prefix_match(
+                tokens,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+            )
             if best_match is None:
                 return []
             _prefix_len, _block_ids, num_blocks, chain_hashes = best_match
@@ -1093,6 +1277,8 @@ class BlockAwarePrefixCache(CacheManager):
             if last_block is not None and 0 < last_block.token_count < self.block_size:
                 superseded_tail_hash = last_block.block_hash
                 block_table.block_ids.pop()
+                if block_table.block_hashes:
+                    block_table.block_hashes.pop()
                 block_table.num_tokens -= last_block.token_count
                 self.paged_cache.release_for_eviction([last_block.block_id])
 
@@ -1299,6 +1485,8 @@ class BlockAwarePrefixCache(CacheManager):
                 and len(block_tokens) < self.block_size
             )
             block_extra_keys: tuple[Any, ...] | None
+            block_extra_key_start: int | None = None
+            block_extra_key_ranges: list[tuple[Any, ...]] | None = None
             if is_exact_split_block:
                 # Isolate the whole chain. Intermediate split-GDN exact-prefix
                 # blocks carry structural recurrent placeholders and must never
@@ -1307,12 +1495,9 @@ class BlockAwarePrefixCache(CacheManager):
             elif is_exact_terminal:
                 block_extra_keys = (_EXACT_PREFIX_TERMINAL_KEY,)
             else:
-                block_extra_keys = resolve_block_extra_keys(
-                    global_end,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                )
+                block_extra_keys = extra_keys
+                block_extra_key_start = extra_key_token_start
+                block_extra_key_ranges = extra_key_ranges
 
             # Check if this block already exists (deduplication)
             if (len(block_tokens) == self.block_size or is_tail_terminal) and not (
@@ -1322,6 +1507,9 @@ class BlockAwarePrefixCache(CacheManager):
                     block_tokens,
                     parent_hash,
                     extra_keys=block_extra_keys,
+                    block_start=global_start,
+                    extra_key_token_start=block_extra_key_start,
+                    extra_key_ranges=block_extra_key_ranges,
                 )
                 if (
                     stores_affine
@@ -1345,6 +1533,10 @@ class BlockAwarePrefixCache(CacheManager):
                             block_tokens,
                             extra_keys=block_extra_keys,
                             model_name=self.paged_cache.model_name,
+                            block_start=global_start,
+                            extra_key_token_start=block_extra_key_start,
+                            extra_key_ranges=block_extra_key_ranges,
+                            **self._build_live_hash_v2_kwargs(block_size=len(block_tokens)),
                         ),
                     )
                 if existing_block:
@@ -1403,8 +1595,11 @@ class BlockAwarePrefixCache(CacheManager):
                                 > _BACKFILL_CHECKED_MAX_ENTRIES
                             ):
                                 self._backfill_checked_hashes.clear()
-                    block_table.block_ids.append(existing_block.block_id)
-                    block_table.num_tokens += len(block_tokens)
+                    block_table.add_block(
+                        existing_block.block_id,
+                        len(block_tokens),
+                        block_hash=existing_block.block_hash,
+                    )
                     if is_tail_terminal:
                         # The tail can age out of the index while still cached.
                         self.paged_cache.register_tail_block(
@@ -1435,17 +1630,20 @@ class BlockAwarePrefixCache(CacheManager):
                     logger.warning(f"Cannot allocate block for {request_id}")
                     break
 
-            # Set block metadata
+            # Set block metadata and compute chain hash before adding to table.
             block.token_count = len(block_tokens)
-            block_table.block_ids.append(block.block_id)
-            block_table.num_tokens += len(block_tokens)
-
-            # Compute chain hash for this block
             block.block_hash = compute_block_hash(
                 parent_hash,
                 block_tokens,
                 extra_keys=block_extra_keys,
                 model_name=self.paged_cache.model_name,
+                block_start=global_start,
+                extra_key_token_start=block_extra_key_start,
+                extra_key_ranges=block_extra_key_ranges,
+                **self._build_live_hash_v2_kwargs(block_size=len(block_tokens)),
+            )
+            block_table.add_block(
+                block.block_id, len(block_tokens), block_hash=block.block_hash
             )
 
             # Split-GDN exact-prefix blocks use a separate hash domain and are
@@ -1458,7 +1656,13 @@ class BlockAwarePrefixCache(CacheManager):
                 and not is_exact_split_block
             ):
                 self.paged_cache.register_block_hash(
-                    block, block_tokens, parent_hash, extra_keys=block_extra_keys
+                    block,
+                    block_tokens,
+                    parent_hash,
+                    extra_keys=block_extra_keys,
+                    block_start=global_start,
+                    extra_key_token_start=block_extra_key_start,
+                    extra_key_ranges=block_extra_key_ranges,
                 )
             elif (
                 is_exact_terminal or is_exact_split_block or is_tail_terminal
@@ -1539,6 +1743,8 @@ class BlockAwarePrefixCache(CacheManager):
                     # Free the block we just allocated (it has no data)
                     self.paged_cache.free_block(block.block_id)
                     block_table.block_ids.pop()
+                    if block_table.block_hashes:
+                        block_table.block_hashes.pop()
                     block_table.num_tokens -= len(block_tokens)
                     break
 
@@ -1571,6 +1777,8 @@ class BlockAwarePrefixCache(CacheManager):
                     )
                     self.paged_cache.free_block(block.block_id)
                     block_table.block_ids.pop()
+                    if block_table.block_hashes:
+                        block_table.block_hashes.pop()
                     block_table.num_tokens -= len(block_tokens)
                     break
 
@@ -1678,6 +1886,8 @@ class BlockAwarePrefixCache(CacheManager):
                                             )
                                 self.paged_cache.free_block(block.block_id)
                                 block_table.block_ids.pop()
+                                if block_table.block_hashes:
+                                    block_table.block_hashes.pop()
                                 block_table.num_tokens -= len(block_tokens)
                                 break
                         blocks_saved_to_ssd += 1
@@ -1707,6 +1917,8 @@ class BlockAwarePrefixCache(CacheManager):
                         # retain a block that cannot be reconstructed later.
                         self.paged_cache.free_block(block.block_id)
                         block_table.block_ids.pop()
+                        if block_table.block_hashes:
+                            block_table.block_hashes.pop()
                         block_table.num_tokens -= len(block_tokens)
                         break
                 else:
@@ -1717,6 +1929,8 @@ class BlockAwarePrefixCache(CacheManager):
                     )
                     self.paged_cache.free_block(block.block_id)
                     block_table.block_ids.pop()
+                    if block_table.block_hashes:
+                        block_table.block_hashes.pop()
                     block_table.num_tokens -= len(block_tokens)
                     break
 
@@ -1784,13 +1998,31 @@ class BlockAwarePrefixCache(CacheManager):
             indexed_ids = (
                 block_table.block_ids[:-1] if tail_in_table else block_table.block_ids
             )
-            self._update_prefix_index(tokens, indexed_ids, extra_keys=extra_keys)
+            self._update_prefix_index(
+                tokens,
+                indexed_ids,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+            )
 
-        # Store entry for request tracking
+        # Store entry for request tracking & advance HashVersion=2 session cursor
+        # strictly publishing committed hashes up to slot_pos = num_tokens - 1.
         self._request_tables[request_id] = BlockCacheEntry(
             block_table=block_table,
             last_access=time.time(),
         )
+        if not extra_keys and not extra_key_ranges and block_table.num_tokens > 0:
+            live_ctx = self._build_live_hash_v2_context(domain_sep=DOMAIN_BLK_V2)
+            self._session_hash_cursor.advance_from_tokens(
+                request_id, tokens[: block_table.num_tokens], live_ctx
+            )
+            self.publish_committed_session_hashes(
+                request_id, block_table.num_tokens - 1
+            )
+            block_table.block_hashes = block_table.publish_committed_hashes(
+                block_table.num_tokens - 1, self.block_size
+            )
 
         logger.debug(
             f"Stored cache for {request_id}: "
@@ -1897,6 +2129,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                **self._build_live_hash_v2_kwargs(block_size=len(block_tokens)),
             )
             block_hashes_and_token_counts.append((block_hash, len(block_tokens)))
             parent_hash = block_hash
@@ -1947,7 +2180,11 @@ class BlockAwarePrefixCache(CacheManager):
 
         block_table = self.paged_cache.create_block_table(request_id)
         for acquired_block in acquired_blocks:
-            block_table.add_block(acquired_block.block_id, acquired_block.token_count)
+            block_table.add_block(
+                acquired_block.block_id,
+                acquired_block.token_count,
+                block_hash=acquired_block.block_hash,
+            )
         self._request_tables[request_id] = BlockCacheEntry(
             block_table=block_table,
             last_access=time.time(),
@@ -3641,6 +3878,7 @@ class BlockAwarePrefixCache(CacheManager):
                     for bid in block_table.block_ids:
                         self.paged_cache.free_block(bid)
                     block_table.block_ids.clear()
+                    block_table.block_hashes.clear()
                     block_table.num_tokens = 0
                     return None  # No valid blocks at all
 
@@ -3651,6 +3889,7 @@ class BlockAwarePrefixCache(CacheManager):
                 # Truncate block_table to valid prefix
                 original_blocks = len(block_table.block_ids)
                 block_table.block_ids = block_table.block_ids[:valid_block_count]
+                block_table.block_hashes = block_table.block_hashes[:valid_block_count]
                 block_table.num_tokens = valid_token_count
                 logger.info(
                     f"Partial cache reconstruction: {valid_block_count}/{original_blocks} "
@@ -3831,6 +4070,7 @@ class BlockAwarePrefixCache(CacheManager):
                         self.paged_cache.free_block(bid)
                     all_block_data = all_block_data[: chosen_idx + 1]
                     block_table.block_ids = block_table.block_ids[: chosen_idx + 1]
+                    block_table.block_hashes = block_table.block_hashes[: chosen_idx + 1]
                     block_table.num_tokens = sum(
                         self.paged_cache.allocated_blocks[bid].token_count
                         for bid in block_table.block_ids
@@ -3887,6 +4127,7 @@ class BlockAwarePrefixCache(CacheManager):
                     # Truncate data structures
                     all_block_data = all_block_data[:new_count]
                     block_table.block_ids = block_table.block_ids[:new_count]
+                    block_table.block_hashes = block_table.block_hashes[:new_count]
                     valid_token_count = sum(
                         self.paged_cache.allocated_blocks[bid].token_count
                         for bid in block_table.block_ids
@@ -4769,11 +5010,26 @@ class BlockAwarePrefixCache(CacheManager):
                     continue
 
                 if cache_type_name == "DeepseekV41Cache":
-                    restored = restore_v41_chain(
-                        [block[layer_idx] for block in all_block_data],
-                        [metas[layer_idx] for metas in all_block_meta_states],
-                        valid_token_count,
-                    )
+                    if (
+                        layer_idx not in V41_KV_SOURCE_LAYER_IDS
+                        and isinstance(last_block_layer_data, tuple)
+                        and len(last_block_layer_data) == 3
+                        and last_block_layer_data[0] == "__nstate__"
+                        and last_block_layer_data[1] == V41_CACHE_CLASS
+                        and last_block_meta_states
+                        and layer_idx < len(last_block_meta_states)
+                    ):
+                        restored = restore_v41_chain(
+                            [last_block_layer_data],
+                            [last_block_meta_states[layer_idx]],
+                            valid_token_count,
+                        )
+                    else:
+                        restored = restore_v41_chain(
+                            [block[layer_idx] for block in all_block_data],
+                            [metas[layer_idx] for metas in all_block_meta_states],
+                            valid_token_count,
+                        )
                     reconstructed_caches.append(restored)
                     continue
 
@@ -5438,8 +5694,10 @@ class BlockAwarePrefixCache(CacheManager):
 
     def _find_best_prefix_match(
         self,
-        tokens: list[int],
+        tokens: Sequence[int],
         extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[Any, ...]] | None = None,
     ) -> tuple[int, tuple[int, ...], int, list[bytes]] | None:
         """Find best matching prefix in the index.
 
@@ -5453,7 +5711,7 @@ class BlockAwarePrefixCache(CacheManager):
         best_match = None
         best_len = 0
 
-        parent_hash = b""
+        parent_hash: BlockHash | None = None
         prefix_len = 0
         num_blocks = 0
         chain_hashes: list[bytes] = []
@@ -5469,6 +5727,10 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                block_start=start,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                **self._build_live_hash_v2_kwargs(block_size=len(block_tokens)),
             )
             prefix_len += len(block_tokens)
             num_blocks += 1
@@ -5485,13 +5747,15 @@ class BlockAwarePrefixCache(CacheManager):
 
     def _update_prefix_index(
         self,
-        tokens: list[int],
+        tokens: Sequence[int],
         block_ids: list[int],
         extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[Any, ...]] | None = None,
     ) -> None:
         """Update prefix index with new token sequence."""
         # Index prefixes using chain hashes (avoid O(n^2) full-prefix hashing).
-        parent_hash = b""
+        parent_hash: BlockHash | None = None
         prefix_len = 0
 
         for i, block_id in enumerate(block_ids):
@@ -5514,6 +5778,10 @@ class BlockAwarePrefixCache(CacheManager):
                     block_tokens,
                     extra_keys=extra_keys,
                     model_name=self.paged_cache.model_name,
+                    block_start=start,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
+                    **self._build_live_hash_v2_kwargs(block_size=len(block_tokens)),
                 )
                 block.block_hash = block_hash
 
@@ -5536,12 +5804,338 @@ class BlockAwarePrefixCache(CacheManager):
         self._prefix_index.pop(block_hash, None)
         with self._mtp_prefix_snapshot_lock:
             self._mtp_prefix_snapshots.pop(block_hash, None)
+        # UP6-P8: Strictly pop pin/endpoint under Level-2 _v41_pin_lock and defer
+        # StatePoolManager::mu (Level 4) unpin outside paged_cache._lock (Level 1)!
+        with self._v41_pin_lock:
+            pin = self._v41_sealed_pins.pop(block_hash, None)
+            if pin is not None:
+                self._v41_pinned_pages_total = max(
+                    0, self._v41_pinned_pages_total - pin.pinned_page_count
+                )
+                flat = pin.flat_phys_pages()
+                if flat:
+                    self._enqueue_v41_deferred_unpin_locked(flat)
+            self._v41_win_ring_lru.pop(block_hash, None)
+
+    def _enqueue_v41_deferred_unpin_locked(self, phys_pages: tuple[int, ...]) -> None:
+        """Single exit point queuing deferred GPU unpins and purging SafeKV dedup. Caller holds _v41_pin_lock."""
+        if not phys_pages:
+            return
+        self._v41_deferred_unpin_queue.append(phys_pages)
+        self._purge_v41_dedup_pages_locked(phys_pages)
+
+    def _purge_v41_dedup_pages_locked(self, phys_pages: Iterable[int]) -> None:
+        """Invalidate SafeKV dedup entries referencing released physical pages. Caller holds _v41_pin_lock."""
+        for p in phys_pages:
+            refs = self._v41_dedup_phys_index.pop(int(p), None)
+            if not refs:
+                continue
+            for ns, digest in refs:
+                tmap = self._v41_tenant_dedup_maps.get(ns)
+                if tmap is not None and digest in tmap and tmap[digest][0] == int(p):
+                    tmap.pop(digest, None)
+                    self._v41_dedup_total_entries = max(0, self._v41_dedup_total_entries - 1)
+                    if not tmap:
+                        self._v41_tenant_dedup_maps.pop(ns, None)
 
     def _on_hash_map_cleared(self) -> None:
         """Drop all prefix-index entries after a wholesale hash-map clear."""
         self._prefix_index.clear()
         with self._mtp_prefix_snapshot_lock:
             self._mtp_prefix_snapshots.clear()
+        with self._v41_pin_lock:
+            for pin in self._v41_sealed_pins.values():
+                flat = pin.flat_phys_pages()
+                if flat:
+                    self._enqueue_v41_deferred_unpin_locked(flat)
+            self._v41_sealed_pins.clear()
+            self._v41_pinned_pages_total = 0
+            self._v41_win_ring_lru.clear()
+            self._v41_tenant_dedup_maps.clear()
+            self._v41_dedup_phys_index.clear()
+            self._v41_dedup_total_entries = 0
+
+    # -------------------------------------------------------------------------
+    # UP6-P8: Single-Owner GPU Pin Sidecar, Host win_ring LRU, & SafeKV Dedup
+    # -------------------------------------------------------------------------
+    def set_v41_state_pool_sync_callback(
+        self, cb: Callable[[int], None] | None
+    ) -> None:
+        """Register callback updating atomic StatePoolManager::reclaimable_gpu_pin_pages."""
+        with self._v41_pin_lock:
+            self._v41_state_pool_sync_cb = cb
+            total = self._v41_pinned_pages_total
+        if cb is not None:
+            cb(total)
+
+    def set_v41_win_ring_lru_cap(self, cap: int) -> None:
+        """Set bounded pageable host-RAM win_ring endpoint LRU capacity (0..128)."""
+        cap_i = max(0, int(cap))
+        with self._v41_pin_lock:
+            self._v41_win_ring_lru_cap = cap_i
+            while len(self._v41_win_ring_lru) > cap_i:
+                self._v41_win_ring_lru.popitem(last=False)
+
+    def shrink_v41_win_ring_lru(self, max_entries: int) -> int:
+        """Evict oldest pageable host-RAM win_ring endpoints down to max_entries."""
+        target = max(0, int(max_entries))
+        evicted = 0
+        with self._v41_pin_lock:
+            self._v41_win_ring_lru_cap = min(self._v41_win_ring_lru_cap, target)
+            while len(self._v41_win_ring_lru) > target:
+                self._v41_win_ring_lru.popitem(last=False)
+                evicted += 1
+        return evicted
+
+    def _sync_v41_reclaimable_count(self, total: int, cb: Callable[[int], None] | None) -> None:
+        if cb is not None:
+            cb(max(0, int(total)))
+
+    def register_v41_sealed_pin(
+        self,
+        block_hash: BlockHash,
+        prefix_tokens: int,
+        phys_pages_by_src: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+        *,
+        tenant_id: str | int = 0,
+        is_checkpoint_endpoint: bool = False,
+        endpoint: V41EndpointSnapshot | None = None,
+    ) -> _V41SealedBlockPin:
+        """Register GPU-resident paired pages for an existing block hash (Level 2 only)."""
+        norm_srcs: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]] = (
+            tuple(int(p) for p in phys_pages_by_src[0]),
+            tuple(int(p) for p in phys_pages_by_src[1]),
+            tuple(int(p) for p in phys_pages_by_src[2]),
+            tuple(int(p) for p in phys_pages_by_src[3]),
+        )
+        pg_cnt = sum(1 for sp in norm_srcs for p in sp if p >= 0)
+        now_ns = time.monotonic_ns()
+        pin = _V41SealedBlockPin(
+            block_hash=block_hash,
+            prefix_tokens=int(prefix_tokens),
+            phys_pages_by_src=norm_srcs,
+            pinned_page_count=pg_cnt,
+            is_checkpoint_endpoint=bool(is_checkpoint_endpoint or endpoint is not None),
+            tenant_id=tenant_id,
+            last_access_ns=now_ns,
+        )
+        with self._v41_pin_lock:
+            old = self._v41_sealed_pins.pop(block_hash, None)
+            if old is not None:
+                self._v41_pinned_pages_total = max(
+                    0, self._v41_pinned_pages_total - old.pinned_page_count
+                )
+                old_flat = old.flat_phys_pages()
+                if old_flat:
+                    self._purge_v41_dedup_pages_locked(old_flat)
+                    self._enqueue_v41_deferred_unpin_locked(old_flat)
+            self._v41_sealed_pins[block_hash] = pin
+            self._v41_sealed_pins.move_to_end(block_hash)
+            self._v41_pinned_pages_total += pg_cnt
+            if endpoint is not None and self._v41_win_ring_lru_cap > 0:
+                endpoint.last_access_ns = now_ns
+                self._v41_win_ring_lru[block_hash] = endpoint
+                self._v41_win_ring_lru.move_to_end(block_hash)
+                while len(self._v41_win_ring_lru) > self._v41_win_ring_lru_cap:
+                    self._v41_win_ring_lru.popitem(last=False)
+            total = self._v41_pinned_pages_total
+            cb = self._v41_state_pool_sync_cb
+        self._sync_v41_reclaimable_count(total, cb)
+        return pin
+
+    def lookup_v41_endpoint(
+        self, block_hash: BlockHash, *, tenant_id: str | int
+    ) -> tuple[_V41SealedBlockPin, V41EndpointSnapshot] | None:
+        """Look up sealed pin + pageable host-RAM endpoint strictly within tenant_id."""
+        with self._v41_pin_lock:
+            pin = self._v41_sealed_pins.get(block_hash)
+            ep = self._v41_win_ring_lru.get(block_hash)
+            if pin is None or ep is None:
+                return None
+            if pin.tenant_id != tenant_id or ep.tenant_id != tenant_id:
+                return None
+            now_ns = time.monotonic_ns()
+            pin.last_access_ns = now_ns
+            ep.last_access_ns = now_ns
+            self._v41_sealed_pins.move_to_end(block_hash)
+            self._v41_win_ring_lru.move_to_end(block_hash)
+            return pin, ep
+
+    def flush_v41_deferred_unpins(
+        self, release_pages_fn: Callable[[list[int]], int] | None
+    ) -> int:
+        """Drain deferred unpin queue strictly outside paged_cache._lock (Level 1)."""
+        batch: list[int] = []
+        with self._v41_pin_lock:
+            while self._v41_deferred_unpin_queue:
+                batch.extend(self._v41_deferred_unpin_queue.popleft())
+            total = self._v41_pinned_pages_total
+            cb = self._v41_state_pool_sync_cb
+        self._sync_v41_reclaimable_count(total, cb)
+        if not batch or release_pages_fn is None:
+            return 0
+        return int(release_pages_fn(batch))
+
+    def evict_reclaimable_gpu_pins(
+        self,
+        need_pages: int,
+        release_pages_fn: Callable[[list[int]], int] | None = None,
+    ) -> int:
+        """Evict LRU unreferenced GPU pins under acyclic Level 1 -> Level 2 -> (unlock 1) -> Level 4.
+
+        Skips any block whose CacheBlock.ref_count > 0 so active requests are never disturbed.
+        """
+        to_release: list[int] = []
+        need = max(0, int(need_pages))
+
+        # Step 1: Drain anything already deferred by _on_block_hash_dropped.
+        with self._v41_pin_lock:
+            while self._v41_deferred_unpin_queue:
+                to_release.extend(self._v41_deferred_unpin_queue.popleft())
+
+        # Step 2: Acquire Level 1 (paged_cache._lock) -> Level 2 (_v41_pin_lock),
+        # NEVER touching Level 3/4 inside Level 1!
+        freed_est = len(to_release)
+        if freed_est < need:
+            with self.paged_cache._lock:
+                active_hashes: set[bytes] = set()
+                live_blocks_by_hash: dict[bytes, list[CacheBlock]] = {}
+                bh_map = getattr(self.paged_cache, "cached_block_hash_to_block", None)
+                raw_cache = getattr(bh_map, "_cache", None) if bh_map is not None else None
+                if isinstance(raw_cache, dict):
+                    iter_items = raw_cache.items()
+                elif bh_map is not None and isinstance(getattr(bh_map, "_nodes", None), dict):
+                    node_hashes = getattr(bh_map, "_node_hashes", {})
+                    iter_items = [
+                        (node_hashes[h], entry)
+                        for h, entry in bh_map._nodes.items()
+                        if h in node_hashes
+                    ]
+                else:
+                    iter_items = ()
+                for bh, entry in iter_items:
+                    blks = (
+                        list(entry.values())
+                        if isinstance(entry, dict)
+                        else [entry]
+                    )
+                    live_blocks_by_hash[bh] = blks
+                    if any(getattr(b, "ref_count", 0) > 0 for b in blks):
+                        active_hashes.add(bh)
+                with self._v41_pin_lock:
+                    for bh in list(self._v41_sealed_pins.keys()):
+                        if freed_est >= need:
+                            break
+                        if bh in active_hashes:
+                            continue
+                        pin = self._v41_sealed_pins.pop(bh)
+                        self._v41_pinned_pages_total = max(
+                            0, self._v41_pinned_pages_total - pin.pinned_page_count
+                        )
+                        self._v41_win_ring_lru.pop(bh, None)
+                        for b in live_blocks_by_hash.get(bh, ()):
+                            if hasattr(b, "v41_gpu_pin_refcount"):
+                                b.v41_gpu_pin_refcount = 0
+                        flat = pin.flat_phys_pages()
+                        to_release.extend(flat)
+                        if flat:
+                            self._purge_v41_dedup_pages_locked(flat)
+                        freed_est += len(flat)
+                    for bh in active_hashes:
+                        for b in live_blocks_by_hash.get(bh, ()):
+                            if hasattr(b, "v41_gpu_pin_refcount"):
+                                b.v41_gpu_pin_refcount = (
+                                    1 if bh in self._v41_sealed_pins else 0
+                                )
+                    total = self._v41_pinned_pages_total
+                    cb = self._v41_state_pool_sync_cb
+        else:
+            with self._v41_pin_lock:
+                total = self._v41_pinned_pages_total
+                cb = self._v41_state_pool_sync_cb
+
+        # Level 1 is now released! Safe to sync atomic counter and call Level 4.
+        self._sync_v41_reclaimable_count(total, cb)
+        if not to_release:
+            return 0
+        if release_pages_fn is None:
+            return len(to_release)
+        return int(release_pages_fn(to_release))
+
+    def v41_pin_stats(self) -> dict[str, int]:
+        """Return lock-safe snapshot of UP6-P8 pin and pageable host-RAM LRU stats."""
+        with self._v41_pin_lock:
+            lru_bytes = sum(ep.nbytes for ep in self._v41_win_ring_lru.values())
+            return {
+                "sealed_pins": len(self._v41_sealed_pins),
+                "pinned_pages_total": self._v41_pinned_pages_total,
+                "deferred_unpin_batches": len(self._v41_deferred_unpin_queue),
+                "win_ring_lru_entries": len(self._v41_win_ring_lru),
+                "win_ring_lru_cap": self._v41_win_ring_lru_cap,
+                "win_ring_lru_bytes": lru_bytes,
+                "dedup_namespaces": len(self._v41_tenant_dedup_maps),
+            }
+
+    def dedup_v41_page_per_tenant(
+        self,
+        *,
+        tenant_id: str | int,
+        kv_src_idx: int,
+        phys_page: int,
+        kv_bytes: bytes | bytearray | memoryview,
+        idx_bytes: bytes | bytearray | memoryview,
+        format_tag: str = "kv288_idx68",
+        hash_alg: str = "sha256",
+    ) -> int:
+        """Per-tenant SafeKV canonical dedup (0x8->0x0 on FP4 nibbles + exact memcmp).
+
+        Returns canonical phys_page (equal to input on miss, existing page on hit).
+        NEVER shares dedup entries across tenants!
+        """
+        canon = canonicalize_v41_fp4_page_bytes(kv_bytes, idx_bytes)
+        if hash_alg == "blake2b":
+            digest = hashlib.blake2b(canon, digest_size=32).digest()
+        elif hash_alg == "sha256":
+            digest = hashlib.sha256(canon).digest()
+        else:
+            raise ValueError(f"Unsupported SafeKV dedup hash_alg: {hash_alg!r}")
+
+        ns = (tenant_id, int(kv_src_idx), str(format_tag))
+        phys_i = int(phys_page)
+        with self._v41_pin_lock:
+            tmap = self._v41_tenant_dedup_maps.get(ns)
+            if tmap is None:
+                tmap = OrderedDict()
+                self._v41_tenant_dedup_maps[ns] = tmap
+            existing = tmap.get(digest)
+            if existing is not None:
+                canon_phys, canon_payload = existing
+                if canon_payload == canon:
+                    tmap.move_to_end(digest)
+                    return canon_phys
+                # Hash collision: overwrite existing entry cleanly
+                self._v41_dedup_total_entries = max(0, self._v41_dedup_total_entries - 1)
+            # Enforce bounded LRU cap across namespaces (prevents unbounded host RAM growth)
+            while self._v41_dedup_total_entries >= self._v41_dedup_max_entries and self._v41_tenant_dedup_maps:
+                ev_ns = next(iter(self._v41_tenant_dedup_maps))
+                ev_map = self._v41_tenant_dedup_maps[ev_ns]
+                if not ev_map:
+                    self._v41_tenant_dedup_maps.pop(ev_ns, None)
+                    continue
+                ev_dig, (ev_phys, _) = ev_map.popitem(last=False)
+                self._v41_dedup_total_entries = max(0, self._v41_dedup_total_entries - 1)
+                refs = self._v41_dedup_phys_index.get(ev_phys)
+                if refs:
+                    refs[:] = [(r_ns, r_d) for (r_ns, r_d) in refs if not (r_ns == ev_ns and r_d == ev_dig)]
+                    if not refs:
+                        self._v41_dedup_phys_index.pop(ev_phys, None)
+                if not ev_map:
+                    self._v41_tenant_dedup_maps.pop(ev_ns, None)
+            tmap = self._v41_tenant_dedup_maps.setdefault(ns, OrderedDict())
+            tmap[digest] = (phys_i, canon)
+            self._v41_dedup_phys_index.setdefault(phys_i, []).append((ns, digest))
+            self._v41_dedup_total_entries += 1
+            return phys_i
 
     def _mtp_prefix_chain_tip(
         self,
@@ -5570,11 +6164,13 @@ class BlockAwarePrefixCache(CacheManager):
             return None
         parent_hash: BlockHash | None = None
         for start in range(0, boundary_tokens, self.block_size):
+            slice_tokens = tokens[start : min(start + self.block_size, boundary_tokens)]
             parent_hash = compute_block_hash(
                 parent_hash,
-                tokens[start : min(start + self.block_size, boundary_tokens)],
+                slice_tokens,
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                **self._build_live_hash_v2_kwargs(block_size=len(slice_tokens)),
             )
         return parent_hash
 
@@ -5639,16 +6235,78 @@ class BlockAwarePrefixCache(CacheManager):
         )
         if tip is None:
             return None
-        # A snapshot published before completion is not reusable until the
-        # matching backbone block has actually been stored and remains live.
-        if self.paged_cache.cached_block_hash_to_block.get_block(tip) is None:
-            return None
+        # Atomic backbone + MTP switch: hold _mtp_prefix_snapshot_lock across
+        # BOTH the live backbone check and the MTP sidecar lookup/promotion so
+        # a concurrent backbone eviction/switch cannot return an orphaned sidecar.
         with self._mtp_prefix_snapshot_lock:
+            backbone_block = self.paged_cache.cached_block_hash_to_block.get_block(
+                BlockHash(tip)
+            )
+            if backbone_block is None:
+                self._mtp_prefix_snapshots.pop(tip, None)
+                return None
             entry = self._mtp_prefix_snapshots.get(tip)
             if entry is None or entry[0] != int(boundary_tokens):
                 return None
             self._mtp_prefix_snapshots.move_to_end(tip)
             return entry[1]
+
+    def _build_live_hash_v2_kwargs(
+        self, *, block_size: int | None = None
+    ) -> dict[str, Any]:
+        """Collect live HashVersion=2 metadata fields available on cache managers."""
+        ssd = self.paged_ssd_cache
+        raw_numerics = getattr(ssd, "_expected_numerics", None) if ssd is not None else None
+        raw_layout = getattr(ssd, "_payload_layout", None) if ssd is not None else None
+        raw_tenant = getattr(self, "tenant_id", None)
+        raw_rev = getattr(self, "model_revision", None)
+        raw_wf = getattr(self, "weight_fingerprint", None)
+        raw_tsha = getattr(self, "tokenizer_sha256", None)
+        raw_kvq = getattr(self, "kv_quant_format", None)
+        raw_qm = getattr(self, "quant_mode", None)
+        return {
+            "tenant_id": raw_tenant if isinstance(raw_tenant, str) else "",
+            "model_revision": raw_rev if isinstance(raw_rev, str) else "",
+            "weight_fingerprint": bytes(raw_wf) if isinstance(raw_wf, (bytes, bytearray)) else b"",
+            "tokenizer_sha256": bytes(raw_tsha) if isinstance(raw_tsha, (bytes, bytearray)) else b"",
+            "kv_quant_format": raw_kvq if isinstance(raw_kvq, str) else "",
+            "numerics": raw_numerics if isinstance(raw_numerics, str) else "",
+            "cache_layout_id": raw_layout if isinstance(raw_layout, str) else "",
+            "quant_mode": raw_qm if isinstance(raw_qm, str) else "",
+            "block_size": self.block_size if block_size is None else int(block_size),
+        }
+
+    def _build_live_hash_v2_context(
+        self, *, domain_sep: str = DOMAIN_BLK_V2
+    ) -> HashV2Context:
+        kw = self._build_live_hash_v2_kwargs(block_size=self.block_size)
+        return HashV2Context(
+            domain_sep=domain_sep,
+            tenant_id=kw["tenant_id"],
+            model_name=self.paged_cache.model_name or "",
+            model_revision=kw["model_revision"],
+            weight_fingerprint=kw["weight_fingerprint"],
+            tokenizer_sha256=kw["tokenizer_sha256"],
+            kv_quant_format=kw["kv_quant_format"],
+            numerics=kw["numerics"],
+            cache_layout_id=kw["cache_layout_id"],
+            block_size=kw["block_size"],
+            quant_mode=kw["quant_mode"],
+        )
+
+    def truncate_session_hashes(self, session_id: str, kept_tokens: int) -> bool:
+        """vllm#61160: truncate cached block hashes for a session after rewind/abort/peel."""
+        return self._session_hash_cursor.truncate_to_tokens(
+            session_id, kept_tokens, self.block_size
+        )
+
+    def publish_committed_session_hashes(
+        self, session_id: str, committed_slot_pos: int
+    ) -> list[bytes]:
+        """vllm#53912: return session block hashes strictly up to committed slot_pos."""
+        return self._session_hash_cursor.publish_committed(
+            session_id, committed_slot_pos, self.block_size
+        )
 
     def get_stats(self) -> PrefixCacheStats:
         """
@@ -5771,6 +6429,7 @@ class BlockAwarePrefixCache(CacheManager):
         self._store_tip_hashes.clear()
         self._backfill_checked_hashes.clear()
         self._tail_hashes.clear()
+        self._session_hash_cursor.clear()
         self.paged_cache.clear()
         self.reset_stats()
         return cleared_count
@@ -5814,7 +6473,11 @@ class BlockAwarePrefixCache(CacheManager):
             return None, False
 
         request_id, tokens = key
-        if not isinstance(request_id, str) or not isinstance(tokens, list):
+        if (
+            not isinstance(request_id, str)
+            or not isinstance(tokens, Sequence)
+            or isinstance(tokens, (str, bytes, bytearray))
+        ):
             return None, False
 
         block_table, remaining = self.fetch_cache(request_id, tokens)
@@ -5827,7 +6490,7 @@ class BlockAwarePrefixCache(CacheManager):
         Store cache for a request.
 
         Args:
-            key: Tuple of (request_id: str, tokens: List[int]).
+            key: Tuple of (request_id: str, tokens: Sequence[int]).
             value: Cache data (List[Any]).
 
         Returns:
@@ -5837,7 +6500,11 @@ class BlockAwarePrefixCache(CacheManager):
             return False
 
         request_id, tokens = key
-        if not isinstance(request_id, str) or not isinstance(tokens, list):
+        if (
+            not isinstance(request_id, str)
+            or not isinstance(tokens, Sequence)
+            or isinstance(tokens, (str, bytes, bytearray))
+        ):
             return False
 
         block_table = self.store_cache(request_id, tokens, value)

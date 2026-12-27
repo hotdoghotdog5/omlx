@@ -36,6 +36,7 @@ from omlx.patches.ernie5_5 import (
 )
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
+from omlx.utils.vm_governor import estimate_v41_set24_indexer_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,19 @@ def estimate_unfused_sdpa_call_bytes(
     scores = n_q_heads * query_tokens * kv_len * score_dtype_size
     output = n_q_heads * query_tokens * head_dim * 4
     return int(scores + output)
+
+
+def estimate_v41_native_indexer_transient_bytes(
+    cap_m: int, *, sk_le_256: bool = False, already_counted_in_set24: bool = False
+) -> int:
+    """Exact UP7-P12 / RT2-D5-20 native Metal 4.1 Set-24 indexer transient charge.
+
+    Returns 0 when already accounted for inside Set 24 (never double-counted!),
+    343-344 MiB for cap_m <= 4096, and 470-472 MiB for 8K burst.
+    """
+    if already_counted_in_set24:
+        return 0
+    return estimate_v41_set24_indexer_bytes(cap_m, sk_le_256=sk_le_256)
 
 
 @dataclass
@@ -953,6 +967,20 @@ class MemoryMonitor:
             profile, _Qwen4ExpPrefillMemoryProfile
         ) and qwen4_gathered_prefill_route(
             query_tokens, cache_tokens, profile.indexer_budget
+        )
+
+    def estimate_v41_set24_chunk_bytes(
+        self,
+        cap_m: int,
+        *,
+        sk_le_256: bool = False,
+        already_counted_in_set24: bool = False,
+    ) -> int:
+        """Exact live accounting hook for native Metal 4.1 Set-24 indexer transient."""
+        return estimate_v41_native_indexer_transient_bytes(
+            cap_m,
+            sk_le_256=sk_le_256,
+            already_counted_in_set24=already_counted_in_set24,
         )
 
     def estimate_chunk_transient_bytes(
@@ -1768,6 +1796,9 @@ class _DeepSeekV41PrefillMemoryProfile:
     hc_mult: int
     resident_kv_bytes_per_token: int
     dtype_size: float
+    use_native_set24_indexer: bool = False
+    already_counted_in_set24: bool = False
+    sk_le_256: bool = False
 
     def estimate_resident_kv_bytes(
         self, num_tokens: int, *, chunk_tokens: int = 1
@@ -1790,9 +1821,18 @@ class _DeepSeekV41PrefillMemoryProfile:
         # bf16; the native kernel streams this below the charge.
         selected = min(self.index_topk, int(kv_len)) + self.window_size
         gather = query_tokens * selected * self.head_dim * self.dtype_size
-        indexer = (
-            query_tokens * self.index_n_heads * self.index_head_dim * self.dtype_size
-        )
+        if self.use_native_set24_indexer:
+            indexer = float(
+                estimate_v41_native_indexer_transient_bytes(
+                    query_tokens,
+                    sk_le_256=self.sk_le_256,
+                    already_counted_in_set24=self.already_counted_in_set24,
+                )
+            )
+        else:
+            indexer = (
+                query_tokens * self.index_n_heads * self.index_head_dim * self.dtype_size
+            )
         # Hyper-connection: hc_mult parallel streams of the residual, three
         # concurrent copies around mix/pre/post, plus the fp32 weights row.
         hc = query_tokens * self.hc_mult * (

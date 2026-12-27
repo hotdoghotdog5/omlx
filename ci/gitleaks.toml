@@ -1,0 +1,94 @@
+title = "oMLX DSP41 Gitleaks Secret-Scanning Rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "omlx-gitlab-pat"
+description = "GitLab Personal/Project Access Token (glpat-)"
+regex = '''glpat-[A-Za-z0-9_.=-]{20,}'''
+keywords = ["glpat-"]
+
+[[rules]]
+id = "omlx-gitlab-runner-token"
+description = "GitLab Runner Authentication Token (glrt-)"
+regex = '''glrt-[A-Za-z0-9_.=-]{20,}'''
+keywords = ["glrt-"]
+
+[[rules]]
+id = "omlx-gitlab-oauth-token"
+description = "GitLab OAuth Application Token (gloas-)"
+regex = '''gloas-[A-Za-z0-9_.=-]{20,}'''
+keywords = ["gloas-"]
+
+[[rules]]
+id = "omlx-anthropic-api-key"
+description = "Anthropic API Key (sk-ant-)"
+regex = '''sk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{20,}'''
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "omlx-openai-api-key"
+description = "OpenAI Project/Service/Admin API Key"
+regex = '''sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}'''
+keywords = ["sk-proj-", "sk-svcacct-", "sk-admin-"]
+
+[[rules]]
+id = "omlx-deepseek-api-key"
+description = "DeepSeek API Key assignment"
+regex = '''(?i)deepseek[_-]?api[_-]?key['"\s:=]+['"]?(sk-[A-Za-z0-9_-]{20,})'''
+secretGroup = 1
+keywords = ["deepseek"]
+
+[[rules]]
+id = "omlx-openrouter-api-key"
+description = "OpenRouter API Key (sk-or-v1-)"
+regex = '''sk-or-v1-[a-f0-9]{32,}'''
+keywords = ["sk-or-v1-"]
+
+[[rules]]
+id = "omlx-huggingface-token"
+description = "Hugging Face Access Token (hf_)"
+regex = '''hf_[A-Za-z0-9]{30,}'''
+keywords = ["hf_"]
+
+[[rules]]
+id = "omlx-ssh-private-key"
+description = "SSH / PEM / PKCS#8 Private Key Header"
+regex = '''-----BEGIN (?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED) )?PRIVATE KEY-----'''
+keywords = ["PRIVATE KEY-----"]
+
+[[rules]]
+id = "omlx-gitlab-token-file-leak"
+description = "Raw token literal leaked in oauth2 URL or alongside omlx-ci/gitlab_token"
+regex = '''(?:https?://oauth2:([A-Za-z0-9_.-]{16,})@|\.config/omlx-ci/gitlab_token\s*[=:]\s*['"]?([A-Za-z0-9_=-]{16,}))'''
+keywords = ["oauth2:", "omlx-ci/gitlab_token"]
+
+# NOTE: VCS metadata (`.git`) and generated artifact directories (`.lake`, `build`,
+# `__pycache__/*.pyc`) are NOT allowlisted globally here so `gitleaks git` scans
+# 100% of every commit range (including secrets added and later deleted under those
+# paths). `ci/gate0_gitleaks.py` applies dir-only path exclusions exclusively to
+# `gitleaks dir` via a temporary config and fails closed if any file under `build/`,
+# `.lake/`, or `__pycache__/*.pyc` is tracked in git or touched in `<base>..HEAD`.
+
+# IMPORTANT (Gitleaks 8.30.1): NEVER combine `paths` with `regexes` in global
+# [[allowlists]] — Gitleaks pre-filters `paths` independently and skips scanning
+# the ENTIRE file (0 bytes scanned). Use exact-line regexes ONLY so every source
+# file remains 100% scanned for new secrets.
+[[allowlists]]
+description = "Exact-line allowlist for verified non-secret test fixtures and upstream false positives"
+regexTarget = "line"
+regexes = [
+  '''^\s*curl -sf http://127\.0\.0\.1:18765/health > /dev/null && break\n\s*sleep 1\n\s*done\n\s*code\(\) \{ curl -s -o /dev/null -w '%\{http_code\}' "\$@"; \}\n\s*test "\$\(code http://127\.0\.0\.1:18765/health\)" = 200\n\s*test "\$\(code -H 'Authorization: Bearer ci-smoke-key' http://127\.0\.0\.1:18765/v1/models\)" = 200\s*$''',
+  '''^\s*MAIN_KEY = "main-key-1234"\s*$''',
+  '''^\s*flags\.append\(\{"key": "activation_fp16", "label": "Float16 Activations"\}\)\s*$''',
+  '''^\s*body: JSON\.stringify\(\{ key: this\.newSubKeyVal=====\s*$''',
+  '''^\s*# One-token routed experts: gate\+up/SwiGLU and down/weighted-sum in\s*$''',
+  '''^\s*# 5\. Public drop-in API: gather_qmm_o25e\s*$''',
+  '''^\s*from \.tokenizer import get_tokenizer_config, apply_qwen3_fix\s*$''',
+  '''^\s*server_key = "test-api-key-12345"\s*$''',
+  '''^\s*secret = "sk-live-0123456789abcdef"\s*$''',
+  '''^\s*\{"key": "qwen35_ane_prefill", "label": "Qwen ANE Prefill"\}\s*$''',
+  '''^\s*# Last \*real\* token of each row, L2-normalized\. Without the mask the first\s*$''',
+  '''^\s*plan, min_tokens = attn\.q_proj\._omlx_a8_plan\s*$''',
+]

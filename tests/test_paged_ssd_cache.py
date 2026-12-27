@@ -73,12 +73,13 @@ def test_superseded_ssd_write_preserves_replacement(
     monkeypatch.setattr(paged_ssd_cache, "_PENDING_WRITE_PUT_TIMEOUT_SECONDS", 0.05)
     block_hash = b"replacement_test"
     started, release = threading.Event(), threading.Event()
+    release_results: list[bool] = []
     write_safetensors = paged_ssd_cache._write_safetensors_no_mx
 
     def hold_first_write(path, tensors_raw, metadata):
         if metadata["block_hash"] == block_hash.hex() and not started.is_set():
             started.set()
-            assert release.wait(5)
+            release_results.append(release.wait(5))
             if older_write_fails:
                 raise OSError(errno.EIO, "simulated write failure")
         return write_safetensors(path, tensors_raw, metadata)
@@ -110,6 +111,7 @@ def test_superseded_ssd_write_preserves_replacement(
         save(block_hash, 2.0, write_back=mode == "hot_write_back")
         release.set()
         assert manager.wait_for_pending_writes(5)
+        assert release_results == [True]
     finally:
         release.set()
         manager.close()
@@ -1225,7 +1227,7 @@ class TestPagedSSDCacheManagerWithMLX:
     ) -> Path:
         """Drop a minimally-valid versioned block on disk so we can exercise
         the startup scan without relying on the background writer."""
-        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION
+        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION, _HASH_VERSION
 
         cache_dir.mkdir(parents=True, exist_ok=True)
         block_hash_hex = block_hash.hex()
@@ -1246,6 +1248,7 @@ class TestPagedSSDCacheManagerWithMLX:
             tensors,
             metadata={
                 "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+                "hash_version": _HASH_VERSION,
                 "block_hash": block_hash_hex,
                 "token_count": "32",
                 "num_layers": str(num_layers),
@@ -1402,7 +1405,7 @@ class TestPagedSSDCacheManagerWithMLX:
         corrupt_field: str,
     ) -> Path:
         """Drop a versioned block whose type metadata JSON is corrupt."""
-        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION
+        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION, _HASH_VERSION
 
         cache_dir.mkdir(parents=True, exist_ok=True)
         block_hash_hex = block_hash.hex()
@@ -1412,6 +1415,7 @@ class TestPagedSSDCacheManagerWithMLX:
 
         metadata = {
             "omlx_cache_format_version": _CACHE_FORMAT_VERSION,
+            "hash_version": _HASH_VERSION,
             "block_hash": block_hash_hex,
             "token_count": "32",
             "num_layers": "1",
@@ -2118,10 +2122,11 @@ class TestAsyncWriteAndTimeoutLoad:
             hot_cache_max_bytes=0,
         )
         release_writer = threading.Event()
+        release_results: list[bool] = []
         write_block_file = manager._write_block_file
 
         def blocked_write(*args, **kwargs):
-            assert release_writer.wait(timeout=5)
+            release_results.append(release_writer.wait(timeout=5))
             return write_block_file(*args, **kwargs)
 
         manager._write_block_file = blocked_write
@@ -2144,6 +2149,7 @@ class TestAsyncWriteAndTimeoutLoad:
                         break
                 time.sleep(0.01)
             assert manager._hot_cache_total_bytes == 0
+            assert len(release_results) == 3 and all(release_results)
         finally:
             release_writer.set()
             manager.close()
@@ -2170,8 +2176,11 @@ class TestAsyncWriteAndTimeoutLoad:
         # Remove from hot cache buffer so load goes to disk
         ssd_cache._hot_cache_remove(block_hash)
 
-        # Mock mx.load to simulate a corrupted file
-        with patch("mlx.core.load", side_effect=OSError("corrupted file")):
+        # Mock NP-11 _load_safetensors_with_nocache_gate to simulate a corrupted file
+        with patch(
+            "omlx.cache.paged_ssd_cache._load_safetensors_with_nocache_gate",
+            side_effect=OSError("corrupted file"),
+        ):
             loaded = ssd_cache.load_block(block_hash)
             assert loaded is None  # Should return None, not raise
 
@@ -3065,7 +3074,7 @@ class TestPreloadMatchedBlocks:
         caller_thread = threading.current_thread()
         seen_threads = []
         concurrent_calls = {"active": 0, "max_active": 0}
-        original_load = ssd_mod.mx.load
+        original_load = ssd_mod._load_safetensors_with_nocache_gate
 
         def spy_load(*args, **kwargs):
             seen_threads.append(threading.current_thread())
@@ -3078,7 +3087,7 @@ class TestPreloadMatchedBlocks:
             finally:
                 concurrent_calls["active"] -= 1
 
-        with patch.object(ssd_mod.mx, "load", spy_load):
+        with patch.object(ssd_mod, "_load_safetensors_with_nocache_gate", spy_load):
             loaded = manager2.preload_matched_blocks(hashes)
 
         assert loaded == 4

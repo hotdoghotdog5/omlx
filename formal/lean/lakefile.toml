@@ -1,0 +1,6 @@
+name = "v41_formal"
+version = "0.1.0"
+defaultTargets = ["V41Formal"]
+
+[[lean_lib]]
+name = "V41Formal"

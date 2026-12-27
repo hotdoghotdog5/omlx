@@ -14,6 +14,7 @@ The design follows vLLM's engine architecture adapted for MLX.
 
 import asyncio
 import concurrent.futures
+import copy
 import gc
 import logging
 import os
@@ -31,7 +32,9 @@ from typing import (
     Callable,
     Dict,
     List,
+    Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -49,6 +52,21 @@ from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
 from .request import Request, RequestOutput, SamplingParams
 from .scheduler import Scheduler, SchedulerConfig, _sync_and_clear_cache
+from .sse_egress import (
+    SSE_CHUNK_TOKENS_HEADER as SSE_CHUNK_TOKENS_HEADER,
+)
+from .sse_egress import (
+    SSE_QUEUED_KEEPALIVE_LINE as SSE_QUEUED_KEEPALIVE_LINE,
+)
+from .sse_egress import (
+    DesignAEgressTextTracker as DesignAEgressTextTracker,
+)
+from .sse_egress import (
+    PrebuiltSseChunkFormatter as PrebuiltSseChunkFormatter,
+)
+from .sse_egress import (
+    wants_chunk_tokens_header as wants_chunk_tokens_header,
+)
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     exit_if_gpu_submissions_ignored,
@@ -57,6 +75,7 @@ from .utils.fatal import (
 )
 from .utils.hardware import format_bytes
 from .utils.metal_sync import clear_thread_streams
+from .utils.spsc_egress import SPSCEgressRing
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +88,96 @@ _BLANK_TEXT = re.compile(r"(?:\s|<[^<>\s]*>)*")
 # Most tokens a request may spend before its first visible text while each
 # chunk still ends the decode burst.
 _FIRST_TEXT_MAX_TOKENS = 16
+
+# ============================================================================
+# Option 3B v3 (O3B-P7 / RT2-D5-05): Design A Egress-Only Coalescing
+# ============================================================================
+
+
+def _can_coalesce_egress_output(
+    out: RequestOutput,
+    request: Optional[Any],
+) -> bool:
+    """Design A safety predicate (0.000000% parser/stop/UTF-8/logprobs drift).
+
+    Fails closed when `request is None` (MEDIUM #9).
+    Only coalesce consecutive ready emitted RequestOutputs when:
+      - request is known (fail closed otherwise)
+      - not finished
+      - error is None
+      - no structured tool_calls
+      - no logprobs attached (and sampling_params.logprobs is False)
+      - first_text_released is True (opening visible chunks are NEVER held)
+    """
+    if request is None:
+        return False
+    if out.finished or out.error is not None or out.tool_calls or out.logprobs is not None:
+        return False
+    sp = getattr(request, "sampling_params", None)
+    if sp is not None and getattr(sp, "logprobs", False):
+        return False
+    # UP4-P8: Bypass egress coalescing for requests under Mode-P SmoothTokenFlow_EMA
+    # pacing so per-token drip cadence stays exact while non-Mode-P keeps Design A coalescing.
+    if getattr(request, "tokenflow_mode_p", False):
+        return False
+    if not getattr(request, "first_text_released", False):
+        return False
+    return True
+
+
+def coalesce_egress_outputs(
+    outputs: Sequence[RequestOutput],
+    running_requests: Optional[Mapping[str, Any]] = None,
+    *,
+    tokenflow_active_rids: Optional[set[str]] = None,
+) -> List[RequestOutput]:
+    """Design A (Egress-Only Coalescing): merge only consecutive ready emitted
+    RequestOutputs for the same request_id within one step/burst AFTER the exact
+    per-token parser/stop/UTF-8/think/logprobs loop has already run.
+
+    UP4-P8: Bypasses coalescing for any `request_id` owned by `SmoothTokenFlow_EMA`
+    (`tokenflow_active_rids` or `request.tokenflow_mode_p == True`)."""
+    if len(outputs) <= 1:
+        return list(outputs)
+
+    merged: List[RequestOutput] = []
+    # Map request_id -> index in `merged` of its most recent coalescable output
+    open_slot: Dict[str, int] = {}
+
+    for item in outputs:
+        rid = item.request_id
+        req = running_requests.get(rid) if running_requests else None
+        bypass_tf = bool(tokenflow_active_rids and rid in tokenflow_active_rids)
+        can_merge = (not bypass_tf) and _can_coalesce_egress_output(item, req)
+        prev_idx = open_slot.get(rid)
+
+        if can_merge and prev_idx is not None:
+            prev = merged[prev_idx]
+            combined = copy.copy(prev)
+            combined.new_token_ids = list(prev.new_token_ids) + list(item.new_token_ids)
+            combined.new_text = prev.new_text + item.new_text
+            combined.output_token_ids = item.output_token_ids
+            combined.output_text = item.output_text
+            combined.completion_tokens = item.completion_tokens
+            combined.prompt_tokens = item.prompt_tokens
+            combined.cached_tokens = item.cached_tokens
+            if combined.generated_at is None:
+                combined.generated_at = item.generated_at
+            combined.generated_until = (
+                item.generated_until
+                if item.generated_until is not None
+                else item.generated_at
+            )
+            merged[prev_idx] = combined
+        else:
+            merged.append(item)
+            if can_merge:
+                open_slot[rid] = len(merged) - 1
+            else:
+                # Non-coalescable boundary (finished/error/tool_calls/logprobs/first_text)
+                open_slot.pop(rid, None)
+
+    return merged
 
 
 class _EngineTeardown:
@@ -206,9 +315,32 @@ def _raise_request_output_error(output: RequestOutput) -> None:
 
 
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_global_mlx_executor_lock = threading.Lock()
 _global_torch_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _engines_on_own_queues: "weakref.WeakSet[EngineCore]" = weakref.WeakSet()
 _warned_own_queues = False
+
+
+def _init_global_mlx_stream() -> None:
+    """Initializer run inside the global MLX worker thread (UP4-P4).
+
+    Shares the Metal command queue via `share_command_queue` when available
+    WITHOUT calling `executor.submit(...).result()` from inside the creator
+    (avoids max_workers=1 self-deadlock!).
+    """
+    tid = threading.get_ident()
+    ex = _global_mlx_executor
+    if ex is not None:
+        try:
+            ex._omlx_worker_tid = tid  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    try:
+        from mlx_lm.generate import generation_stream
+
+        share_command_queue(generation_stream)
+    except Exception:
+        pass
 
 
 def _note_engine_on_own_queue(engine: "EngineCore") -> None:
@@ -279,19 +411,29 @@ def _final_global_mlx_thread_reclaim() -> None:
 
 
 def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
-    """Get or create the global MLX executor (lazy singleton).
+    """Get or create the global MLX executor (thread-safe lazy singleton).
 
     ALL MLX GPU operations across all models that share this executor are
     serialized onto one thread to prevent Metal command buffer races that
-    cause segfaults. See issue #85. mlx-lm's ``generation_stream`` is a
-    thread-local stream, so work submitted here needs no stream setup.
+    cause segfaults. See issue #85. Uses `initializer=_init_global_mlx_stream`
+    (UP4-P4) so queue sharing never self-deadlocks a `max_workers=1` pool.
     """
     global _global_mlx_executor
     if _global_mlx_executor is None:
-        _global_mlx_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="mlx-global",
-        )
+        with _global_mlx_executor_lock:
+            if _global_mlx_executor is None:
+                ex = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="mlx-global",
+                    initializer=_init_global_mlx_stream,
+                )
+                _global_mlx_executor = ex
+                try:
+                    from .utils.metal_sync import register_mlx_executor
+
+                    register_mlx_executor(ex)
+                except Exception:
+                    pass
     return _global_mlx_executor
 
 
@@ -333,8 +475,32 @@ def shutdown_mlx_executor() -> None:
         except Exception as exc:
             fatal_exit(f"Global MLX executor teardown failed: {exc!r}")
 
+    try:
+        from .utils.metal_sync import unregister_mlx_executor
+
+        unregister_mlx_executor(executor)
+    except Exception:
+        pass
     executor.shutdown(wait=False)
     _global_mlx_executor = None
+
+
+@dataclass(slots=True, frozen=True)
+class BurstResult:
+    """Immutable executor-snapshotted result of one `_step_burst()` hand-off.
+
+    Carries every guard field needed by the event loop's
+    `Put-(t)-Then-Submit-(t+1)-Then-Yield` pipeline without reading live
+    scheduler attributes across threads.
+    """
+
+    step_outputs: tuple[Any, ...]
+    egress_outputs: tuple[RequestOutput, ...]
+    has_work: bool
+    has_requests_after: bool
+    ran_prefill_chunk: bool
+    prefill_eviction_request: Optional[Any]
+    distributed: bool
 
 
 @dataclass
@@ -435,6 +601,16 @@ class EngineCore:
             max_workers=1,
             thread_name_prefix=f"mlx-engine-{self._engine_id[:8]}",
         )
+        # Bounded off-executor admission pool for synchronous-validated SPSC mailbox
+        # so tokenizer.encode() and admission validation never stall `_mlx_executor`.
+        self._admit_executor: Optional[concurrent.futures.ThreadPoolExecutor] = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(
+                    1, min(8, int(os.environ.get("OMLX_ADMIT_POOL_WORKERS", "4")))
+                ),
+                thread_name_prefix=f"admit-{self._engine_id[:8]}",
+            )
+        )
 
         # Create scheduler with per-engine stream
         scheduler_config = self.config.scheduler_config or SchedulerConfig()
@@ -460,10 +636,14 @@ class EngineCore:
         # Engine state
         self._running = False
         self._task: Optional[asyncio.Task] = None
+        self._cur_fut: Optional[asyncio.Future[BurstResult]] = None
+        self._next_fut: Optional[asyncio.Future[BurstResult]] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._wake_event: Optional[asyncio.Event] = None
         self._start_time: Optional[float] = None
         self._steps_executed = 0
+        self._abort_barrier_pending = False
+        self._abort_gen = 0
 
         # Drop transient aliases after ownership moves to the engine/scheduler
         # graph, so close()/deep_reset() can make that graph unreachable.
@@ -493,7 +673,7 @@ class EngineCore:
         logger.info("Engine started")
 
     async def stop(self) -> None:
-        """Stop the engine loop."""
+        """Stop the engine loop, draining any in-flight executor step before returning."""
         self._running = False
         if self._wake_event is not None:
             self._wake_event.set()
@@ -502,6 +682,19 @@ class EngineCore:
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        # S-0044 #2: Ensure any in-flight cur_fut / next_fut is shielded and drained
+        # before stop() returns so worker-thread steps are never orphaned.
+        for inflight in (self._cur_fut, self._next_fut):
+            while inflight is not None and not inflight.done():
+                try:
+                    await asyncio.shield(inflight)
+                except asyncio.CancelledError:
+                    continue
+                except Exception as drain_exc:
+                    logger.debug("Drained in-flight step future error: %s", drain_exc)
+                    break
+        self._cur_fut = None
+        self._next_fut = None
         self._wake_event = None
         self._loop = None
         logger.info("Engine stopped")
@@ -551,33 +744,66 @@ class EngineCore:
             request.first_text_released = True
         return True
 
+    def _is_speculative_step_active(self, first_step_output: Any) -> bool:
+        """Detect whether speculative multi-token verification is active on this step.
+
+        UP4-P1 (RT1-UP4-D1-16): Prefill micro-CB steps emit empty `outputs` while
+        `scheduler.speculative_active` / `model._omlx_spec_active` remain globally True;
+        returning True on empty outputs forced `max_steps=1` (40 round-trips/4K chunk).
+        Only treat a step as speculative when `is_speculative_step` is explicitly True
+        or when it actually emitted outputs.
+        """
+        if getattr(first_step_output, "is_speculative_step", False):
+            return True
+        outs = getattr(first_step_output, "outputs", None)
+        if not outs:
+            return False
+        if getattr(self.scheduler, "speculative_active", False):
+            return True
+        if getattr(self.model, "_omlx_spec_active", False):
+            return True
+        seen_rids: set = set()
+        for item in outs:
+            if len(getattr(item, "new_token_ids", ())) > 1:
+                return True
+            # Bug #3 defense-in-depth: scheduler.py emits K separate 1-token RequestOutput
+            # items per speculative cycle for the same request_id!
+            rid = getattr(item, "request_id", None)
+            if rid is not None:
+                if rid in seen_rids:
+                    return True
+                seen_rids.add(rid)
+        return False
+
     def _step_burst(self) -> list:
-        """Run scheduler.step() several times in one executor hand-off.
+        """Run scheduler.step() in one executor hand-off.
 
-        Each decode token otherwise bounces back to the event loop, which
-        ping-pongs the GIL with the asyncio loop + uvicorn on the main thread
-        (~1ms/token of contention). Chaining a few steps lets the MLX thread
-        hold the GIL continuously (in-process sync loop hits ~80 tok/s vs ~74
-        through the per-token async hand-off).
-
-        scheduler.step() services aborts/admission/finish every step, so
-        correctness is unchanged; the only cost is event-loop responsiveness,
-        bounded by decode_burst_budget_s. Stops early when no work remains, a
-        request has not yet produced visible text, a request finishes while a
-        chunked prefill is in flight, a prefill eviction needs the (async)
-        callback, or the budget elapses — the budget also ends the burst when
-        a slow prefill-chunk step lands, including the first one.
-
-        Runs on the MLX executor thread. Returns the SchedulerOutputs in order.
+        Option 3B v3 (O3B-P7 / RT1-D5-14 / RT2-D5-05):
+          - Fixes `deadline = started + budget` (was `now + budget`, which caused
+            1.61-1.92x tau double-cycle chunking inflation across B=2..16!).
+          - Enforces `max_steps = 1` whenever speculative verify is active so each
+            verify cycle streams immediately with zero double-cycle ITL inflation.
+          - Preserves `_awaits_first_text` for opening visible chunks.
         """
         max_steps = self.config.decode_burst_max_steps
         started = time.monotonic()
         outputs = [self.scheduler.step()]
+        running = getattr(self.scheduler, "running", None)
         if max_steps <= 1:
+            return outputs
+        # Under speculative multi-token verification, each step already produces a
+        # multi-token burst — cap to max_steps = 1 to prevent 2x ITL inflation!
+        # UP4-P1 (RT1-UP4-D1-16): Break early ONLY if `outputs[0].outputs` is non-empty
+        # or `outputs[0].is_speculative_step` is True — keeps prefill micro-CBs inside
+        # a single burst (cuts executor round-trips 40 -> 1 per 4K chunk!).
+        first_out = outputs[0]
+        if getattr(first_out, "is_speculative_step", False) or (
+            bool(getattr(first_out, "outputs", None))
+            and self._is_speculative_step_active(first_out)
+        ):
             return outputs
         # Adaptive budget: single active request -> aggressive (nothing else to
         # stay responsive to); concurrent -> tight to keep admission/abort low.
-        running = getattr(self.scheduler, "running", None)
         single = running is None or len(running) <= 1
         budget = (
             self.config.decode_burst_budget_single_s
@@ -587,13 +813,13 @@ class EngineCore:
         if budget <= 0:
             return outputs
         now = time.monotonic()
-        if now - started >= budget and getattr(outputs[0], "ran_prefill_chunk", False):
-            # A chunk that spent the whole budget hands control back, so queued
-            # admissions and aborts do not wait for a second chunk (#5148).
+        # Option 3B v3 fix: measure deadline strictly from `started`, NOT `now`!
+        deadline = started + budget
+        if now >= deadline:
             return outputs
-        deadline = now + budget
         while len(outputs) < max_steps:
             last = outputs[-1]
+            running = getattr(self.scheduler, "running", None)
             # Release a request's opening chunks one step at a time, including
             # a request admitted mid-burst. Later chunks retain normal bursts.
             # No short-circuit: every item must update its request.
@@ -616,8 +842,59 @@ class EngineCore:
             outputs.append(self.scheduler.step())
         return outputs
 
+    def _step_burst_result(self) -> BurstResult:
+        """Execute one burst on `_mlx_executor` and return an immutable `BurstResult`."""
+        step_outputs = self._step_burst()
+        running_reqs = getattr(self.scheduler, "running", None)
+        eviction_request = None
+        raw_emitted: list[RequestOutput] = []
+        ran_prefill_chunk = False
+
+        for output in step_outputs:
+            if (
+                eviction_request is None
+                and output.prefill_eviction_request is not None
+            ):
+                eviction_request = output.prefill_eviction_request
+            if getattr(output, "ran_prefill_chunk", False):
+                ran_prefill_chunk = True
+            outputs = output.outputs
+            if outputs:
+                raw_emitted.extend(outputs)
+
+        # Coalesce on the executor thread (safe read of `running_reqs`) BEFORE
+        # advancing `first_text_released` for single-step/speculative bursts so
+        # a request's opening visible chunk is never coalesced into a later chunk.
+        egress_outputs = coalesce_egress_outputs(raw_emitted, running_reqs)
+        if step_outputs and step_outputs[-1].outputs:
+            for item in step_outputs[-1].outputs:
+                self._awaits_first_text(item, running_reqs)
+
+        has_work = bool(step_outputs[-1].has_work) if step_outputs else False
+        has_requests_after = bool(self.scheduler.has_requests())
+        return BurstResult(
+            step_outputs=tuple(step_outputs),
+            egress_outputs=tuple(egress_outputs),
+            has_work=has_work,
+            has_requests_after=has_requests_after,
+            ran_prefill_chunk=ran_prefill_chunk,
+            prefill_eviction_request=eviction_request,
+            distributed=bool(raw_emitted),
+        )
+
+    def _can_submit_next_burst(self, burst: BurstResult) -> bool:
+        """Guard predicates required before chaining step (t+1) behind Put(t)."""
+        return bool(
+            self._running
+            and burst.has_work
+            and burst.has_requests_after
+            and not burst.ran_prefill_chunk
+            and burst.prefill_eviction_request is None
+            and not self._abort_barrier_pending
+        )
+
     async def _engine_loop(self) -> None:
-        """Main engine loop - runs scheduler steps on the MLX executor.
+        """Main engine loop using Put-(t)-Then-Submit-(t+1)-Then-Yield.
 
         All scheduler steps run on _mlx_executor (single-worker thread), so
         this engine's MLX GPU operations are never concurrent.  VLM vision
@@ -629,82 +906,100 @@ class EngineCore:
         step_interval = self.config.step_interval
         stream_interval = self.config.stream_interval
         use_simple_streaming = stream_interval == 1
+        cur_fut: Optional[asyncio.Future[BurstResult]] = None
+        next_fut: Optional[asyncio.Future[BurstResult]] = None
+        next_fut_abort_gen = 0
 
-        while self._running:
-            try:
-                # Sweep collectors orphaned by client disconnects (throttled).
-                now = time.monotonic()
-                if now - self._last_reap >= 1.0:
-                    self._last_reap = now
-                    self._reap_orphaned_collectors(now)
+        try:
+            while self._running:
+                try:
+                    # Sweep collectors orphaned by client disconnects (throttled).
+                    now = time.monotonic()
+                    if now - self._last_reap >= 1.0:
+                        self._last_reap = now
+                        self._reap_orphaned_collectors(now)
 
-                if self.scheduler.has_requests():
-                    step_outputs = await loop.run_in_executor(
-                        self._mlx_executor, self._step_burst
-                    )
-                    self._steps_executed += len(step_outputs)
+                    if next_fut is None:
+                        if not self.scheduler.has_requests():
+                            event = self._wake_event
+                            if event is None:
+                                await asyncio.sleep(step_interval)
+                            else:
+                                event.clear()
+                                # Avoid losing a request that arrived between
+                                # has_requests() and clear().
+                                if self.scheduler.has_requests():
+                                    continue
+                                with suppress(TimeoutError):
+                                    await asyncio.wait_for(
+                                        event.wait(), timeout=step_interval
+                                    )
+                            continue
+                        next_fut_abort_gen = self._abort_gen
+                        next_fut = loop.run_in_executor(
+                            self._mlx_executor, self._step_burst_result
+                        )
+                        self._next_fut = next_fut
 
-                    # Distribute every step's outputs to collectors (one or
-                    # more decode tokens per burst). collector.put() runs on the
-                    # loop thread, keeping the asyncio.Event signalling
-                    # thread-safe and per-token streaming intact.
+                    cur_fut = next_fut
+                    self._cur_fut = cur_fut
+                    cur_abort_gen = next_fut_abort_gen
+                    next_fut = None
+                    self._next_fut = None
+                    burst = await asyncio.shield(cur_fut)
+                    cur_fut = None
+                    self._cur_fut = None
+                    self._steps_executed += len(burst.step_outputs)
+
+                    # Clear abort barrier once a step submitted at or after the
+                    # latest abort_request() has completed and drained aborts.
+                    if cur_abort_gen == self._abort_gen:
+                        self._abort_barrier_pending = False
+
+                    # 1. Put(t) synchronously on the event-loop thread BEFORE
+                    #    submitting step (t+1), guaranteeing collector visibility.
                     collectors = self._output_collectors
                     states = self._stream_states
-                    eviction_request = None
-                    distributed = False
-
-                    for output in step_outputs:
-                        if (
-                            eviction_request is None
-                            and output.prefill_eviction_request is not None
-                        ):
-                            eviction_request = output.prefill_eviction_request
-
-                        outputs = output.outputs
-                        if not outputs:
+                    finished_at = self._finished_at
+                    for req_output in burst.egress_outputs:
+                        rid = req_output.request_id
+                        if rid in finished_at:
                             continue
-                        distributed = True
-
-                        for req_output in outputs:
-                            rid = req_output.request_id
-                            collector = collectors.get(rid)
-
-                            if collector is not None:
-                                # Optimized: skip stream_interval check when interval=1
-                                if use_simple_streaming:
+                        collector = collectors.get(rid)
+                        if collector is not None:
+                            if use_simple_streaming:
+                                collector.put(req_output)
+                            else:
+                                state = states.get(rid)
+                                if state and state.should_send(
+                                    req_output.completion_tokens,
+                                    req_output.finished,
+                                ):
                                     collector.put(req_output)
-                                else:
-                                    state = states.get(rid)
-                                    if state and state.should_send(
-                                        req_output.completion_tokens,
-                                        req_output.finished,
-                                    ):
-                                        collector.put(req_output)
-                                        state.mark_sent(req_output.completion_tokens)
+                                    state.mark_sent(req_output.completion_tokens)
 
-                            if req_output.finished:
-                                self._mark_request_finished(rid)
-                                # Cleanup normally happens in the consumer
-                                # (stream_outputs()/generate()); collectors left
-                                # behind by a disconnected client are swept by
-                                # _reap_orphaned_collectors() via _finished_at.
+                        if req_output.finished:
+                            self._mark_request_finished(rid)
 
-                    if distributed:
-                        # Always yield to prevent event loop starvation.
-                        # Without this, orphaned requests (client disconnected but
-                        # request still in scheduler) block the entire event loop,
-                        # making the server unresponsive to all HTTP requests.
+                    # 2. Submit(t+1) immediately AFTER Put(t) and BEFORE Yield!
+                    if self._can_submit_next_burst(burst):
+                        next_fut_abort_gen = self._abort_gen
+                        next_fut = loop.run_in_executor(
+                            self._mlx_executor, self._step_burst_result
+                        )
+                        self._next_fut = next_fut
+
+                    # 3. Yield AFTER Put(t) and Submit(t+1).
+                    if burst.distributed:
                         await asyncio.sleep(0)
 
-                    if any(
-                        getattr(output, "ran_prefill_chunk", False)
-                        for output in step_outputs
-                    ):
+                    if burst.ran_prefill_chunk:
                         # Work queued behind the chunk (VLM prompt prep) wakes
                         # its caller before this barrier returns, so the
                         # caller's add_request gets in before the next chunk.
                         await loop.run_in_executor(self._mlx_executor, lambda: None)
 
+                    eviction_request = burst.prefill_eviction_request
                     if eviction_request is not None:
                         callback = self.config.prefill_eviction_callback
                         if callback is not None:
@@ -731,11 +1026,7 @@ class EngineCore:
                                 eviction_request.request_id,
                             )
                         continue
-                    if not step_outputs[-1].has_work:
-                        # Requests may be queued while scheduler admission is
-                        # intentionally throttled by async cache cleanup. Avoid
-                        # spinning the engine loop, but still let new requests
-                        # wake the wait immediately.
+                    if not burst.has_work:
                         event = self._wake_event
                         if event is None:
                             await asyncio.sleep(step_interval)
@@ -745,46 +1036,46 @@ class EngineCore:
                                 await asyncio.wait_for(
                                     event.wait(), timeout=step_interval
                                 )
-                else:
-                    event = self._wake_event
-                    if event is None:
-                        await asyncio.sleep(step_interval)
-                    else:
-                        event.clear()
-                        # Avoid losing a request that arrived between
-                        # has_requests() and clear().
-                        if self.scheduler.has_requests():
+
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    exit_if_gpu_submissions_ignored(e)
+                    import traceback
+
+                    logger.error(f"Engine loop error: {e}\n{traceback.format_exc()}")
+                    failed_ids = await loop.run_in_executor(
+                        self._mlx_executor, self.scheduler.fail_all_requests
+                    )
+                    for rid in failed_ids:
+                        if rid in self._finished_at:
                             continue
-                        with suppress(TimeoutError):
-                            await asyncio.wait_for(event.wait(), timeout=step_interval)
-
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                exit_if_gpu_submissions_ignored(e)
-                import traceback
-
-                logger.error(f"Engine loop error: {e}\n{traceback.format_exc()}")
-                # Fail all requests and remove from scheduler to prevent
-                # infinite loop (has_requests() must go False; a pending
-                # idle reclaim may hold it True for one extra step, which
-                # drains and clears it).
-                failed_ids = await loop.run_in_executor(
-                    self._mlx_executor, self.scheduler.fail_all_requests
-                )
-                for rid in failed_ids:
-                    collector = self._output_collectors.get(rid)
-                    if collector is not None:
-                        collector.put(
-                            RequestOutput(
-                                request_id=rid,
-                                finished=True,
-                                finish_reason="error",
-                                error=str(e),
+                        collector = self._output_collectors.get(rid)
+                        if collector is not None:
+                            collector.put(
+                                RequestOutput(
+                                    request_id=rid,
+                                    finished=True,
+                                    finish_reason="error",
+                                    error=str(e),
+                                )
                             )
-                        )
-                    self._mark_request_finished(rid)
-                await asyncio.sleep(0.1)
+                        self._mark_request_finished(rid)
+                    await asyncio.sleep(0.1)
+        finally:
+            # Drain any in-flight cur_fut and next_fut so stop()/close() never
+            # orphans a step on `_mlx_executor`.
+            for inflight in (cur_fut, next_fut):
+                while inflight is not None and not inflight.done():
+                    try:
+                        await asyncio.shield(inflight)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception as drain_exc:
+                        logger.debug("Drained cancelled future error: %s", drain_exc)
+                        break
+            self._cur_fut = None
+            self._next_fut = None
 
     async def add_request(
         self,
@@ -872,8 +1163,10 @@ class EngineCore:
         if system_prefix_ids:
             request.system_prefix_ids = system_prefix_ids
 
-        # Setup output collector with stream_interval from config
-        self._output_collectors[request_id] = RequestOutputCollector(aggregate=True)
+        # Setup output collector with stream_interval from config & SPSC egress ring (UP4-P9)
+        collector = RequestOutputCollector(aggregate=True)
+        collector.attach_egress_ring(SPSCEgressRing(capacity=1024), slot_id=0)
+        self._output_collectors[request_id] = collector
         self._stream_states[request_id] = RequestStreamState(
             stream_interval=self.config.stream_interval
         )
@@ -892,23 +1185,30 @@ class EngineCore:
         # asyncio.Event per refused request. Re-raise after cleanup so
         # the typed exception still reaches the FastAPI 400 handler.
         loop = asyncio.get_running_loop()
+        use_mailbox = (
+            hasattr(self.scheduler, "validate_and_enqueue_request")
+            and "add_request" not in getattr(self.scheduler, "__dict__", {})
+            and getattr(self, "_admit_executor", None) is not None
+        )
         try:
-            await loop.run_in_executor(
-                self._mlx_executor, self.scheduler.add_request, request
-            )
+            if use_mailbox:
+                await loop.run_in_executor(
+                    self._admit_executor,
+                    self.scheduler.validate_and_enqueue_request,
+                    request,
+                )
+            else:
+                await loop.run_in_executor(
+                    self._mlx_executor, self.scheduler.add_request, request
+                )
         except BaseException:
-            # If the caller is cancelled here (e.g. the client disconnected
-            # before the SSE stream began) — or the insert fails — the request
-            # never reaches stream_outputs()/generate()'s try/finally, so
-            # nothing would mark it finished or clean it up. The collector
-            # created above would then linger forever as a phantom the reaper
-            # cannot see (it was never stamped _finished_at), and the dashboard
-            # would show it as "Generating" indefinitely (#1154).
-            # Drop the tracking and abort any partial scheduler insert (the
-            # deferred abort is idempotent and harmless if it never landed).
+            cancel_pending = getattr(self.scheduler, "cancel_pending_admit", None)
+            if callable(cancel_pending):
+                with suppress(Exception):
+                    cancel_pending(request_id)
             try:
                 self.scheduler.abort_request(request_id)
-            except Exception as abort_exc:  # noqa: BLE001
+            except (RuntimeError, ValueError, KeyError, TypeError, OSError) as abort_exc:
                 logger.debug(
                     f"Abort of partial insert for {request_id} failed: {abort_exc}"
                 )
@@ -946,6 +1246,9 @@ class EngineCore:
             return False
 
         # A client cancel or an admin stop keeps the computed prefix for a resend.
+        if self._running:
+            self._abort_gen += 1
+            self._abort_barrier_pending = True
         result = scheduler.abort_request(request_id, keep_cache=True)
 
         # Signal consumer with abort error so any waiting
@@ -1039,6 +1342,9 @@ class EngineCore:
             )
             advice = f"{advice}."
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
+        if request_ids and self._running:
+            self._abort_gen += 1
+            self._abort_barrier_pending = True
         for rid in request_ids:
             self.scheduler.abort_request(rid)
             collector = self._output_collectors.get(rid)
@@ -1288,15 +1594,26 @@ class EngineCore:
             self._cleanup_request(request_id)
             raise
 
-        # Drain all outputs and get the last one (using the captured reference)
+        # Drain all outputs and assemble a complete non-streaming HTTP-200 result
+        # (Option 3B v3 stream=False fix: preserve accumulated text/tokens/logprobs
+        # cleanly across coalesced chunks and terminal empty-delta finish chunks).
         final_output = None
         first_token_at = None
+        acc_text_parts: List[str] = []
+        acc_token_ids: List[int] = []
+        acc_logprobs: List[Any] = []
         while True:
             output = collector.get_nowait()
             if output is None:
                 break
             if first_token_at is None and output.generated_at is not None:
                 first_token_at = output.generated_at
+            if output.new_text:
+                acc_text_parts.append(output.new_text)
+            if output.new_token_ids:
+                acc_token_ids.extend(output.new_token_ids)
+            if output.logprobs:
+                acc_logprobs.extend(output.logprobs)
             final_output = output
 
         # Cleanup
@@ -1308,6 +1625,16 @@ class EngineCore:
         if final_output.error:
             _raise_request_output_error(final_output)
 
+        if not final_output.output_text and acc_text_parts:
+            final_output.output_text = "".join(acc_text_parts)
+        if not final_output.output_token_ids and acc_token_ids:
+            final_output.output_token_ids = acc_token_ids
+        if final_output.completion_tokens == 0 and final_output.output_token_ids:
+            final_output.completion_tokens = len(final_output.output_token_ids)
+        if acc_logprobs and not final_output.logprobs:
+            final_output.logprobs = acc_logprobs
+        if final_output.finished and final_output.finish_reason is None:
+            final_output.finish_reason = "stop"
         final_output.first_token_at = first_token_at
         return final_output
 
@@ -1542,6 +1869,11 @@ class EngineCore:
             # registry before ThreadPoolExecutor lets that worker exit.
             self._mlx_executor.shutdown(wait=False)
             self._mlx_executor = None
+
+        admit_exec = getattr(self, "_admit_executor", None)
+        if admit_exec is not None:
+            admit_exec.shutdown(wait=False)
+            self._admit_executor = None
 
         self._closed = True
         logger.debug(f"Engine {self._engine_id} closed")

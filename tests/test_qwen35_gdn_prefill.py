@@ -10,6 +10,8 @@ import types
 import mlx.core as mx
 import pytest
 
+pytestmark = pytest.mark.gpu
+
 
 class _Tensor:
     def __init__(self, shape):

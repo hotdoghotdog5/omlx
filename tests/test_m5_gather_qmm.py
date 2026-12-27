@@ -10,6 +10,8 @@ import omlx.patches.m5_gather_qmm as patch_mod
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches.m5_gather_qmm import apply_m5_gather_qmm_workaround
 
+pytestmark = pytest.mark.gpu
+
 
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch):

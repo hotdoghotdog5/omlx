@@ -16,6 +16,8 @@ import pytest
 
 from omlx.patches.qwen35_moe_router import fused_router_topk, router_eligible
 
+pytestmark = pytest.mark.gpu
+
 K = 8
 NE = 256
 

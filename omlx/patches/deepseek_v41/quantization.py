@@ -16,6 +16,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from ..deepseek_v4.switch_layers import _AFFINE_NATIVE_MIN_ROUTES, QuantizedSwitchLinear
 from .a8 import dense_a8
 from .activation import pack_fp8_activation, quantize_fp8_activation
+from .convert import expand_2d_mxfp8_scales_for_dequant, is_mxfp8_2d_scale_tensor
 from .gemv import mxfp8_gemv
 
 
@@ -210,14 +211,41 @@ class QuantizedProjection(QuantizedSwitchLinear):
         biases=None,
         group_size=32,
         quantize_input=True,
+        scale_block_rows=None,
+        scale_layout=None,
     ):
         nn.Module.__init__(self)
         self.weight, self.scales = weight, scales
         self.bits, self.mode = bits, mode
         self.group_size = group_size
         self.quantize_input = quantize_input
+        if scale_layout is None:
+            is_2d = (
+                mode == "mxfp8"
+                and weight.ndim == 2
+                and is_mxfp8_2d_scale_tensor(scales, int(weight.shape[0]), int(weight.shape[1]) * 32 // int(bits))
+            )
+            self.scale_layout = "2d_32x32" if is_2d else "1d_mlx_compat"
+            self.scale_block_rows = 32 if is_2d else 1
+        else:
+            self.scale_layout = str(scale_layout)
+            self.scale_block_rows = int(scale_block_rows or (32 if self.scale_layout == "2d_32x32" else 1))
         if biases is not None:
             self.biases = biases
+
+    @property
+    def is_2d_scales(self) -> bool:
+        return (
+            self.mode == "mxfp8"
+            and self.weight.ndim == 2
+            and is_mxfp8_2d_scale_tensor(self.scales, self.output_dims, self.input_dims)
+        )
+
+    def ephemeral_1d_scales(self):
+        """Ephemeral (non-resident, never cached!) 1D view strictly for stock-MLX ops."""
+        if self.is_2d_scales:
+            return expand_2d_mxfp8_scales_for_dequant(self.scales, self.output_dims)
+        return self.scales
 
     @property
     def input_dims(self):
@@ -266,7 +294,7 @@ class QuantizedProjection(QuantizedSwitchLinear):
             return mx.quantized_matmul(
                 x,
                 self.weight,
-                self.scales,
+                self.ephemeral_1d_scales(),
                 self.get("biases"),
                 group_size=self.group_size,
                 bits=self.bits,

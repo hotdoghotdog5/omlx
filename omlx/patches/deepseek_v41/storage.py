@@ -49,14 +49,156 @@ _PAGE_IO_POOL = ThreadPoolExecutor(
 ROW_BATCH_ROWS = 256
 ROW_BATCH_MAX_GAP = 65536
 ROW_READ_RETRY_SECONDS = 60.0
-# Lookups up to this many rows (16 decode or verify tokens of 24 rows) advise
-# their pages, then copy from the mapping: missing pages read all at once.
-ADVISE_MAX_ROWS = 384
+# Lookups up to this many rows (170 decode or verify tokens of 24 rows, covering B=16 R=10)
+# advise their pages, then copy from the mapping: missing pages read all at once without falling
+# into synchronous per-row pread() syscalls at t_n > 64.
+ADVISE_MAX_ROWS = 4096
 
 # mincore observes the file cache without faulting the mapping into memory.
-_MINCORE = ctypes.CDLL(None).mincore
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_MINCORE = _LIBC.mincore
 _MINCORE.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
 _MINCORE.restype = ctypes.c_int
+_PREAD = _LIBC.pread
+_PREAD.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong)
+_PREAD.restype = ctypes.c_ssize_t
+
+
+def _pread_into_array(
+    fd: int,
+    file_offset: int,
+    arr: np.ndarray,
+    *,
+    key: str = "",
+    file_size: int | None = None,
+    scratch: mmap.mmap | None = None,
+) -> None:
+    """Read exact ``arr.nbytes`` from ``fd`` at ``file_offset`` via 16KB-aligned libc pread.
+
+    macOS 27.2.1 XNU APFS silently bypasses ``F_NOCACHE`` on unaligned file offsets or
+    unaligned user buffers (such as safetensors ``data_start = 4518``), filling
+    ``Pages speculative`` / ``File-backed pages``. Aligning both offset and buffer to
+    ``PAGE_SIZE`` (16 KiB) keeps UBC cache growth at 0.00 GiB at full NVMe bandwidth.
+    """
+    total = int(arr.nbytes)
+    if total == 0:
+        return
+    if file_size is None:
+        file_size = os.fstat(fd).st_size
+    if file_offset < 0 or file_offset + total > file_size:
+        raise ValueError(f"Truncated tensor data: {key}")
+    owns_scratch = scratch is None
+    if owns_scratch:
+        scratch = mmap.mmap(-1, RESIDENT_READ_BYTES)
+    try:
+        scratch_cap = len(scratch)
+        scratch_addr = int(np.frombuffer(scratch, dtype=np.uint8, count=1).ctypes.data)
+        dst_addr = int(arr.ctypes.data)
+        pg = int(PAGE_SIZE)
+        done = 0
+        while done < total:
+            cur_off = file_offset + done
+            aligned_off = (cur_off // pg) * pg
+            head_skip = cur_off - aligned_off
+            want_payload = min(total - done, scratch_cap - head_skip)
+            want_raw = head_skip + want_payload
+            # Round read length up to a full page (clamped to EOF) for XNU F_NOCACHE direct I/O.
+            aligned_len = ((want_raw + pg - 1) // pg) * pg
+            if aligned_off + aligned_len > file_size:
+                aligned_len = file_size - aligned_off
+            if aligned_len < want_raw:
+                raise ValueError(f"Truncated tensor data: {key}")
+            read_done = 0
+            while read_done < aligned_len:
+                n = int(_PREAD(fd, scratch_addr + read_done, aligned_len - read_done, aligned_off + read_done))
+                if n < 0:
+                    err = ctypes.get_errno()
+                    if err == 4:  # EINTR
+                        continue
+                    raise OSError(err, f"pread failed for {key} at offset {aligned_off + read_done}")
+                if n == 0:
+                    raise ValueError(f"Truncated tensor data: {key}")
+                read_done += n
+            ctypes.memmove(dst_addr + done, scratch_addr + head_skip, want_payload)
+            done += want_payload
+    finally:
+        if owns_scratch:
+            scratch.close()
+
+
+def load_safetensors_nocache(path: Path | str) -> dict[str, mx.array]:
+    """Load a full safetensors shard via os.open + F_NOCACHE + F_RDAHEAD=0 + 16KB-aligned pread.
+
+    Avoids macOS 27.2.1 APFS speculative UBC growth caused by mx.load(reader) or
+    unaligned F_NOCACHE reads, keeping File-backed/speculative delta at 0.00 GiB.
+    """
+    p = Path(path)
+    fd = os.open(str(p), os.O_RDONLY)
+    scratch: mmap.mmap | None = None
+    try:
+        scratch = mmap.mmap(-1, RESIDENT_READ_BYTES)
+        file_size = os.fstat(fd).st_size
+        if file_size < 8:
+            raise ValueError(f"Truncated tensor data: {p.name}:header_len")
+        nocache = getattr(fcntl, "F_NOCACHE", None)
+        if nocache is not None:
+            fcntl.fcntl(fd, nocache, 1)
+        rdahead = getattr(fcntl, "F_RDAHEAD", 45)
+        try:
+            fcntl.fcntl(fd, rdahead, 0)
+        except OSError:
+            pass
+        hdr_len_buf = np.empty((1,), dtype="<u8")
+        _pread_into_array(
+            fd, 0, hdr_len_buf, key=f"{p.name}:header_len", file_size=file_size, scratch=scratch
+        )
+        hdr_len = int(hdr_len_buf[0])
+        if hdr_len < 0 or hdr_len > file_size - 8:
+            raise ValueError(f"Truncated tensor data: {p.name}:header")
+        hdr_buf = np.empty((hdr_len,), dtype=np.uint8)
+        _pread_into_array(
+            fd, 8, hdr_buf, key=f"{p.name}:header", file_size=file_size, scratch=scratch
+        )
+        header = json.loads(hdr_buf.tobytes().decode("utf-8"))
+        data_start = 8 + hdr_len
+        data_limit = file_size - data_start
+        out: dict[str, mx.array] = {}
+        for key, entry in header.items():
+            if key == "__metadata__":
+                continue
+            dtype = entry["dtype"]
+            if dtype not in SAFETENSORS_NUMPY_DTYPES:
+                raise ValueError(f"Unsupported tensor dtype {dtype} for {key}")
+            dt = np.dtype(SAFETENSORS_NUMPY_DTYPES[dtype])
+            start_raw, end_raw = entry["data_offsets"]
+            start, end = int(start_raw), int(end_raw)
+            if start < 0 or end < start or end > data_limit:
+                raise ValueError(f"Truncated tensor data: {key}")
+            shape = tuple(int(d) for d in entry["shape"])
+            if any(d < 0 for d in shape):
+                raise ValueError(f"Invalid tensor shape for {key}: {shape}")
+            if end - start != math.prod(shape) * dt.itemsize:
+                raise ValueError(f"Invalid tensor byte length: {key}")
+            raw = np.empty(shape, dtype=dt)
+            _pread_into_array(
+                fd,
+                data_start + start,
+                raw,
+                key=key,
+                file_size=file_size,
+                scratch=scratch,
+            )
+            if dtype.startswith("F8_"):
+                # Preserve raw FP8 / E8M0 uint8 bytes bit-identically (do not dequantize to fp32).
+                out[key] = mx.array(raw)
+            else:
+                out[key] = decode_array(raw, dtype)
+            del raw
+        return out
+    finally:
+        if scratch is not None:
+            scratch.close()
+        os.close(fd)
 
 
 def _read_row_runs(fd, rows, base, row_bytes):
@@ -138,7 +280,8 @@ def _resident_buffer(shape, dtype):
 class TensorFile:
     def __init__(self, path):
         self._lock = RLock()
-        self._file = Path(path).open("rb")  # noqa: SIM115 -- owned until close()
+        self._path = Path(path)
+        self._file = self._path.open("rb")  # noqa: SIM115 -- owned until close()
         try:
             length = struct.unpack("<Q", self._file.read(8))[0]
             self.header = json.loads(self._file.read(length))
@@ -161,14 +304,17 @@ class TensorFile:
             raise
 
     def advise_rows(self, key, rows):
-        """Start reading the pages of ``rows`` of ``key`` in the background."""
+        """Start reading only unseen pages of ``rows`` of ``key`` in the background."""
         with self._lock:
             entry = self.header[key]
             start, end = entry["data_offsets"]
             row_bytes = (end - start) // entry["shape"][0]
-            offsets = self._start + start + np.asarray(rows).reshape(-1) * row_bytes
-            first, last = offsets // PAGE_SIZE, (offsets + row_bytes - 1) // PAGE_SIZE
-            for page in np.unique(np.concatenate((first, last))).tolist():
+            pages, _ = self._unseen_rows(
+                np.asarray(rows, dtype=np.intp).reshape(-1),
+                self._start + start,
+                row_bytes,
+            )
+            for page in pages.tolist():
                 self._mapping.madvise(mmap.MADV_WILLNEED, page * PAGE_SIZE, PAGE_SIZE)
 
     def read(self, key, rows=None, *, metal_backed=False):
@@ -199,24 +345,26 @@ class TensorFile:
                 )
                 if not result.size:
                     return result, dtype
-                target = memoryview(result).cast("B")
                 # Resident tensors already have a full host-memory copy. Avoid
                 # retaining a second copy in the macOS unified file cache.
+                fd_raw = os.open(str(self._path), os.O_RDONLY)
                 nocache = getattr(fcntl, "F_NOCACHE", None)
-                if nocache is not None:
-                    fcntl.fcntl(self._file.fileno(), nocache, 1)
+                rdahead = getattr(fcntl, "F_RDAHEAD", 45)
                 try:
-                    self._file.seek(self._start + start)
-                    offset = 0
-                    while offset < len(target):
-                        stop = min(offset + RESIDENT_READ_BYTES, len(target))
-                        count = self._file.readinto(target[offset:stop])
-                        if not count:
-                            raise ValueError(f"Truncated tensor data: {key}")
-                        offset += count
-                finally:
                     if nocache is not None:
-                        fcntl.fcntl(self._file.fileno(), nocache, 0)
+                        fcntl.fcntl(fd_raw, nocache, 1)
+                    try:
+                        fcntl.fcntl(fd_raw, rdahead, 0)
+                    except OSError:
+                        pass
+                    _pread_into_array(
+                        fd_raw,
+                        self._start + start,
+                        result,
+                        key=key,
+                    )
+                finally:
+                    os.close(fd_raw)
                 return result, dtype
             if rows is not None:
                 rows = np.asarray(rows, dtype=np.intp)

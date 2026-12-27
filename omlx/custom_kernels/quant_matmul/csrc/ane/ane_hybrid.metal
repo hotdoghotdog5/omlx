@@ -15,11 +15,22 @@ template <typename T>
                                       device float16_t *planar [[buffer(1)]],
                                       constant int &M [[buffer(2)]],
                                       constant int &K [[buffer(3)]],
-                                      uint2 gid [[thread_position_in_grid]]) {
-  const uint k = gid.x;
-  const uint m = gid.y;
-  if (m < static_cast<uint>(M) && k < static_cast<uint>(K)) {
-    planar[k * M + m] = static_cast<float16_t>(x[m * K + k]);
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint2 tid [[thread_position_in_threadgroup]]) {
+  // 32x32 bank-conflict-free TG-tiled transpose (32x33 padded half = 2,112 B).
+  threadgroup float16_t tile[32][33];
+  const uint uM = static_cast<uint>(M);
+  const uint uK = static_cast<uint>(K);
+  const uint k_in = tgid.x * 32u + tid.x;
+  const uint m_in = tgid.y * 32u + tid.y;
+  if (m_in < uM && k_in < uK) {
+    tile[tid.y][tid.x] = static_cast<float16_t>(x[m_in * uK + k_in]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint m_out = tgid.y * 32u + tid.x;
+  const uint k_out = tgid.x * 32u + tid.y;
+  if (m_out < uM && k_out < uK) {
+    planar[k_out * uM + m_out] = tile[tid.x][tid.y];
   }
 }
 
@@ -28,13 +39,28 @@ template <typename T>
     const device T *x [[buffer(0)]], device float16_t *planar0 [[buffer(1)]],
     device float16_t *planar1 [[buffer(2)]],
     constant int &M [[buffer(3)]], constant int &K [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  const uint k = gid.x;
-  const uint m = gid.y;
-  if (m < static_cast<uint>(M) && k < static_cast<uint>(K)) {
-    const float16_t value = static_cast<float16_t>(x[m * K + k]);
-    planar0[k * M + m] = value;
-    planar1[k * M + m] = value;
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]) {
+  // 32x32 bank-conflict-free TG-tiled transpose. When planar0 == planar1
+  // (shared Dual-ANE input IOSurface), write once to avoid duplicate DRAM traffic.
+  threadgroup float16_t tile[32][33];
+  const uint uM = static_cast<uint>(M);
+  const uint uK = static_cast<uint>(K);
+  const uint k_in = tgid.x * 32u + tid.x;
+  const uint m_in = tgid.y * 32u + tid.y;
+  if (m_in < uM && k_in < uK) {
+    tile[tid.y][tid.x] = static_cast<float16_t>(x[m_in * uK + k_in]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint m_out = tgid.y * 32u + tid.x;
+  const uint k_out = tgid.x * 32u + tid.y;
+  if (m_out < uM && k_out < uK) {
+    const float16_t value = tile[tid.x][tid.y];
+    const uint idx = k_out * uM + m_out;
+    planar0[idx] = value;
+    if (planar1 != planar0) {
+      planar1[idx] = value;
+    }
   }
 }
 
@@ -56,14 +82,28 @@ template <typename T>
     device float16_t *planar1 [[buffer(2)]],
     device float16_t *cpu_rows [[buffer(3)]],
     constant int &M [[buffer(4)]], constant int &K [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  const uint k = gid.x;
-  const uint m = gid.y;
-  if (m < static_cast<uint>(M) && k < static_cast<uint>(K)) {
-    const float16_t value = static_cast<float16_t>(x[m * K + k]);
-    planar0[k * M + m] = value;
-    planar1[k * M + m] = value;
-    cpu_rows[m * K + k] = value;
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]) {
+  threadgroup float16_t tile[32][33];
+  const uint uM = static_cast<uint>(M);
+  const uint uK = static_cast<uint>(K);
+  const uint k_in = tgid.x * 32u + tid.x;
+  const uint m_in = tgid.y * 32u + tid.y;
+  if (m_in < uM && k_in < uK) {
+    const float16_t value = static_cast<float16_t>(x[m_in * uK + k_in]);
+    tile[tid.y][tid.x] = value;
+    cpu_rows[m_in * uK + k_in] = value;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint m_out = tgid.y * 32u + tid.x;
+  const uint k_out = tgid.x * 32u + tid.y;
+  if (m_out < uM && k_out < uK) {
+    const float16_t value = tile[tid.x][tid.y];
+    const uint idx = k_out * uM + m_out;
+    planar0[idx] = value;
+    if (planar1 != planar0) {
+      planar1[idx] = value;
+    }
   }
 }
 
@@ -72,13 +112,23 @@ template <typename T>
     const device T *x [[buffer(0)]], device float16_t *planar [[buffer(1)]],
     device float16_t *cpu_rows [[buffer(2)]],
     constant int &M [[buffer(3)]], constant int &K [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  const uint k = gid.x;
-  const uint m = gid.y;
-  if (m < static_cast<uint>(M) && k < static_cast<uint>(K)) {
-    const float16_t value = static_cast<float16_t>(x[m * K + k]);
-    planar[k * M + m] = value;
-    cpu_rows[m * K + k] = value;
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]) {
+  threadgroup float16_t tile[32][33];
+  const uint uM = static_cast<uint>(M);
+  const uint uK = static_cast<uint>(K);
+  const uint k_in = tgid.x * 32u + tid.x;
+  const uint m_in = tgid.y * 32u + tid.y;
+  if (m_in < uM && k_in < uK) {
+    const float16_t value = static_cast<float16_t>(x[m_in * uK + k_in]);
+    tile[tid.y][tid.x] = value;
+    cpu_rows[m_in * uK + k_in] = value;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint m_out = tgid.y * 32u + tid.x;
+  const uint k_out = tgid.x * 32u + tid.y;
+  if (m_out < uM && k_out < uK) {
+    planar[k_out * uM + m_out] = tile[tid.x][tid.y];
   }
 }
 

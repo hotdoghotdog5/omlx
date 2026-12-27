@@ -27,6 +27,8 @@ from omlx.patches import moe_gate_up_fusion as fusion
 from omlx.patches.m5_gather_qmm import apply_m5_gather_qmm_workaround
 from omlx.patches.moe_routes import sort_routes
 
+pytestmark = pytest.mark.gpu
+
 
 def _on_nax() -> bool:
     if not mx.metal.is_available():

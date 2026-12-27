@@ -233,6 +233,12 @@ class UsageHistory:
             self.flush()
 
     def _run(self) -> None:
+        try:
+            from .utils.macos_qos import QosTier, apply_thread_qos_tier
+
+            apply_thread_qos_tier(QosTier.TIER2_PY_MAINTENANCE)
+        except Exception as exc:
+            logger.debug("usage-history QoS setup skipped: %s", exc)
         while not self._stop.wait(FLUSH_SECONDS):
             # While disabled, only retry aggregates left over from a failed
             # flush; otherwise leave usage.sqlite3 alone.

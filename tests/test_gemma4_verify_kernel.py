@@ -12,9 +12,11 @@ import pytest
 
 from omlx.patches import gemma4_verify_kernel as gvk
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="requires Metal"
 )
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 
 def _ref_attention(q, k_buf, v_buf, n_keys, scale):

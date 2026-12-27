@@ -686,13 +686,14 @@ class TestBoundarySnapshotSSDStore:
             t = threading.Thread(target=_do_cleanup, name="cleanup-req-test")
             t.start()
 
-            assert not cleanup_done.wait(timeout=0.5), (
-                "cleanup_request returned while writer was mid-item — "
-                "_writer_busy lock is not being honored"
+            # UP4-P7: cleanup_request performs an O(1) synchronous tombstone
+            # rename + gen cancellation instead of blocking on _writer_busy.
+            assert cleanup_done.wait(timeout=0.5), (
+                "cleanup_request blocked while writer was mid-item — "
+                "non-blocking tombstone rename should return immediately"
             )
 
             release_writer.set()
-            assert cleanup_done.wait(timeout=10.0), "cleanup_request hung"
             t.join(timeout=5.0)
 
         # After cleanup_request the per-request directory must be gone.
@@ -743,10 +744,11 @@ class TestBoundarySnapshotSSDStore:
             self.store.cleanup_request("req-timeout-rescue")
 
             with self.store._cancelled_lock:
-                assert (
-                    "req-timeout-rescue" in self.store._cancelled_requests
+                assert any(
+                    rid == "req-timeout-rescue"
+                    for rid, _gen in self.store._cancelled_gens
                 ), (
-                    "counter dropped on timeout — late-rename rescue "
+                    "gen-scoped counter dropped — late-rename rescue "
                     "would be defeated"
                 )
             # The writer still owns the raw buffer, so its reservation must
@@ -815,11 +817,13 @@ class TestBoundarySnapshotSSDStore:
             # counter=2, then times out (writer still pinned on A).
             self.store.cleanup_request("req-drain")
             with self.store._cancelled_lock:
-                assert (
-                    self.store._cancelled_requests.get("req-drain") == 2
-                ), (
-                    "cleanup_request did not record both pending items "
-                    "before timing out"
+                counts = [
+                    cnt
+                    for (rid, _gen), cnt in self.store._cancelled_gens.items()
+                    if rid == "req-drain"
+                ]
+                assert counts == [2], (
+                    f"cleanup_request did not record both pending items in _cancelled_gens: {counts}"
                 )
 
             # Releasing A lets the writer finish: post-rename

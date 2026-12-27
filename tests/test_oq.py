@@ -103,6 +103,8 @@ from omlx.oq import (
 )
 from omlx.utils import model_loading
 
+pytestmark = pytest.mark.gpu
+
 # =============================================================================
 # Test universal_quant_predicate
 # =============================================================================

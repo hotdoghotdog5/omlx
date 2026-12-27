@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "status": "locked_option_a_research_backed",
+  "note": "Locked Option A research-backed effectively-lossless KLD thresholds anchored to peer-reviewed LLM quantization/KLD studies and llama.cpp Q8_0 reference bands (Helcig, Kurtic, Alistarh 2026; Nikolić, Zadeh et al. 2026; Felício 2026; Gaessler 2024).",
+  "dataset": {
+    "name": "dsp41_regen_val500.jsonl",
+    "default_path": "/Users/omlx/dsp41-dspine/dsp41_regen_val500.jsonl",
+    "min_tokens": 2000
+  },
+  "units": "nats (bits = nats / ln(2))",
+  "ln2": 0.6931471805599453,
+  "citations": [
+    {
+      "id": "helcig_kurtic_alistarh_2026",
+      "citation": "Helcig, Kurtic, Alistarh (COLM 2026, ETH Zurich)",
+      "url": "https://consensus.app/papers/details/w:5970448e-4821-4ec7-9746-f0828db1b73b/?utm_source=unknown",
+      "finding": "mean KLD < 0.01 task-lossless across Math/Code; distribution-lossless EAR >= 0.99 around mean KLD ~0.004"
+    },
+    {
+      "id": "nikolic_zadeh_2026",
+      "citation": "Nikolić, Zadeh et al. (EMNLP 2026, UToronto & Vector Institute)",
+      "url": "https://consensus.app/papers/details/w:12597903-17d4-450f-a170-79618dce8eb2/?utm_source=unknown",
+      "finding": "silent zone below mean KLD 0.027–0.064 retains >= 99% composite score"
+    },
+    {
+      "id": "felicio_2026",
+      "citation": "Felício (2026)",
+      "url": "https://consensus.app/papers/details/w:b6f42e20-6978-4f7e-86b1-e952dec247b6/?utm_source=unknown",
+      "finding": "flip_rate ~= 1.05 * TV; Pinsker TV <= sqrt(KL/2)"
+    },
+    {
+      "id": "gaessler_2024",
+      "citation": "Gaessler (2024)",
+      "url": "https://github.com/ggml-org/llama.cpp/pull/6936",
+      "finding": "Q8_0 mean KLD 0.00037–0.00136, Same top-1 97.7–98.8%"
+    }
+  ],
+  "rationale": {
+    "research_anchor": "Option A anchors both forward and reverse KLD percentiles to the peer-reviewed lossless zone: Helcig, Kurtic, Alistarh (COLM 2026, ETH Zurich) report mean KLD < 0.01 is task-lossless across Math/Code and distribution-lossless EAR >= 0.99 around mean KLD ~0.004 (https://consensus.app/papers/details/w:5970448e-4821-4ec7-9746-f0828db1b73b/?utm_source=unknown); Nikolić, Zadeh et al. (EMNLP 2026, UToronto & Vector Institute) report a silent zone below mean KLD 0.027–0.064 retaining >= 99% composite score (https://consensus.app/papers/details/w:12597903-17d4-450f-a170-79618dce8eb2/?utm_source=unknown); Gaessler (2024) reports Q8_0 mean KLD 0.00037–0.00136 and Same top-1 97.7–98.8% (https://github.com/ggml-org/llama.cpp/pull/6936).",
+    "p50_max_nats": "0.001 nats (1.44e-3 bits) sits inside the Gaessler (2024) Q8_0 mean KLD band (0.00037–0.00136) and well below the ~0.004 distribution-lossless EAR >= 0.99 regime of Helcig, Kurtic, Alistarh (2026).",
+    "p90_max_nats": "0.005 nats (7.21e-3 bits) stays below the Helcig, Kurtic, Alistarh (2026) 0.01 task-lossless bound and far below the Nikolić, Zadeh et al. (2026) 0.027–0.064 silent zone while catching systematic rounding bias.",
+    "p99_max_nats": "0.02 nats (2.89e-2 bits) remains below the lower edge of the Nikolić, Zadeh et al. (2026) 0.027–0.064 silent zone, catching sparse-attention, indexer, or MoE routing tail divergence affecting >=1% of tokens.",
+    "p99_9_max_nats": "0.05 nats (7.21e-2 bits) sits inside the Nikolić, Zadeh et al. (2026) 0.027–0.064 band and bounds extreme rare-token logit corruption (NaN/inf clamps, sign flips, RoPE bugs).",
+    "argmax_match_min_pct": "98.5% top-1 agreement tracks the upper Q8_0 Same top-1 band (97.7–98.8%, Gaessler 2024) and aligns with Felício (2026) (https://consensus.app/papers/details/w:b6f42e20-6978-4f7e-86b1-e952dec247b6/?utm_source=unknown): flip_rate ~= 1.05 * TV with Pinsker TV <= sqrt(KL/2)."
+  },
+  "forward_kl_max_nats": {
+    "p50": 0.001,
+    "p90": 0.005,
+    "p99": 0.02,
+    "p99_9": 0.05
+  },
+  "reverse_kl_max_nats": {
+    "p50": 0.001,
+    "p90": 0.005,
+    "p99": 0.02,
+    "p99_9": 0.05
+  },
+  "argmax_match_min_pct": 98.5,
+  "perf_regression_limits": {
+    "total_decode_ms_max_regression_pct": 2.0,
+    "component_decode_ms_max_regression_pct": 5.0,
+    "component_decode_ms_min_delta_ms": 0.15,
+    "decode_b4_step_ms_max_regression_pct": 2.0,
+    "decode_b4_agg_tok_s_max_drop_pct": 2.0,
+    "prefill_m4096_tok_s_max_drop_pct": 2.0,
+    "prefill_long_ctx_tok_s_max_drop_pct": 2.0
+  }
+}

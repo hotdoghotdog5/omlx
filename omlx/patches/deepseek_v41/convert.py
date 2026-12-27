@@ -21,6 +21,79 @@ from .storage import TensorFile, decode_array
 
 _FLOAT_DTYPES = frozenset({"BF16", "F16", "F32"})
 
+# Canonical v3 Pillar 4 BF16-only dense projection scope (NEVER MXFP8, s2d == 0):
+#   - compressor.wkv (4L), compressor.wgate (3L: [2,8,14]), indexer.wk (4L), indexer.weights_proj (8L).
+#   - All other dense weights (Core-5 + engram.wkv + indexer.wq_b) remain native 2D [ceil(N/32), ceil(K/32)] MXFP8.
+V41_BF16_DENSE_PROJECTION_SUFFIXES = frozenset(
+    {
+        ".attn.compressor.wkv.weight",
+        ".attn.compressor.wgate.weight",
+        ".attn.indexer.wk.weight",
+        ".attn.indexer.weights_proj.weight",
+    }
+)
+
+# Registry of all 10+ downstream MLX/DSpark callsites impacted by deleting 32x scale repeat
+# & BF16 wo_a (verified by RT2-D4 w05.md) so native Metal 4.1 or guarded fallback callers
+# validate 2D [ceil(N/32), ceil(K/32)] scales explicitly.
+V41_NATIVE_2D_MXFP8_CALLSITE_GUARDS = (
+    "loading.py:66-85,394-455",
+    "residency.py:130-140",
+    "a8.py:55-68",
+    "quantization.py:194-277",
+    "gemv.py:208,250",
+    "moe_expert_tiled.py:3486-3665,7306-7321,7483-7499",
+    "decode_fused.py:124-136,1054-1091",
+    "language.py:490-495",
+    "dspark.py:351,387,392-394",
+    "moe_offload.py:407-420",
+    "oq.py:618",
+)
+
+
+def mxfp8_2d_scale_shape(out_rows: int, in_cols: int) -> tuple[int, int]:
+    """Canonical 2D [ceil(N/32), ceil(K/32)] UE8M0 scale shape for MXFP8 weights."""
+    return ((out_rows + 31) // 32, (in_cols + 31) // 32)
+
+
+def is_mxfp8_2d_scale_tensor(scales, out_rows: int, in_cols: int) -> bool:
+    """Return True iff scales has native 2D [ceil(N/32), ceil(K/32)] shape."""
+    return tuple(scales.shape) == mxfp8_2d_scale_shape(out_rows, in_cols)
+
+
+def validate_mxfp8_2d_scales(scale: np.ndarray, out_rows: int, in_cols: int) -> tuple[int, int]:
+    """Validate true 2D [ceil(N/32), ceil(K/32)] UE8M0 scales (no 32x bloat, no 0xFF NaN).
+
+    Returns (min_sc, max_sc) so callers can verify the W0-P7 tgbf16 exact domain [10..246].
+    """
+    expected = mxfp8_2d_scale_shape(out_rows, in_cols)
+    if scale.ndim != 2 or tuple(scale.shape) != expected:
+        raise ValueError(
+            f"Expected true 2D [ceil(N/32), ceil(K/32)] MXFP8 scale shape {expected}, "
+            f"got {tuple(scale.shape)} for logical weight ({out_rows}, {in_cols})"
+        )
+    if np.any(scale == 255):
+        raise ValueError("NaN E8M0 scale (0xFF)")
+    return int(scale.min()), int(scale.max())
+
+
+def expand_2d_mxfp8_scales_for_dequant(scale_2d, out_rows: int):
+    """Ephemeral 1D row expansion used ONLY for temporary stock-MLX dequantize/qmm calls."""
+    if isinstance(scale_2d, mx.array):
+        return mx.repeat(scale_2d, 32, axis=0)[:out_rows]
+    return np.repeat(scale_2d, 32, axis=0)[:out_rows]
+
+
+def guard_mxfp8_2d_callsite(scales, out_rows: int, in_cols: int, *, caller: str) -> None:
+    """Explicit callsite guard preventing silent 2D-vs-1D scale shape misinterpretation."""
+    expected_2d = mxfp8_2d_scale_shape(out_rows, in_cols)
+    shape = tuple(scales.shape)
+    if shape != expected_2d:
+        raise ValueError(
+            f"[{caller}] Expected native 2D MXFP8 scale shape {expected_2d}, got {shape}. "
+            f"Do not pass 32x-repeated 1D scales to native Pillar 4 2D [32,32] kernels."
+        )
+
 
 def source_quantization_spec(config, path):
     """Resolve affine defaults and per-module overrides; False means dense.
@@ -124,14 +197,34 @@ def repack_weight(
         bits = 8 if dtype.startswith("F8_E4M3") else 4
         if raw.ndim != 2 or raw.shape[-1] % 4:
             raise ValueError("Packed matrix must be rank two with 4-byte-aligned rows")
-        scales = scale
-        if bits == 8:
-            scales = np.repeat(scale, 32, axis=0)[: raw.shape[0]]
         width = raw.shape[-1] * (8 // bits)
-        if scales.shape != (raw.shape[0], width // 32):
+        if bits == 8:
+            # Pillar 4: emit ONLY true native 2D [ceil(N/32), ceil(K/32)] UE8M0 scales!
+            # ZERO 32x np.repeat bloat.
+            validate_mxfp8_2d_scales(scale, raw.shape[0], width)
+            weight = mx.array(raw.view(np.uint8).copy().view("<u4"))
+            if force_dense:
+                # Ephemeral expansion strictly for dense-only tensors (e.g. biased linear / head / embed).
+                dense_scales = mx.array(
+                    expand_2d_mxfp8_scales_for_dequant(scale, raw.shape[0])
+                )
+                value = mx.dequantize(
+                    weight, dense_scales, group_size=32, bits=8, mode="mxfp8"
+                )
+                return {"weight": value.astype(mx.bfloat16)}, None
+            scales_2d = mx.array(np.ascontiguousarray(scale))
+            values = {"weight": weight, "scales": scales_2d}
+            spec = {
+                "bits": 8,
+                "mode": "mxfp8",
+                "scale_block_rows": 32,
+                "scale_layout": "2d_32x32",
+            }
+            return values, spec
+        if scale.shape != (raw.shape[0], width // 32):
             raise ValueError("Unexpected block scale shape")
         weight = mx.array(raw.view(np.uint8).copy().view("<u4"))
-        values = {"weight": weight, "scales": mx.array(scales)}
+        values = {"weight": weight, "scales": mx.array(scale)}
         spec = {"bits": bits, "mode": f"mxfp{bits}"}
         if force_dense:
             value = mx.dequantize(weight, values["scales"], group_size=32, **spec)
@@ -198,11 +291,43 @@ def iter_source_weights(source, config, mapping, *, preserve_mtp=False):
         {key for key in mapping if key.endswith((".scales", ".biases", ".scale"))},
     )
 
+    engram_skipped = set()
+    for table in source_engram_tables(mapping, config).values():
+        engram_skipped.add(table["weight_key"])
+        if table["scale_key"]:
+            engram_skipped.add(table["scale_key"])
+        if table["bias_key"]:
+            engram_skipped.add(table["bias_key"])
+    consumed.update(engram_skipped)
+
+    shard_pending = {}
+    for key, filename in mapping.items():
+        if key in engram_skipped or (key.startswith("mtp.") and not preserve_mtp):
+            continue
+        shard_pending.setdefault(filename, set()).add(key)
+
     def read(key):
         filename = mapping[key]
         if filename not in readers:
             readers[filename] = TensorFile(source / filename)
-        return readers[filename].read(key)
+        result = readers[filename].read(key)
+        pending = shard_pending.get(filename)
+        if pending is not None:
+            pending.discard(key)
+        return result
+
+    def release_readers(*, close_all=False):
+        # Every tensor read owns its bytes. Drop source shard handles as soon as
+        # all keys from that shard are consumed so offline conversion does not
+        # keep all 82 shards open in the unified buffer cache.
+        if close_all:
+            for reader in readers.values():
+                reader.close()
+            readers.clear()
+            return
+        done = [filename for filename in readers if not shard_pending.get(filename)]
+        for filename in done:
+            readers.pop(filename).close()
 
     def matrix(key, force_dense=False):
         # Affine sources use scales/biases; official MXFP sources use scale.
@@ -230,19 +355,6 @@ def iter_source_weights(source, config, mapping, *, preserve_mtp=False):
             spec=spec,
         )
 
-    def release_readers():
-        # Every tensor read owns its bytes. Drop source mappings before yielding
-        # so their resident pages do not accumulate beside the loaded model.
-        for reader in readers.values():
-            reader.close()
-        readers.clear()
-
-    for table in source_engram_tables(mapping, config).values():
-        consumed.add(table["weight_key"])
-        if table["scale_key"]:
-            consumed.add(table["scale_key"])
-        if table["bias_key"]:
-            consumed.add(table["bias_key"])
     try:
         for key in mapping:
             if key in consumed or (key.startswith("mtp.") and not preserve_mtp):
@@ -273,9 +385,20 @@ def iter_source_weights(source, config, mapping, *, preserve_mtp=False):
                 yield tensors, {prefix: spec} if spec else {}
                 del tensors
             elif key.endswith(".weight"):
+                # Pillar 4: enforce exact MXFP8 vs BF16 scope:
+                #   - compressor.wkv/wgate & indexer.wk/weights_proj MUST stay BF16 (never MXFP8!).
+                #   - wo_a stays native 2D [32,32] MXFP8 (drop duplicate 2.50 GiB BF16 wo_a!).
+                if any(key.endswith(sfx) for sfx in V41_BF16_DENSE_PROJECTION_SUFFIXES):
+                    prefix_chk = key.removesuffix(".weight")
+                    if (
+                        prefix_chk + ".scale" in mapping
+                        or prefix_chk + ".scales" in mapping
+                    ):
+                        raise ValueError(
+                            f"BF16-scoped projection {key} must not carry MXFP8 scales"
+                        )
                 force_dense = key.endswith(
                     (
-                        "wo_a.weight",
                         ".markov_head.embed.weight",
                         ".markov_head.head.weight",
                     )
@@ -307,7 +430,7 @@ def iter_source_weights(source, config, mapping, *, preserve_mtp=False):
         if leftover:
             raise ValueError(f"Unconverted target tensors: {sorted(leftover)[:10]}")
     finally:
-        release_readers()
+        release_readers(close_all=True)
 
 
 def convert(source, destination, *, preserve_mtp=False):
@@ -345,8 +468,14 @@ def convert(source, destination, *, preserve_mtp=False):
     config.pop("quantization_config", None)
     if not preserve_mtp:
         strip_draft_config(config)
+    # Strict version=2 for native 2D [32,32] MXFP8 scales (DEV-01): un-updated legacy loaders
+    # MUST fail fast instead of silently feeding wrong-layout 2D scales into 1D kernels!
     config["omlx_deepseek_v41"] = {
-        "version": 1,
+        "version": 2,
+        "mxfp8_scale_layout": "2d_32x32",
+        "mxfp8_scale_block_rows": 32,
+        "wo_a_mxfp8": True,
+        "callsite_guards": list(V41_NATIVE_2D_MXFP8_CALLSITE_GUARDS),
         "quantized_modules": quantized,
         "engram_tables": tables,
         "preserve_mtp": preserve_mtp,

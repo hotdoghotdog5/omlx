@@ -50,8 +50,9 @@ bool oq_row_contiguous(const array& arr) {
   // indexes past it -- so requiring stride 1 there rejects arrays that are
   // laid out exactly as the kernels want. It shows up for real: at M = 1 the
   // group-major Ra is [K/64, 1].
-  return arr.flags().row_contiguous &&
-      (arr.strides(-1) == 1 || arr.shape(-1) == 1);
+  return arr.ndim() == 0 ||
+      (arr.flags().row_contiguous &&
+       (arr.strides(-1) == 1 || arr.shape(-1) == 1));
 }
 
 std::string oq_type_name(Dtype dtype) {

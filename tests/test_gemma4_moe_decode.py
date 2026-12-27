@@ -12,9 +12,11 @@ from mlx_vlm.models.gemma4.config import TextConfig  # noqa: E402
 
 from omlx.patches import gemma4_moe_decode  # noqa: E402
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Gemma 4 MoE decode kernels need Metal"
 )
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 _DTYPES = [mx.bfloat16, mx.float16]
 

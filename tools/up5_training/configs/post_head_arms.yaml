@@ -1,0 +1,34 @@
+---
+status: READY_FOR_SPARROW_TAB36_WINNER
+mutual_exclusion_rule: "AngelSpec#27 forbids LC + HC_topk64; sample_from_anchor disallowed in OPD/eval"
+arms:
+  c3_star:
+    kind: c3_star
+    lc_rank: 128
+    embed_rank: 256
+    includes_par_ac: true
+    seq_bytes_mb_fp8: 19.84
+    slc_hot_b32: true
+    role: primary_slc_hot_hybrid
+  dblast_lr_k4_r256:
+    kind: dblast_lr_k4
+    lc_rank: 256
+    dblast_k: 4
+    seq_bytes_mb_fp8: 33.13
+    extra_latency_b32_ms: 1.97
+    slc_hot_b32: true
+    role: co_tested_t_gt_0_joint_mixture
+  hc_topk64_ac:
+    kind: hc_topk64_ac
+    includes_hc_topk64: true
+    includes_acorr: true
+    bf16_slot_mb: 411.84
+    extra_latency_b32_ms: 13.57
+    slc_hot_b32: false
+    role: control
+  dfly21_lc_r94_mxfp8:
+    kind: dfly21_lc
+    lc_rank: 94
+    seq_bytes_mb_fp8: 63.9
+    slc_hot_b32: true
+    role: max_slc_mxfp8_lc

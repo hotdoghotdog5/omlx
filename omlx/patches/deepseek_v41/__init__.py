@@ -6,6 +6,24 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def host_has_native_m41_mtp(host: object) -> bool:
+    """Return True when ``host`` holds a loaded native Metal 4.1 DSpark MTP head."""
+    if host is None:
+        return False
+    fn = getattr(host, "_native_m41_loaded", None)
+    if callable(fn):
+        loaded = fn()
+        has_fn = getattr(loaded, "dspark_has_native_mtp", None) if loaded is not None else None
+        if callable(has_fn) and has_fn():
+            return True
+    eng = getattr(host, "_native_metal41_engine", None)
+    if eng is not None and getattr(eng, "has_loaded_weights", False):
+        has_fn = getattr(eng, "dspark_has_native_mtp", None)
+        if callable(has_fn) and has_fn():
+            return True
+    return False
+
+
 def apply_patch():
     import sys
 

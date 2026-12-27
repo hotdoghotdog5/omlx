@@ -1476,6 +1476,10 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "muse_glimmer",
         "inkling2",
         "inkling2_loop",
+        # DeepSeek-V4.1 text/vision checkpoints run on the mlx-vlm runtime
+        # (omlx/patches/deepseek_v41), which serves block-drafter captures.
+        "deepseek_v41",
+        "deepseek_v41_text",
     ),
     "batched": (
         "qwen3_5",
@@ -1502,7 +1506,7 @@ def dflash_compatibility(
         return True, ""
     return False, (
         "DFlash supports Qwen3, Qwen3.5/3.6, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
-        "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
+        "Muse Glimmer, MiniCPM-V 4.7, Inkling 2 and DeepSeek-V4.1 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"
     )

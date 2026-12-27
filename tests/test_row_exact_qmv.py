@@ -16,7 +16,9 @@ import pytest
 
 from omlx.patches import qwen35_verify_qmm, row_exact_gemv, row_exact_qmv
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 
 @pytest.fixture(autouse=True)

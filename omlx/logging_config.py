@@ -10,13 +10,58 @@ This module provides centralized logging configuration with support for:
 - Consistent formatting across all modules
 """
 
+import atexit
 import logging
 import os
+import queue
 import sys
+import threading
 from contextvars import ContextVar
-from logging.handlers import TimedRotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional
+
+_LOG_QUEUE_LISTENER: Optional[QueueListener] = None
+_LOG_ATEXIT_REGISTERED = False
+
+
+def _stop_log_listener() -> None:
+    global _LOG_QUEUE_LISTENER
+    if _LOG_QUEUE_LISTENER is not None:
+        _LOG_QUEUE_LISTENER.stop()
+        _LOG_QUEUE_LISTENER = None
+
+
+class _QosQueueListener(QueueListener):
+    """QueueListener whose background thread opts into Tier-2 QOS_CLASS_UTILITY."""
+
+    def start(self) -> None:
+        def _monitor_with_qos() -> None:
+            try:
+                from .utils.macos_qos import QosTier, apply_thread_qos_tier
+
+                apply_thread_qos_tier(QosTier.TIER2_PY_MAINTENANCE)
+            except Exception as exc:
+                sys.stderr.write(f"omlx.logging_config QoS setup skipped: {exc}\n")
+            q = self.queue
+            task_done = getattr(q, "task_done", None)
+            sentinel = getattr(self, "_sentinel", None)
+            while True:
+                try:
+                    record = self.dequeue(True)
+                    if record is sentinel:
+                        if callable(task_done):
+                            task_done()
+                        break
+                    self.handle(record)
+                    if callable(task_done):
+                        task_done()
+                except queue.Empty:
+                    break
+
+        t = threading.Thread(target=_monitor_with_qos, daemon=True)
+        self._thread = t
+        t.start()
 
 # Context variable for request ID tracking
 _request_id: ContextVar[Optional[str]] = ContextVar("request_id", default=None)
@@ -129,13 +174,27 @@ def configure_logging(
     if include_request_id:
         handler.addFilter(RequestContextFilter())
 
-    # Configure root logger
+    # Configure root logger via off-loop QueueHandler + QueueListener (UP7-P11 RT2-D5-15)
+    global _LOG_QUEUE_LISTENER, _LOG_ATEXIT_REGISTERED
+    _stop_log_listener()
+
+    log_queue: queue.SimpleQueue = queue.SimpleQueue()
+    queue_handler = QueueHandler(log_queue)
+    queue_handler.setLevel(log_level)
+    if include_request_id:
+        queue_handler.addFilter(RequestContextFilter())
+
     root_logger = logging.getLogger()
     root_logger.setLevel(log_level)
-
-    # Remove existing handlers to avoid duplicates
     root_logger.handlers.clear()
-    root_logger.addHandler(handler)
+    root_logger.addHandler(queue_handler)
+
+    listener = _QosQueueListener(log_queue, handler, respect_handler_level=True)
+    listener.start()
+    _LOG_QUEUE_LISTENER = listener
+    if not _LOG_ATEXIT_REGISTERED:
+        atexit.register(_stop_log_listener)
+        _LOG_ATEXIT_REGISTERED = True
 
     # Set specific loggers
     logging.getLogger("omlx").setLevel(log_level)
@@ -294,6 +353,29 @@ def configure_file_logging(
     if include_request_id:
         file_handler.addFilter(RequestContextFilter())
 
-    # Add to root logger
+    # UP7-P11 (FIXABLE-07): Route file_handler through off-loop _QosQueueListener
+    # so file logging never performs synchronous disk I/O on the event loop!
+    global _LOG_QUEUE_LISTENER, _LOG_ATEXIT_REGISTERED
     root_logger = logging.getLogger()
-    root_logger.addHandler(file_handler)
+    if _LOG_QUEUE_LISTENER is not None:
+        existing_handlers = tuple(_LOG_QUEUE_LISTENER.handlers)
+        log_queue = _LOG_QUEUE_LISTENER.queue
+        _stop_log_listener()
+        listener = _QosQueueListener(
+            log_queue, *existing_handlers, file_handler, respect_handler_level=True
+        )
+        listener.start()
+        _LOG_QUEUE_LISTENER = listener
+    else:
+        log_queue = queue.SimpleQueue()
+        queue_handler = QueueHandler(log_queue)
+        queue_handler.setLevel(log_level)
+        if include_request_id:
+            queue_handler.addFilter(RequestContextFilter())
+        root_logger.addHandler(queue_handler)
+        listener = _QosQueueListener(log_queue, file_handler, respect_handler_level=True)
+        listener.start()
+        _LOG_QUEUE_LISTENER = listener
+        if not _LOG_ATEXIT_REGISTERED:
+            atexit.register(_stop_log_listener)
+            _LOG_ATEXIT_REGISTERED = True

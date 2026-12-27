@@ -1,0 +1,232 @@
+rules:
+  - id: omlx-objcxx-unchecked-malloc
+    languages: [generic]
+    severity: ERROR
+    options:
+      generic_ellipsis_max_span: 40
+    paths:
+      include:
+        - "*.mm"
+        - "*.cpp"
+        - "*.cc"
+        - "*.cxx"
+        - "*.h"
+        - "*.hpp"
+    message: >-
+      Unchecked malloc/calloc/realloc return pointer. Always check for nullptr
+      before dereferencing or passing to downstream calls.
+    patterns:
+      - pattern: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          $PTR[$IDX] = $VAL;
+      - metavariable-regex:
+          metavariable: $ALLOC
+          regex: ^(?:std::)?(?:malloc|calloc|realloc)$
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr) { ... }
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL) { ... }
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR) { ... }
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR) {
+            ...
+            $PTR[$IDX] = $VAL;
+            ...
+          }
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR)
+            $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR) $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr) return;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr) return ...;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr)
+            return;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr)
+            return ...;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL) return;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL) return ...;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL)
+            return;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL)
+            return ...;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR) return;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR) return ...;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR)
+            return;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR)
+            return ...;
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr) abort();
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == nullptr) std::abort();
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL) abort();
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if ($PTR == NULL) std::abort();
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR) abort();
+          ...
+          $PTR[$IDX] = $VAL;
+      - pattern-not-inside: |
+          $TYPE *$PTR = $ALLOC(...);
+          ...
+          if (!$PTR) std::abort();
+          ...
+          $PTR[$IDX] = $VAL;
+    metadata:
+      category: safety
+      cwe: "CWE-476"
+
+  - id: omlx-objcxx-unchecked-posix-memalign
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.mm"
+        - "*.cpp"
+        - "*.cc"
+        - "*.cxx"
+        - "*.h"
+        - "*.hpp"
+    message: >-
+      posix_memalign() return value must be checked for non-zero error codes.
+    pattern-regex: (?m)^(?![ \t]*//)[^\n]*(?:^|[;{}])[ \t]*(?:\([ \t]*void[ \t]*\)[ \t]*|static_cast[ \t]*<[ \t]*void[ \t]*>[ \t]*\([ \t]*)?(?:::)?posix_memalign[ \t]*\(
+    metadata:
+      category: safety
+      cwe: "CWE-252"
+
+  - id: omlx-objcxx-fnocache-without-frdahead
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.mm"
+        - "*.cpp"
+        - "*.cc"
+        - "*.cxx"
+        - "*.h"
+        - "*.hpp"
+    message: >-
+      F_NOCACHE set via fcntl() without disabling readahead (F_RDAHEAD, 0) on the
+      same descriptor can degrade direct I/O bandwidth and residency behavior.
+    pattern-regex: (?m)^(?![ \t]*//)[^\n]*\bfcntl[ \t]*\([^,\n;]+,[ \t]*F_NOCACHE\b(?!(?s).{0,260}\bF_RDAHEAD\b)
+    metadata:
+      category: performance-safety
+
+  - id: omlx-objcxx-unsafe-sprintf-strcpy
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.mm"
+        - "*.cpp"
+        - "*.cc"
+        - "*.cxx"
+        - "*.h"
+        - "*.hpp"
+    message: >-
+      Unbounded C string formatting/copying (sprintf, vsprintf, strcpy, strcat,
+      gets) risks buffer overflow. Use snprintf, strlcpy/memcpy, or std::string.
+    pattern-regex: (?m)^(?![ \t]*//)[^\n]*\b(?:sprintf|vsprintf|strcpy|strcat|gets)[ \t]*\(
+    metadata:
+      category: security
+      cwe: "CWE-120"

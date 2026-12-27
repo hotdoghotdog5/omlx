@@ -242,11 +242,75 @@ def advance(batch, batch_state):
     limit = bg._shared_verify_width(batch.model) if host is not None else 0
     together = set()
     if limit and len(states) > 1:
+        # Wave 28: Batched PCTree verification for B >= 2 embedded DSpark cohorts.
+        from . import pctree as _pctree
+
+        if (
+            _pctree.batch_pctree_enabled()
+            and callable(getattr(host, "mtp_verify_trees", None))
+        ):
+            # Include BOTH batched PCTree drafts (tuple), B=1 PCTreeDrafts (e.g. a request that
+            # finished prefill alone and is joining the cohort!), AND equal-or-longer linear/copy
+            # drafts so NO request ever gets stranded in a serial B=1 forward (+35ms penalty!).
+            tree_candidates = [
+                index
+                for index, state in enumerate(states)
+                if (
+                    not state.queue
+                    and state.chain
+                    and state.next_main is not None
+                    and (
+                        state.draft_tree is not None
+                        or (state.drafts is not None and int(state.drafts.shape[0]) >= 1)
+                    )
+                )
+            ]
+            has_any_tree = any(states[i].draft_tree is not None for i in tree_candidates)
+            if (
+                has_any_tree
+                and _pctree.batch_pctree_min_b()
+                <= len(tree_candidates)
+                <= _pctree.batch_pctree_max_b()
+            ):
+                budget = _pctree.batch_pctree_budget(len(tree_candidates), max_verify_rows=limit)
+                # MEDIUM #10: Check zero-copy row cache view (and native host capability)
+                # BEFORE extracting `_make_row_batch` for every candidate!
+                _in_place_chk, _direct_chk = _direct_row_caches_if_inplace(
+                    batch, tree_candidates
+                )
+                _trees_ok = False
+                if _in_place_chk:
+                    _trees_ok = bg._host_mtp_verify_trees_ok(host, _direct_chk, budget)
+                else:
+                    _native_m41_fn = getattr(host, "_native_m41_loaded", None)
+                    if callable(_native_m41_fn) and _native_m41_fn() is not None:
+                        _trees_ok = False
+                    else:
+                        _chk_caches = [
+                            bg._make_row_batch(batch, idx, state=states[idx]).prompt_cache
+                            for idx in tree_candidates
+                        ]
+                        _trees_ok = bg._host_mtp_verify_trees_ok(host, _chk_caches, budget)
+                if _trees_ok:
+                    tree_members = [
+                        i
+                        for i in tree_candidates
+                        if states[i].draft_tree is not None
+                        or int(states[i].drafts.shape[0]) >= budget - 1
+                    ]
+                    per_forward = max(1, limit // budget)
+                    for start in range(0, len(tree_members), per_forward):
+                        chunk = tree_members[start : start + per_forward]
+                        if len(chunk) > 1 and _verify_trees_together(
+                            batch, batch_state, host, chunk, budget, replacements
+                        ):
+                            together.update(chunk)
         # Each request verifies its own block, but blocks of one width share a forward.
         by_width = defaultdict(list)
         for index, state in enumerate(states):
             if (
-                not state.queue
+                index not in together
+                and not state.queue
                 and state.chain
                 and state.next_main is not None
                 and state.drafts is not None
@@ -294,41 +358,765 @@ def _row_verify_host(model):
     return None
 
 
+def _direct_row_caches_if_inplace(batch, indices):
+    """Return `(True, [row_cache_0, ...])` when `batch.prompt_cache` is row-backed
+    (DeepseekV41Cache._rows) and can be mutated directly in place with zero extract/merge."""
+    pc = getattr(batch, "prompt_cache", None)
+    if not pc:
+        return False, None
+    for item in pc:
+        rows_attr = getattr(item, "_rows", None)
+        if rows_attr is None or getattr(item, "_len", None) is not None:
+            return False, None
+    return True, [[item._rows[idx] for item in pc] for idx in indices]
+
+
+def _verify_trees_together(batch, batch_state, host, indices, budget, replacements):
+    """Wave 28/30: One batched branch-aware PCTree verify forward + single-sync lossless
+    verification + DSpark overlap + zero-copy in-place tree commit for B >= 2 requests."""
+    import os
+    from copy import copy
+
+    from . import pctree as _pctree
+
+    in_place, direct_caches = _direct_row_caches_if_inplace(batch, indices)
+    if in_place:
+        rows = [
+            (
+                index,
+                bg._make_row_batch(
+                    batch,
+                    index,
+                    prompt_cache=direct_caches[k_i],
+                    state=batch_state.states[batch.uids[index]],
+                ),
+            )
+            for k_i, index in enumerate(indices)
+        ]
+    else:
+        rows = [
+            (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
+            for index in indices
+        ]
+    states = [batch_state.states[batch.uids[index]] for index in indices]
+    orig_caches = [row.prompt_cache for _, row in rows]
+    caches = orig_caches
+    if not host.mtp_verify_trees_ok(caches, budget):
+        return False
+    if any(bg._proc_list(row) is not None for _, row in rows):
+        return False
+
+    prof_phase = os.environ.get("OMLX_V41_PHASE_PROFILE") == "1"
+    started = time.perf_counter()
+
+    # Single host sync to materialize root tokens (or zero-sync host mirror) and tree plans.
+    if all(getattr(s, "_next_main_ref", None) is s.next_main for s in states):
+        root_toks = [s._next_main_int for s in states]
+    else:
+        root_toks = mx.concatenate([s.next_main.reshape(1) for s in states]).tolist()
+    b_cnt = len(rows)
+    use_waterfill = (
+        _pctree.waterfill_tree_enabled()
+        and b_cnt >= 2
+        and all(isinstance(st.draft_tree, tuple) for st in states)
+    )
+    if use_waterfill:
+        wf_max_r = _pctree.waterfill_max_r(b_cnt)
+        wf_min_r = _pctree.waterfill_min_r(b_cnt)
+        wf_tot_b = _pctree.waterfill_total_budget(b_cnt, b_cnt * budget)
+        plans = _pctree.materialize_pctree_batch_waterfill(
+            [st.draft_tree for st in states],
+            [int(rt) for rt in root_toks],
+            total_budget=wf_tot_b,
+            min_r=wf_min_r,
+            max_r=wf_max_r,
+        )
+        if len(plans) != b_cnt or any(len(p.token_ids) < 1 for p in plans):
+            return False
+    else:
+        plans = []
+        for r_i, (state, root_tok) in enumerate(zip(states, root_toks)):
+            dt = state.draft_tree
+            if isinstance(dt, tuple):
+                bd, bd_row = dt
+                plan = _pctree.materialize_pctree_batch_row(bd, bd_row, int(root_tok), budget=budget)
+            elif dt is not None:
+                plan = _pctree.materialize_pctree(
+                    dt, int(root_tok), budget=budget, use_conf_budget=False
+                )
+            else:
+                # Linear/copy draft joining a tree cohort: wrap as exact linear PCTreePlan (one-hot q).
+                d_ids = [int(t) for t in state.drafts[: budget - 1].tolist()]
+                if len(d_ids) != budget - 1:
+                    return False
+                t_ids = tuple([int(root_tok)] + d_ids)
+                pars = tuple([-1] + list(range(budget - 1)))
+                deps = tuple(range(budget))
+                chs = tuple((j + 1,) if j + 1 < budget else () for j in range(budget))
+                ancs = tuple(tuple(range(j + 1)) for j in range(budget))
+                plan = _pctree.PCTreePlan(
+                    token_ids=t_ids,
+                    parents=pars,
+                    depths=deps,
+                    children=chs,
+                    ancestors=ancs,
+                    joint_lps=(0.0,) * budget,
+                    node_q=None,
+                )
+            if len(plan.token_ids) != budget:
+                return False
+            plans.append(plan)
+
+    r_ns = [len(p.token_ids) for p in plans]
+    r_offs = []
+    tot_nodes = 0
+    for ri in r_ns:
+        r_offs.append(tot_nodes)
+        tot_nodes += ri
+    is_hetero = any(ri != r_ns[0] for ri in r_ns)
+    if is_hetero and not host.mtp_verify_trees_ok(caches, r_ns):
+        return False
+
+    for state in states:
+        state.draft_tree = None
+        state.draft_confs = None
+
+    if is_hetero:
+        inputs = mx.array([[tok for plan in plans for tok in plan.token_ids]], dtype=mx.uint32)
+    else:
+        inputs = mx.array([plan.token_ids for plan in plans], dtype=mx.uint32)
+    parents_list = [plan.parents for plan in plans]
+    depths_list = [plan.depths for plan in plans]
+    t_after_mat = time.perf_counter() if prof_phase else 0.0
+
+    all_greedy = all(bg._is_greedy(row) for _, row in rows)
+    all_stoch = all(not bg._is_greedy(row) for _, row in rows)
+    samplers = [bg._resolve_sampler(row) for _, row in rows] if all_stoch else None
+
+    # Wave 33B: Zero-scatter shortlist nucleus verify — skip full-vocab FP32 cast_scatter
+    # (33 MB write) + fast_nucleus_support_from_logits (33 MB read) when all B requests share
+    # an eligible nucleus sampler and none need full logprobs. 100% exact certificate + lazy
+    # per-row fallback!
+    sl_nuc_ctx = None
+    sl_head_mod = None
+    use_zero_scatter = False
+    if (
+        all_stoch
+        and samplers
+        and mx.default_device() != mx.cpu
+        and getattr(getattr(host, "head", None), "weight", None) is not None
+        and not any(bg._uid_needs_logprobs(batch.model, st.uid) for st in states)
+    ):
+        s0_pre = samplers[0]
+        k0_pre = getattr(s0_pre, "_mtp_batch_sampling_key", None)
+        hw = host.head.weight
+        v_est = int(hw.shape[0]) if getattr(hw, "ndim", 0) == 2 else 0
+        tk_pre = int(getattr(s0_pre, "top_k", 0) or 0)
+        if (
+            v_est >= 4096
+            and 0 <= tk_pre <= 512
+            and bg._nucleus_verify_eligible(s0_pre, v_est)
+            and all(
+                (s is s0_pre)
+                or (k0_pre is not None and getattr(s, "_mtp_batch_sampling_key", None) == k0_pre)
+                for s in samplers
+            )
+        ):
+            try:
+                from omlx.patches.deepseek_v41 import head as _v41_head
+
+                if _v41_head.zero_scatter_nucleus_enabled() and _v41_head.shortlist_head_mode() == "shortlist":
+                    sl_head_mod = _v41_head
+                    use_zero_scatter = True
+            except Exception:
+                use_zero_scatter = False
+
+    use_zero_scatter_greedy = False
+    if (
+        all_greedy
+        and mx.default_device() != mx.cpu
+        and getattr(getattr(host, "head", None), "weight", None) is not None
+        and not any(bg._uid_needs_logprobs(batch.model, st.uid) for st in states)
+    ):
+        try:
+            from omlx.patches.deepseek_v41 import head as _v41_head
+
+            if (
+                _v41_head.shortlist_head_mode() == "shortlist"
+                and _v41_head.fast_head_tail_enabled()
+                and callable(getattr(_v41_head, "project_logits_shortlist_greedy", None))
+            ):
+                sl_head_mod = _v41_head
+                use_zero_scatter_greedy = True
+        except Exception:
+            use_zero_scatter_greedy = False
+
+    logits = None
+    greedy_targets_mx = None
+    _vt_kw = {"tree_r_ns": r_ns} if is_hetero else {}
+    if use_zero_scatter:
+        try:
+            x_norm, hidden, caches = host.mtp_verify_trees(
+                inputs, caches, parents_list, depths_list, skip_logits=True, **_vt_kw
+            )
+        except TypeError:
+            use_zero_scatter = False
+            logits, hidden, caches = host.mtp_verify_trees(inputs, caches, parents_list, depths_list, **_vt_kw)
+        else:
+            s0 = samplers[0]
+            sl_res = sl_head_mod.project_logits_shortlist_nucleus(
+                x_norm,
+                host.head.weight,
+                float(getattr(s0, "top_p", 0.0) or 0.0),
+                float(s0.temp),
+                top_k=int(getattr(s0, "top_k", 0) or 0),
+            )
+            if sl_res is not None:
+                sl_nuc_ctx = sl_res
+            else:
+                logits = sl_head_mod.project_logits(x_norm, host.head.weight)
+                use_zero_scatter = False
+    elif use_zero_scatter_greedy:
+        try:
+            x_norm, hidden, caches = host.mtp_verify_trees(
+                inputs, caches, parents_list, depths_list, skip_logits=True, **_vt_kw
+            )
+        except TypeError:
+            use_zero_scatter_greedy = False
+            logits, hidden, caches = host.mtp_verify_trees(inputs, caches, parents_list, depths_list, **_vt_kw)
+        else:
+            g_res = sl_head_mod.project_logits_shortlist_greedy(x_norm, host.head.weight)
+            if g_res is not None:
+                greedy_targets_mx = g_res
+            else:
+                logits = sl_head_mod.project_logits(x_norm, host.head.weight)
+                use_zero_scatter_greedy = False
+    else:
+        logits, hidden, caches = host.mtp_verify_trees(inputs, caches, parents_list, depths_list, **_vt_kw)
+    t_after_fwd = time.perf_counter() if prof_phase else 0.0
+
+    v_cnt = int(host.head.weight.shape[0]) if (sl_nuc_ctx is not None or greedy_targets_mx is not None) else int(logits.shape[-1])
+    tree_results = None
+    precomputed_lps = None
+
+    if all_greedy:
+        if greedy_targets_mx is not None:
+            tree_results = _pctree.verify_pctree_greedy_targets_batch(greedy_targets_mx, plans)
+        else:
+            tree_results = _pctree.verify_pctree_greedy_batch(logits, plans)
+    elif all_stoch:
+        if sl_nuc_ctx is not None:
+            s_ids, s_logp, s_exact, sl_fallback_ctx = sl_nuc_ctx
+            tree_results = _pctree.verify_pctree_stochastic_sparse_batch(
+                s_ids, s_logp, s_exact, plans
+            )
+        else:
+            s0 = samplers[0]
+            k0 = getattr(s0, "_mtp_batch_sampling_key", None)
+            same_nucleus = (
+                bg._nucleus_verify_eligible(s0, v_cnt)
+                and all(
+                    (s is s0)
+                    or (k0 is not None and getattr(s, "_mtp_batch_sampling_key", None) == k0)
+                    for s in samplers
+                )
+                and mx.default_device() != mx.cpu
+                and v_cnt >= 4096
+            )
+            if same_nucleus:
+                from omlx.utils.sampling import (
+                    _fast_top_p_enabled,
+                    fast_nucleus_support_from_logits,
+                )
+
+                if _fast_top_p_enabled():
+                    s_ids, s_logp, s_exact = fast_nucleus_support_from_logits(
+                        logits.reshape(tot_nodes, v_cnt),
+                        float(getattr(s0, "top_p", 0.0) or 0.0),
+                        float(s0.temp),
+                        top_k=int(getattr(s0, "top_k", 0) or 0),
+                    )
+                    tree_results = _pctree.verify_pctree_stochastic_sparse_batch(
+                        s_ids, s_logp, s_exact, plans
+                    )
+        if tree_results is None:
+            tree_results = [None] * b_cnt
+        n_zs_fb = 0
+        for i in range(b_cnt):
+            if tree_results[i] is not None:
+                continue
+            if sl_nuc_ctx is not None:
+                n_zs_fb += 1
+            if logits is not None:
+                r_logits = logits[0, r_offs[i] : r_offs[i] + r_ns[i]] if is_hetero else logits[i]
+            else:
+                raise RuntimeError(
+                    "Lossy shortlist head materialization was removed in v3 Pillar 7; "
+                    "exact full-vocabulary logits are required."
+                )
+            r_lp = r_logits - mx.logsumexp(r_logits, axis=-1, keepdims=True)
+            if precomputed_lps is None:
+                precomputed_lps = [None] * b_cnt
+            precomputed_lps[i] = r_lp
+            sampler = samplers[i]
+            accept_lp_fn = getattr(sampler, "_mtp_accept_lp", None)
+            sampling_logits = getattr(sampler, "_mtp_sampling_logits", None)
+            if accept_lp_fn is not None:
+                accept_rows = accept_lp_fn(r_lp)
+            elif sampling_logits is None:
+                accept_rows = bg._accept_lp_for(sampler, r_lp)
+            else:
+                filtered = sampling_logits(r_lp)
+                density = filtered.astype(mx.float32)
+                accept_rows = density - mx.logsumexp(density, axis=-1, keepdims=True)
+            tree_results[i] = _pctree.verify_pctree_stochastic(accept_rows, plans[i])
+    else:
+        tree_results = []
+        precomputed_lps = [None] * b_cnt
+        for i, (_, row) in enumerate(rows):
+            r_logits = logits[0, r_offs[i] : r_offs[i] + r_ns[i]] if is_hetero else logits[i]
+            if bg._is_greedy(row):
+                tree_results.append(_pctree.verify_pctree_greedy(r_logits, plans[i]))
+            else:
+                r_lp = r_logits - mx.logsumexp(r_logits, axis=-1, keepdims=True)
+                precomputed_lps[i] = r_lp
+                sampler = bg._resolve_sampler(row)
+                accept_rows = bg._accept_lp_for(sampler, r_lp)
+                tree_results.append(_pctree.verify_pctree_stochastic(accept_rows, plans[i]))
+
+    t_after_acc = time.perf_counter() if prof_phase else 0.0
+    verify_ms = (time.perf_counter() - started) * 1000.0 / b_cnt
+    jobs = []
+    defer_commits = []
+    defer_post = []
+    tot_acc = 0
+
+    for i, ((index, row), state, cache, plan, tres) in enumerate(
+        zip(rows, states, caches, plans, tree_results)
+    ):
+        row.prompt_cache = cache
+        win_nodes, emit_last_id, emit_last_node = tres
+        m = len(win_nodes) - 1
+        draft_ids = [int(plan.token_ids[v]) for v in win_nodes[1:]]
+
+        align = int(getattr(row.model, "_omlx_mtp_commit_align", 0) or 0)
+        if align > 0:
+            emitted = len(row.tokens[0])
+            to_boundary = ((emitted // align) + 1) * align - emitted
+            if 0 < to_boundary < m:
+                m = to_boundary
+                win_nodes = win_nodes[: m + 1]
+                emit_last_id = draft_ids[m]
+                emit_last_node = win_nodes[m]
+
+        remaining = row.max_tokens[0] - row._num_tokens[0]
+        limit_rem = max(0, remaining - 1)
+        matcher = copy(row._matchers[0])
+        for j, token in enumerate(draft_ids[:m] + [emit_last_id]):
+            if matcher.advance(token):
+                limit_rem = min(limit_rem, j)
+                break
+        if limit_rem < m:
+            m = limit_rem
+            win_nodes = win_nodes[: m + 1]
+            emit_last_id = draft_ids[m]
+            emit_last_node = win_nodes[m]
+
+        tot_acc += m
+        h_row_i = hidden[0:1, r_offs[i] : r_offs[i] + r_ns[i]] if is_hetero else hidden[i : i + 1]
+        if all(int(win_nodes[j]) == j for j in range(m + 1)):
+            hidden_rows = h_row_i[:, : m + 1]
+        else:
+            win_mx = mx.array(win_nodes, dtype=mx.int32)
+            hidden_rows = mx.take(h_row_i, win_mx, axis=1)
+        committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
+        committed = mx.array(committed_ids, dtype=mx.uint32)
+        next_m = committed[-1:]
+        state.next_main = next_m
+        state._next_main_ref = next_m
+        state._next_main_int = int(emit_last_id)
+        state.copy_drafts = False
+        jobs.append((row, state, hidden_rows, committed, None, committed_ids))
+        defer_commits.append((cache, win_nodes, state))
+        defer_post.append((i, index, row, state, cache, plan, win_nodes, draft_ids, m, emit_last_id, emit_last_node))
+
+    t_after_prep = time.perf_counter() if prof_phase else 0.0
+    # Launch batched DSpark + next PCTree on GPU FIRST, then run stats/queue + B*40L tree
+    # cache commits on CPU in parallel with GPU DSpark execution!
+    if jobs:
+        bg._dspark_draft_jobs(jobs)
+    t_after_draft = time.perf_counter() if prof_phase else 0.0
+
+    for i, index, row, state, cache, plan, win_nodes, draft_ids, m, emit_last_id, emit_last_node in defer_post:
+        bg._set_singleton_mrope_delta(row)
+        row_want_lp = bg._uid_needs_logprobs(batch.model, state.uid)
+        row_logits = (
+            (logits[0, r_offs[i] : r_offs[i] + r_ns[i]] if is_hetero else logits[i])
+            if logits is not None
+            else None
+        ) if row_want_lp else None
+        row_pre_lp = (None if precomputed_lps is None else precomputed_lps[i]) if row_want_lp else None
+
+        def _row_lp(node_idx: int, _rl=row_logits, _pl=row_pre_lp, _w=row_want_lp):
+            if not _w:
+                return None
+            if _pl is not None:
+                return _pl[node_idx]
+            r1 = _rl[node_idx : node_idx + 1]
+            return (r1 - mx.logsumexp(r1, axis=-1, keepdims=True)).squeeze(0)
+
+        state.stats.backbone_ms += verify_ms
+        state.stats.cycles += 1
+        max_d = max(plan.depths) if plan.depths else 1
+        if len(state.stats.depth_drafted) < max_d:
+            pad = max_d - len(state.stats.depth_drafted)
+            state.stats.depth_drafted.extend([0] * pad)
+            state.stats.depth_accepted.extend([0] * pad)
+        for j in range(max_d):
+            state.stats.depth_drafted[j] += 1
+            if j < m:
+                state.stats.depth_accepted[j] += 1
+            else:
+                break
+        state.stats.accepts += m
+        is_leaf_bonus = m > 0 and len(plan.children[win_nodes[-1]]) == 0
+        if not is_leaf_bonus:
+            state.stats.rejects += 1
+
+        for j in range(m):
+            state.queue.append((int(draft_ids[j]), _row_lp(win_nodes[j]), "draft"))
+        state.queue.append(
+            (int(emit_last_id), _row_lp(emit_last_node), "bonus" if is_leaf_bonus else "verify")
+        )
+        if not in_place or cache is not orig_caches[i]:
+            replacements[index] = cache
+        batch._token_context[index] = row._token_context[0]
+
+    t_rb_post = time.perf_counter() if prof_phase else 0.0
+    commit_states = []
+    if len(defer_commits) >= 2 and hasattr(host, "mtp_tree_commit_batch"):
+        rb_t0 = time.perf_counter()
+        ok_cm = host.mtp_tree_commit_batch(
+            [cm_c for cm_c, _, _ in defer_commits],
+            [cm_w for _, cm_w, _ in defer_commits],
+            defer_eval=True,
+            commit_arrays=commit_states,
+        )
+        if not ok_cm:
+            raise bg._MtpStepFallback("cache layer rejects batched tree commit")
+        per_req_ms = (time.perf_counter() - rb_t0) * 1000.0 / float(len(defer_commits))
+        for _, _, cm_state in defer_commits:
+            cm_state.stats.cache_ops_ms += per_req_ms
+    else:
+        for cm_cache, cm_win, cm_state in defer_commits:
+            rb_t0 = time.perf_counter()
+            try:
+                ok_cm = host.mtp_tree_commit(
+                    cm_cache, cm_win, defer_eval=True, commit_arrays=commit_states
+                )
+            except TypeError:
+                ok_cm = host.mtp_tree_commit(cm_cache, cm_win, defer_eval=True)
+                commit_states.extend(item.state for item in cm_cache)
+            if not ok_cm:
+                raise bg._MtpStepFallback("cache layer rejects batched tree commit")
+            cm_state.stats.cache_ops_ms += (time.perf_counter() - rb_t0) * 1000.0
+    t_rb_cm = time.perf_counter() if prof_phase else 0.0
+    if in_place:
+        for outer_item in batch.prompt_cache:
+            outer_item._dense = None
+    if commit_states:
+        mx.async_eval(commit_states)
+    t_after_rb = time.perf_counter() if prof_phase else 0.0
+    if prof_phase:
+        t_end = time.perf_counter()
+        logger.info(
+            "V41_PHASE_PROFILE B=%d R=%d TREE acc=%.2f mat_wait=%.2fms fwd_build=%.2fms sync_acc=%.2fms prep=%.2fms draft_launch=%.2fms rb_cpu=%.2fms(p=%.2f,cm=%.2f,ae=%.2f,n=%d) tot=%.2fms zs=%d fb=%d",
+            b_cnt,
+            budget,
+            (tot_acc + b_cnt) / float(b_cnt),
+            (t_after_mat - started) * 1000.0,
+            (t_after_fwd - t_after_mat) * 1000.0,
+            (t_after_acc - t_after_fwd) * 1000.0,
+            (t_after_prep - t_after_acc) * 1000.0,
+            (t_after_draft - t_after_prep) * 1000.0,
+            (t_after_rb - t_after_draft) * 1000.0,
+            (t_rb_post - t_after_draft) * 1000.0,
+            (t_rb_cm - t_rb_post) * 1000.0,
+            (t_after_rb - t_rb_cm) * 1000.0,
+            len(commit_states),
+            (t_end - started) * 1000.0,
+            1 if sl_nuc_ctx is not None else 0,
+            n_zs_fb if all_stoch else 0,
+        )
+    return True
+
+
 def _verify_rows_together(batch, batch_state, host, indices, replacements):
     """One verify forward for the requests at `indices` (equal draft widths), then
     each request's own acceptance, rollback and next draft. False leaves them to the
     per-request path."""
-    rows = [
-        (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
-        for index in indices
-    ]
+    import os
+
+    in_place, direct_caches = _direct_row_caches_if_inplace(batch, indices)
+    if in_place:
+        rows = [
+            (
+                index,
+                bg._make_row_batch(
+                    batch,
+                    index,
+                    prompt_cache=direct_caches[k_i],
+                    state=batch_state.states[batch.uids[index]],
+                ),
+            )
+            for k_i, index in enumerate(indices)
+        ]
+    else:
+        rows = [
+            (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
+            for index in indices
+        ]
     states = [batch_state.states[batch.uids[index]] for index in indices]
     width = int(states[0].drafts.shape[0]) + 1
-    caches = [row.prompt_cache for _, row in rows]
+    depth = width - 1
+    orig_caches = [row.prompt_cache for _, row in rows]
+    caches = orig_caches
     if not host.mtp_verify_rows_ok(caches, width):
         return False
     inputs = mx.stack(
         [mx.concatenate([state.next_main, state.drafts]) for state in states]
     )
+    prof_phase = os.environ.get("OMLX_V41_PHASE_PROFILE") == "1"
     started = time.perf_counter()
     logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
+    t_after_fwd = time.perf_counter() if prof_phase else 0.0
+
+    # Wave 12: Batched single-sync verification (mirrors _advance_group) so B=4/B=8
+    # independent-verify models (DeepSeek-V4.1) resolve all B rows in ONE host sync
+    # instead of B serial _logprobs + fast_nucleus_support + .tolist() round-trips.
+    greedy_results = None
+    stochastic_results = None
+    precomputed_lps = None
+    is_cluster = bg._cluster_mtp(batch.model) is not None
+    if depth > 0 and not is_cluster and logits is not None:
+        if all(bg._is_greedy(row) and bg._proc_list(row) is None for _, row in rows):
+            targets = bg._greedy_targets(logits)
+            drafts = inputs[:, 1:].astype(mx.int32)
+            matches = (targets[:, :-1] == drafts).astype(mx.int32)
+            accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
+            greedy_results = mx.concatenate([accepted, targets, drafts], axis=1).tolist()
+        elif all(
+            not bg._is_greedy(row) and bg._proc_list(row) is None for _, row in rows
+        ):
+            for state in states:
+                if state.draft_tree is not None:
+                    state.draft_tree = None
+                    if not state.draft_accept_lps:
+                        spine_ids = [int(t) for t in state.drafts.tolist()]
+                        state.draft_accept_lps = bg._copy_draft_q(
+                            spine_ids, int(logits.shape[-1])
+                        )
+            samplers = [bg._resolve_sampler(row) for _, row in rows]
+            b_cnt, r_cnt, v_cnt = (
+                int(logits.shape[0]),
+                int(logits.shape[1]),
+                int(logits.shape[2]),
+            )
+            logits_2d = logits.reshape(b_cnt * r_cnt, v_cnt)
+            s0 = samplers[0]
+            k0 = getattr(s0, "_mtp_batch_sampling_key", None)
+            same_nucleus = (
+                bg._nucleus_verify_eligible(s0, v_cnt)
+                and all(
+                    (s is s0)
+                    or (k0 is not None and getattr(s, "_mtp_batch_sampling_key", None) == k0)
+                    for s in samplers
+                )
+                and mx.default_device() != mx.cpu
+                and v_cnt >= 4096
+            )
+            all_lp = None
+            if same_nucleus:
+                from omlx.utils.sampling import (
+                    _fast_top_p_enabled,
+                    fast_nucleus_support_from_logits,
+                )
+
+                if _fast_top_p_enabled():
+                    nuc_ids, nuc_lp, nuc_ex = fast_nucleus_support_from_logits(
+                        logits_2d,
+                        float(getattr(s0, "top_p", 0.0) or 0.0),
+                        float(s0.temp),
+                        top_k=int(getattr(s0, "top_k", 0) or 0),
+                    )
+                    ids3 = nuc_ids.reshape(b_cnt, r_cnt, -1)
+                    lp3 = nuc_lp.reshape(b_cnt, r_cnt, -1)
+                    ex2 = nuc_ex.reshape(b_cnt, r_cnt)
+                    batched_res = bg._batched_verify_on_support(ids3, lp3, ex2, states)
+                    if batched_res is not None:
+                        stochastic_results = batched_res.tolist()
+                    else:
+                        stochastic_results = mx.stack(
+                            [
+                                mx.concatenate(
+                                    [
+                                        bg._verify_on_support(
+                                            ids3[index],
+                                            lp3[index],
+                                            state.drafts,
+                                            state.draft_accept_lps,
+                                        ),
+                                        mx.all(ex2[index] != 0).astype(mx.int32).reshape(1),
+                                    ]
+                                )
+                                for index, state in enumerate(states)
+                            ]
+                        ).tolist()
+                else:
+                    same_nucleus = False
+            if not same_nucleus:
+                all_lp = bg._logprobs(logits_2d).reshape(b_cnt, r_cnt, v_cnt)
+                precomputed_lps = all_lp
+                stochastic_results = mx.stack(
+                    [
+                        bg._verify_stochastic(
+                            samplers[index],
+                            all_lp[index],
+                            state.drafts,
+                            state.draft_accept_lps,
+                        )
+                        for index, state in enumerate(states)
+                    ]
+                ).tolist()
+            stochastic_results = [
+                (
+                    host_r[:-1]
+                    if host_r[-1]
+                    else bg._settled_verify(
+                        host_r,
+                        samplers[index],
+                        all_lp[index] if all_lp is not None else bg._logprobs(logits[index]),
+                        state.drafts,
+                        state.draft_accept_lps,
+                    )
+                )
+                for index, (host_r, state) in enumerate(zip(stochastic_results, states))
+            ]
+
+    t_after_acc = time.perf_counter() if prof_phase else 0.0
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
-    jobs = [] if bg._dspark_host(batch.model) is not None else None
+    drafter = bg._drafter_for(batch.model)
+    dspark_host = bg._dspark_host(batch.model)
+    dspark_dfly2_active = bool(
+        dspark_host is not None and getattr(dspark_host, "dspark_dfly2_active", False)
+    )
+    # External block drafters and embedded DSpark both batch every row's next
+    # draft in one forward (greedy or stochastic).
+    jobs = (
+        []
+        if drafter is not None or dspark_host is not None
+        else None
+    )
+
+    raw_coal = os.environ.get("OMLX_V41_COALESCE_ROLLBACK")
+    coalesce_rb = (
+        True
+        if raw_coal is None
+        else raw_coal.strip().lower() not in ("", "0", "false", "no", "off")
+    )
+    rollback_states = [] if coalesce_rb else None
+    # W10-16 / D-0079#4: DFly2 drafts over rolled-back KV, so disable deferred rollbacks when active.
+    defer_rollbacks = (
+        [] if (jobs is not None and drafter is None and not dspark_dfly2_active) else None
+    )
+    n_taps = len(drafter.target_layer_ids) if drafter is not None else 0
     for i, ((index, row), state, cache) in enumerate(zip(rows, states, caches)):
         row.prompt_cache = cache
         bg._set_singleton_mrope_delta(row)
+        row_hidden = None if hidden is None else hidden[i : i + 1]
+        row_captured = None
+        if drafter is not None and row_hidden is not None and n_taps > 0:
+            width_h = int(row_hidden.shape[-1])
+            if width_h % n_taps != 0:
+                raise ValueError(
+                    f"mtp_verify_rows hidden width {width_h} is not divisible by "
+                    f"{n_taps} drafter target taps"
+                )
+            tap_width = width_h // n_taps
+            row_captured = [
+                row_hidden[..., t * tap_width : (t + 1) * tap_width]
+                for t in range(n_taps)
+            ]
         bg._run_verify_cycle_chain(
             row,
             state,
             # A verify-only cluster rank gets no hidden: it never drafts.
-            verify_result=(logits[i : i + 1], None if hidden is None else hidden[i : i + 1], None, None),
+            verify_result=(logits[i : i + 1], row_hidden, None, row_captured),
             verify_ms=verify_ms,
             draft_jobs=jobs,
+            rollback_states=rollback_states,
+            defer_rollbacks=defer_rollbacks,
+            greedy_result=None if greedy_results is None else greedy_results[i],
+            stochastic_result=(
+                None if stochastic_results is None else stochastic_results[i]
+            ),
+            precomputed_lp=(
+                None if precomputed_lps is None else precomputed_lps[i]
+            ),
         )
-        replacements[index] = row.prompt_cache
+        if not in_place or row.prompt_cache is not orig_caches[i]:
+            replacements[index] = row.prompt_cache
         batch._token_context[index] = row._token_context[0]
-    if jobs:
+    if in_place:
+        for outer_item in batch.prompt_cache:
+            outer_item._dense = None
+    # Wave 26: Launch embedded DSpark batched drafting BEFORE executing B*40L backbone
+    # cache rollbacks on CPU so DSpark executes on GPU in parallel with rollback graph build!
+    # W10-16: Never launch ahead of _chain_rollback when dspark_dfly2_active is True.
+    if jobs and drafter is None and not dspark_dfly2_active:
         bg._dspark_draft_jobs(jobs)
+        t_after_draft = time.perf_counter() if prof_phase else 0.0
+        if defer_rollbacks:
+            for rb_model, rb_cache, rb_m, rb_k, rb_gdn, rb_state in defer_rollbacks:
+                rb_t0 = time.perf_counter()
+                if not bg._chain_rollback(
+                    rb_model, rb_cache, rb_m, rb_k, rb_gdn, rollback_states=rollback_states
+                ):
+                    raise bg._MtpStepFallback("cache layer rejects chain rollback")
+                rb_state.stats.cache_ops_ms += (time.perf_counter() - rb_t0) * 1000
+        if rollback_states:
+            mx.async_eval(rollback_states)
+        t_after_rb = time.perf_counter() if prof_phase else 0.0
+    else:
+        if defer_rollbacks:
+            for rb_model, rb_cache, rb_m, rb_k, rb_gdn, rb_state in defer_rollbacks:
+                rb_t0 = time.perf_counter()
+                if not bg._chain_rollback(
+                    rb_model, rb_cache, rb_m, rb_k, rb_gdn, rollback_states=rollback_states
+                ):
+                    raise bg._MtpStepFallback("cache layer rejects chain rollback")
+                rb_state.stats.cache_ops_ms += (time.perf_counter() - rb_t0) * 1000
+        if rollback_states:
+            mx.async_eval(rollback_states)
+        t_after_draft = time.perf_counter() if prof_phase else 0.0
+        if jobs:
+            if drafter is None:
+                bg._dspark_draft_jobs(jobs)
+            else:
+                drafter.draft(jobs)
+        t_after_rb = time.perf_counter() if prof_phase else 0.0
+    if prof_phase:
+        t_end = time.perf_counter()
+        logger.info(
+            "V41_PHASE_PROFILE B=%d R=%d fwd_build=%.2fms sync_acc=%.2fms draft_launch=%.2fms rb_cpu=%.2fms tot=%.2fms",
+            len(rows),
+            width,
+            (t_after_fwd - started) * 1000.0,
+            (t_after_acc - t_after_fwd) * 1000.0,
+            (t_after_draft - t_after_acc) * 1000.0,
+            (t_after_rb - t_after_draft) * 1000.0,
+            (t_end - started) * 1000.0,
+        )
     return True
 
 
@@ -389,12 +1177,15 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         and callable(getattr(drafter, "predraft_batch", None))
         and not getattr(drafter, "context_copy", False)
     )
+    precomputed_lps = None
     if depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
         # Resolve all acceptance counts and token IDs in one host transfer.
         # Stateful processors and stochastic samplers retain their row path.
-        targets = bg._greedy_targets(bg._logprobs(logits))
+        all_lp = bg._logprobs(logits)
+        precomputed_lps = all_lp
+        targets = bg._greedy_targets(all_lp)
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
@@ -412,21 +1203,31 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     elif depth > 0 and all(
         not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
+        for _, _, state in rows:
+            if state.draft_tree is not None:
+                state.draft_tree = None
+                if not state.draft_accept_lps:
+                    spine_ids = [int(t) for t in state.drafts.tolist()]
+                    state.draft_accept_lps = bg._copy_draft_q(
+                        spine_ids, int(logits.shape[-1])
+                    )
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
-        lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-        host_arr = mx.stack(
-            [
-                bg._verify_stochastic(
-                    samplers[index],
-                    lps[index],
-                    state.drafts,
-                    state.draft_accept_lps,
-                    allow_nucleus=not can_batch_predraft,
-                )
-                for index, (_, _, state) in enumerate(rows)
-            ]
-        )
+        all_lp = None
         if can_batch_predraft:
+            lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
+            all_lp = lps
+            host_arr = mx.stack(
+                [
+                    bg._verify_stochastic(
+                        samplers[index],
+                        lps[index],
+                        state.drafts,
+                        state.draft_accept_lps,
+                        allow_nucleus=False,
+                    )
+                    for index, (_, _, state) in enumerate(rows)
+                ]
+            )
             m_arr = host_arr[:, :1]
             anchors = mx.where(
                 m_arr < depth,
@@ -440,10 +1241,79 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             batch_predrafted = _predraft_rows(
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
-        stochastic_results = host_arr.tolist()
+            stochastic_results = host_arr.tolist()
+        else:
+            b_cnt, r_cnt, v_cnt = int(logits.shape[0]), int(logits.shape[1]), int(logits.shape[2])
+            logits_2d = logits.reshape(b_cnt * r_cnt, v_cnt)
+            s0 = samplers[0]
+            k0 = getattr(s0, "_mtp_batch_sampling_key", None)
+            same_nucleus = (
+                bg._nucleus_verify_eligible(s0, v_cnt)
+                and all(
+                    (s is s0) or (k0 is not None and getattr(s, "_mtp_batch_sampling_key", None) == k0)
+                    for s in samplers
+                )
+                and mx.default_device() != mx.cpu
+                and v_cnt >= 4096
+            )
+            if same_nucleus:
+                from omlx.utils.sampling import (
+                    _fast_top_p_enabled,
+                    fast_nucleus_support_from_logits,
+                )
+
+                if _fast_top_p_enabled():
+                    nuc_ids, nuc_lp, nuc_ex = fast_nucleus_support_from_logits(
+                        logits_2d,
+                        float(getattr(s0, "top_p", 0.0) or 0.0),
+                        float(s0.temp),
+                        top_k=int(getattr(s0, "top_k", 0) or 0),
+                    )
+                    ids3 = nuc_ids.reshape(b_cnt, r_cnt, -1)
+                    lp3 = nuc_lp.reshape(b_cnt, r_cnt, -1)
+                    ex2 = nuc_ex.reshape(b_cnt, r_cnt)
+                    row_states = [st for _, _, st in rows]
+                    batched_res = bg._batched_verify_on_support(ids3, lp3, ex2, row_states)
+                    if batched_res is not None:
+                        stochastic_results = batched_res.tolist()
+                    else:
+                        stochastic_results = mx.stack(
+                            [
+                                mx.concatenate(
+                                    [
+                                        bg._verify_on_support(
+                                            ids3[index], lp3[index], state.drafts, state.draft_accept_lps
+                                        ),
+                                        mx.all(ex2[index] != 0).astype(mx.int32).reshape(1),
+                                    ]
+                                )
+                                for index, (_, _, state) in enumerate(rows)
+                            ]
+                        ).tolist()
+                else:
+                    same_nucleus = False
+            if not same_nucleus:
+                all_lp = bg._logprobs(logits_2d).reshape(b_cnt, r_cnt, v_cnt)
+                precomputed_lps = all_lp
+                stochastic_results = mx.stack(
+                    [
+                        bg._verify_stochastic(
+                            samplers[index], all_lp[index], state.drafts, state.draft_accept_lps
+                        )
+                        for index, (_, _, state) in enumerate(rows)
+                    ]
+                ).tolist()
         stochastic_results = [
-            bg._settled_verify(
-                host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
+            (
+                host[:-1]
+                if host[-1]
+                else bg._settled_verify(
+                    host,
+                    samplers[index],
+                    all_lp[index] if all_lp is not None else bg._logprobs(logits[index]),
+                    state.drafts,
+                    state.draft_accept_lps,
+                )
             )
             for index, (host, (_, _, state)) in enumerate(zip(stochastic_results, rows))
         ]
@@ -505,6 +1375,9 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             stochastic_result=(
                 None if stochastic_results is None else stochastic_results[row_index]
             ),
+            precomputed_lp=(
+                None if precomputed_lps is None else precomputed_lps[row_index]
+            ),
         )
         if vector_rollback:
             deferred.append(result)
@@ -530,7 +1403,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 batch._token_context[index] = row._token_context[0]
         if whole_batch:
             batch.prompt_cache = cache
-    if draft_jobs is not None:
+    if draft_jobs:
         if drafter is not None:
             results = greedy_results if greedy_results is not None else stochastic_results
             counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]

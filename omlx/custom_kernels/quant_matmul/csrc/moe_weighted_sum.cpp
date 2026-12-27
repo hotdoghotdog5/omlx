@@ -20,11 +20,11 @@ namespace {
 using namespace mlx::core;
 
 bool last_dim_contiguous(const array& arr) {
-  return arr.strides(-1) == 1;
+  return arr.ndim() == 0 || arr.strides(-1) == 1;
 }
 
 bool row_contiguous(const array& arr) {
-  return arr.flags().row_contiguous && arr.strides(-1) == 1;
+  return arr.ndim() == 0 || (arr.flags().row_contiguous && arr.strides(-1) == 1);
 }
 
 std::string metal_type_name(Dtype dtype) {

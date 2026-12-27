@@ -419,6 +419,70 @@ def ane_affine_qmm_t(
     )
 
 
+def _is_missing_ane_instance_param_error(exc: TypeError) -> bool:
+    msg = str(exc)
+    if "unexpected keyword argument 'ane_instance'" in msg:
+        return True
+    if "takes 5 positional arguments but 6 were given" in msg or "expected 5 arguments" in msg:
+        return True
+    return (
+        "incompatible function arguments" in msg
+        and "ane_instance" not in msg
+        and ("sequence_length" in msg or "ane_compile_" in msg)
+    )
+
+
+def ane_compile_program(
+    mil: str,
+    weight_blob: mx.array,
+    input_dim: int,
+    output_dim: int,
+    sequence_length: int,
+    ane_instance: int = 0,
+):
+    """Compile a custom MIL program optionally pinned to an ANE die (1..4)."""
+    if not ane_available() or _ext is None or not hasattr(_ext, "ane_compile_program"):
+        raise RuntimeError("Private ANE program compiler is unavailable")
+    try:
+        return _ext.ane_compile_program(
+            mil, weight_blob, input_dim, output_dim, sequence_length, ane_instance
+        )
+    except TypeError as exc:
+        if not _is_missing_ane_instance_param_error(exc):
+            raise
+        if ane_instance:
+            raise RuntimeError(
+                "The native extension does not support ANE instance pinning on ane_compile_program"
+            ) from None
+        return _ext.ane_compile_program(
+            mil, weight_blob, input_dim, output_dim, sequence_length
+        )
+
+
+def ane_multi_io_available() -> bool:
+    """True when the per-die multi-IO CPU-IOSurface ANE runtime is present."""
+    return bool(
+        ane_available()
+        and _ext is not None
+        and hasattr(_ext, "ane_compile_multi_io_program")
+    )
+
+
+def ane_compile_multi_io_program(
+    mil: str,
+    weight_blob: mx.array,
+    input_shapes: list[list[int]],
+    output_shapes: list[list[int]],
+    ane_instance: int = 0,
+):
+    """Compile a multi-IO ANE MIL program running on a per-die queue off _mlx_executor."""
+    if not ane_multi_io_available() or _ext is None:
+        raise RuntimeError("Private ANE multi-IO program compiler is unavailable")
+    return _ext.ane_compile_multi_io_program(
+        mil, weight_blob, input_shapes, output_shapes, ane_instance
+    )
+
+
 def ane_compile_fp16_linear(weight: mx.array, sequence_length: int):
     if not ane_available() or not hasattr(
         _ext, "ane_compile_fp16_linear"

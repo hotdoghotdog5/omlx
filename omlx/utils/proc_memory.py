@@ -79,6 +79,8 @@ _PROC_PGRP_ONLY = 2
 # is the CPU-side footprint. The kernel fills only whole revisions that fit
 # the caller's count, so the struct must span a complete revision.
 class _TaskVMInfo(ctypes.Structure):
+    # Matches XNU <mach/task_info.h> `#pragma pack(push, 4)` exactly (372 B / 93 words).
+    _pack_ = 4
     _fields_ = [
         ("virtual_size", ctypes.c_uint64),
         ("region_count", ctypes.c_int32),
@@ -135,12 +137,18 @@ class _TaskVMInfo(ctypes.Structure):
         ],
         ("limit_bytes_remaining", ctypes.c_uint64),
         ("decompressions", ctypes.c_int32),
-        ("_pad", ctypes.c_int32),
         ("ledger_swapins", ctypes.c_int64),
         ("ledger_tag_neural_nofootprint_total", ctypes.c_int64),
         ("ledger_tag_neural_nofootprint_peak", ctypes.c_int64),
     ]
 
+
+if ctypes.sizeof(_TaskVMInfo) != 372 or _TaskVMInfo.ledger_swapins.offset != 348:
+    raise RuntimeError(
+        "_TaskVMInfo ABI layout mismatch: "
+        f"sizeof={ctypes.sizeof(_TaskVMInfo)} (expected 372), "
+        f"ledger_swapins.offset={_TaskVMInfo.ledger_swapins.offset} (expected 348)"
+    )
 
 _TASK_VM_INFO = 22
 _TASK_VM_INFO_COUNT = ctypes.sizeof(_TaskVMInfo) // 4
@@ -156,6 +164,7 @@ _proc_listpids = None
 _task_info = None
 _mach_task_self: ctypes.c_uint | None = None
 _malloc_zone_pressure_relief = None
+_sysctlbyname = None
 
 if sys.platform == "darwin":
     try:
@@ -203,6 +212,19 @@ if sys.platform == "darwin":
         except AttributeError as e:
             logger.debug(f"malloc_zone_pressure_relief unavailable: {e}")
             _malloc_zone_pressure_relief = None
+        try:
+            _sysctlbyname = _libc.sysctlbyname
+            _sysctlbyname.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            _sysctlbyname.restype = ctypes.c_int
+        except AttributeError as e:
+            logger.debug(f"sysctlbyname unavailable: {e}")
+            _sysctlbyname = None
 
 
 def get_phys_footprint(pid: int | None = None) -> int:
@@ -275,6 +297,77 @@ def get_graphics_footprint_compressed() -> int:
     """Return this process's compressed graphics footprint in bytes."""
     info = _read_task_vm_info()
     return max(0, int(info.ledger_tag_graphics_footprint_compressed)) if info else 0
+
+
+def _sysctl_u64(name: bytes) -> int | None:
+    if _sysctlbyname is None:
+        return None
+    val = ctypes.c_uint64(0)
+    sz = ctypes.c_size_t(ctypes.sizeof(val))
+    rc = _sysctlbyname(name, ctypes.byref(val), ctypes.byref(sz), None, 0)
+    if rc != 0:
+        return None
+    if sz.value == 4:
+        return int(ctypes.c_uint32.from_buffer(val).value)
+    return int(val.value)
+
+
+def get_system_compressor_bytes_used() -> int:
+    """Return exact compressed-pager footprint from ``sysctl vm.compressor_bytes_used``.
+
+    Avoids the ~10.7% page-count slack of ``compressor_page_count * page_size``
+    and uses zero subprocess forks. Returns 0 off Darwin or on error.
+    """
+    val = _sysctl_u64(b"vm.compressor_bytes_used")
+    return max(0, int(val)) if val is not None else 0
+
+
+def get_iogpu_wired_limit_bytes_sysctl() -> int:
+    """Return ``iogpu.wired_limit_mb`` in bytes via ``sysctlbyname`` (0 if unset/error)."""
+    val = _sysctl_u64(b"iogpu.wired_limit_mb")
+    if val is None or val <= 0:
+        return 0
+    return int(val) * (1024**2)
+
+
+def get_iogpu_wired_lwm_mb_sysctl() -> int | None:
+    """Return ``iogpu.wired_lwm_mb`` (driver wired GPU low-water mark in MiB) or None."""
+    val = _sysctl_u64(b"iogpu.wired_lwm_mb")
+    if val is None:
+        return None
+    return max(0, int(val))
+
+
+def iogpu_wired_lwm_polarity_active(cur_wired_bytes: int, lwm_mb: int | None) -> bool:
+    """Fixed polarity: IOGPU low-water mark guides reclaim when wired memory >= lwm_mb.
+
+    Stage 1 D5 inverted this as "compressor reacts below wired_lwm_mb". On macOS
+    IOGPU, ``wired_lwm_mb`` (0 = dynamic_lwm manages it) is the low-water mark
+    on wired GPU memory at/above which driver reclaim pressure heuristics engage.
+    """
+    if lwm_mb is None or lwm_mb <= 0:
+        return False
+    return int(cur_wired_bytes) >= int(lwm_mb) * (1024**2)
+
+
+def get_task_vm_snapshot() -> dict[str, int] | None:
+    """Return unified ``task_vm_info`` snapshot (rev7 packed-4, 372 B / 93 words)."""
+    info = _read_task_vm_info()
+    if info is None:
+        return None
+    return {
+        "phys_footprint": max(0, int(info.phys_footprint)),
+        "compressed": max(0, int(info.compressed)),
+        "graphics_footprint": max(0, int(info.ledger_tag_graphics_footprint)),
+        "graphics_footprint_compressed": max(
+            0, int(info.ledger_tag_graphics_footprint_compressed)
+        ),
+        "limit_bytes_remaining": max(0, int(info.limit_bytes_remaining)),
+        "decompressions": max(0, int(info.decompressions)),
+        "ledger_swapins": max(0, int(info.ledger_swapins)),
+        "neural_nofootprint_total": max(0, int(info.ledger_tag_neural_nofootprint_total)),
+        "neural_nofootprint_peak": max(0, int(info.ledger_tag_neural_nofootprint_peak)),
+    }
 
 
 def _read_task_vm_info() -> "_TaskVMInfo | None":

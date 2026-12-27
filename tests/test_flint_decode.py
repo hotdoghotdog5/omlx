@@ -12,9 +12,11 @@ from mlx_vlm.models.flint.config import ModelConfig  # noqa: E402
 
 from omlx.patches import flint_decode  # noqa: E402
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Flint decode kernels need Metal"
 )
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 
 def _stock_route(logits, bias, top_k):

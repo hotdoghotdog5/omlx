@@ -104,3 +104,67 @@ def truncate(cache, slot, length):
         entry["view"], entry["end"] = view, length
     cache[slot] = view
     return view
+
+
+def append_inplace(cache, slot, values, start):
+    """Single-buffer in-place append for deferred commit after zero-append verify.
+
+    Drops all cache/registry references to the current buffer so MLX sees refcount==1
+    and donates it in-place via ``buf[:, start:end] = values`` (no ping-pong idle
+    buffer, no ``mx.concatenate`` catch-up, half the memory). If any external reference
+    (e.g., a shared prefix cache) holds the buffer, MLX safely copy-on-writes."""
+    buffers = _registry(cache)
+    entry = buffers.get(slot)
+    prev = cache[slot]
+    chain = (
+        entry is not None
+        and prev is entry["view"]
+        and start <= entry["end"]
+        and prev.shape[1] >= start
+    )
+    if not values.shape[1]:
+        if chain and start == entry["end"]:
+            return entry["view"]
+        res = prev[:, :start]
+        cache[slot] = res
+        return res
+    end = start + values.shape[1]
+    short = values.shape[1] <= _MAX_ROWS
+    buffer = None
+    if chain and short:
+        buf = entry["buffer"]
+        if (
+            buf is not None
+            and buf.shape[1] >= end
+            and buf.shape[0] == values.shape[0]
+            and buf.shape[2:] == values.shape[2:]
+            and buf.dtype == values.dtype
+        ):
+            prev = None
+            cache[slot] = None
+            entry["view"] = None
+            entry["buffer"] = None
+            entry["idle"] = None
+            buf[:, start:end] = values
+            buffer = buf
+        del buf
+    if buffer is None:
+        parts = [prev[:, :start], values] if start else [values]
+        capacity = _capacity(end, values.shape[1])
+        if capacity > end:
+            parts.append(
+                mx.zeros(
+                    (values.shape[0], capacity - end, *values.shape[2:]), values.dtype
+                )
+            )
+        buffer = mx.concatenate(parts, 1)
+    view = buffer[:, :end]
+    buffers[slot] = {
+        "buffer": buffer,
+        "view": view,
+        "end": end,
+        "idle": None,
+        "valid": 0,
+    }
+    cache[slot] = view
+    return view

@@ -11,6 +11,8 @@ from omlx.engine_core import EngineCore
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
+pytestmark = pytest.mark.gpu
+
 
 class TestSchedulerStreamParam:
     """Scheduler must accept an explicit stream and use it instead of the

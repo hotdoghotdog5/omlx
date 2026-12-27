@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "description": "Verified bare-metal (NO Docker) GitLab Runner fleet inventory for distributed Lean 4, Z3, TLA+, static formal audit, and validation sharding.",
+  "gitlab_url": "https://gitlab.example.internal",
+  "project_path": "dsp41/omlx",
+  "executor": "shell",
+  "nodes": [
+    {
+      "name": "mac-studio",
+      "hostname": "kyles-mac-studio",
+      "tailscale_ip": "100.64.0.11",
+      "os": "macOS",
+      "arch": "arm64",
+      "cpu_model": "Apple M5 Ultra",
+      "cpu_cores": 36,
+      "weight": 36,
+      "memory_gib": 512,
+      "runner_concurrency": 1,
+      "gpu_mutex_script": "/Users/omlx/.cache/m5-ultra-gpu/run_exclusive.sh",
+      "tags": ["mac-studio", "bare-metal", "apple-silicon", "gpu-bench", "proof-fleet"],
+      "capabilities": ["lean4", "z3", "tlc", "python", "cpp20", "metal41", "agx3", "gpu-bench"]
+    },
+    {
+      "name": "proxmox",
+      "hostname": "proxmox.example.internal",
+      "tailscale_ip": "100.64.0.12",
+      "os": "linux",
+      "arch": "x86_64",
+      "cpu_model": "AMD Ryzen 9 5900XT 16C/32T",
+      "cpu_cores": 32,
+      "weight": 32,
+      "memory_gib": 125,
+      "runner_home": "/data/gitlab-runner",
+      "runner_concurrency": 1,
+      "tags": ["proxmox", "bare-metal", "linux", "proof-fleet"],
+      "capabilities": ["lean4", "z3", "python", "cpp20"]
+    },
+    {
+      "name": "kyle-desktop",
+      "hostname": "workstation.example.internal",
+      "tailscale_ip": "100.64.0.13",
+      "os": "linux-wsl2",
+      "arch": "x86_64",
+      "cpu_model": "AMD Ryzen 9 5900XT (WSL2 processors=20)",
+      "cpu_cores": 20,
+      "weight": 20,
+      "memory_gib": 48,
+      "runner_concurrency": 1,
+      "tags": ["kyle-desktop", "bare-metal", "linux", "proof-fleet"],
+      "capabilities": ["lean4", "z3", "python", "cpp20"]
+    },
+    {
+      "name": "macbook",
+      "hostname": "Kyles-MacBook-Pro.local",
+      "tailscale_ip": "100.64.0.14",
+      "os": "macOS",
+      "arch": "arm64",
+      "cpu_model": "Apple M5 Pro",
+      "cpu_cores": 18,
+      "weight": 18,
+      "memory_gib": 48,
+      "runner_concurrency": 1,
+      "tags": ["macbook", "bare-metal", "apple-silicon", "proof-fleet"],
+      "capabilities": ["lean4", "z3", "tlc", "python", "cpp20", "metal41"]
+    }
+  ]
+}

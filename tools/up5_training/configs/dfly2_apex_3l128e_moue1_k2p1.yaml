@@ -1,0 +1,52 @@
+---
+status: READY_FOR_SPARROW_TAB36_WINNER
+architecture:
+  name: dfly2_apex_3l128e_moue1_k2p1
+  role: p4b_moue_ablation
+  source_target_layers:
+    - 28
+    - 32
+    - 36
+  n_experts_per_layer: 128
+  topk_routed: 2
+  n_universal_shared: 1
+  block_size_train: 16
+  block_size_ablation:
+    - 24
+  block_size_32_gate_r_min: 0.995
+  pack_format: B2_14S2
+  b2_base: 119
+  pure_weights_gib: 6.9641
+  set12_plus_sz7_gib: 21.6482
+  active_gflops_w16: 1.8769
+  swiglu_limit: 10.0
+  has_vl_bias: false
+  use_expert_coactivation_loss: true
+  expert_coactivation_weight: 0.01
+  use_global_sparse_kv: true
+  kv_window_tokens: 128
+  post_head_arm: c3_star
+  quant_mode: wave2_mxfp8
+  use_aff8_fallback: false
+  use_e_lowrank: true
+  dominated_by: null
+  notes: Wins 12/25 (B,W) pts; B=1 W=16 = 2.03 ms vs 2.63 ms (-22.8%).
+post_head:
+  name: c3_star
+  kind: c3_star
+  lc_rank: 128
+  embed_rank: 256
+  dblast_k: 1
+  dblast_shortlist_c: 0
+  includes_acorr: false
+  includes_par_ac: true
+  includes_hc_topk64: false
+  sample_from_anchor: false
+  eval_or_opd_mode: true
+  target_temp_gt_zero: true
+  alpha_eff_min: null
+  seq_bytes_mb_fp8: 19.84
+  bf16_slot_mb: 0.0
+  extra_latency_b32_ms: 8.46
+  slc_hot_b32: true
+  notes: "Primary SLC-hot hybrid: Par-AC + e_rank=256 LC r=128 (26.82 MiB @ B=32)."

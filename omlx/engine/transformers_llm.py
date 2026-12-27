@@ -586,7 +586,7 @@ class _TorchRunner:
             else list(request.prompt)
         )
         request.num_prompt_tokens = len(request.prompt_token_ids)
-        if not request.prompt_token_ids:
+        if request.prompt_token_ids is None or len(request.prompt_token_ids) == 0:
             raise InvalidRequestError(
                 "prompt must contain at least one token", field="prompt"
             )
@@ -855,7 +855,10 @@ class _TorchRunner:
 
     def _decode(self, seq: _Sequence) -> RequestOutput:
         request = seq.request
-        fed = request.prompt_token_ids[-1] if seq.next_token is None else seq.next_token
+        prompt_ids = request.prompt_token_ids
+        if prompt_ids is None:
+            raise ValueError("request.prompt_token_ids must be populated before decode")
+        fed = prompt_ids[-1] if seq.next_token is None else seq.next_token
         logits = self._forward(seq, [fed])
         if (
             seq.next_token is not None
@@ -864,10 +867,16 @@ class _TorchRunner:
         ):
             self._snapshot(seq)
         window = max(request.sampling_params.repetition_context_size or 0, 20)
+        from ..api.turn_checkpoint_trie import to_py_int_list
+
+        history = (
+            to_py_int_list(prompt_ids[-window:])
+            + to_py_int_list(seq.sampled[-window:])
+        )[-window:]
         token = _sample(
             logits,
             request.sampling_params,
-            (request.prompt_token_ids[-window:] + seq.sampled[-window:])[-window:],
+            history,
             seq.generator,
         )
         seq.sampled.append(token)
@@ -1181,11 +1190,14 @@ class TransformersEngineCore(EngineCore):
                 ]
             self._steps_executed += 1
             for output in outputs:
-                collector = self._output_collectors.get(output.request_id)
+                rid = output.request_id
+                if rid in self._finished_at:
+                    continue
+                collector = self._output_collectors.get(rid)
                 if collector is not None:
                     collector.put(output)
                 if output.finished:
-                    self._mark_request_finished(output.request_id)
+                    self._mark_request_finished(rid)
             await asyncio.sleep(0)
 
     async def _wait_for_work(self) -> None:

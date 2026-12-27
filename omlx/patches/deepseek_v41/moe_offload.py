@@ -190,7 +190,17 @@ class ExpertOffloadPlan:
                         raise ValueError(f"Invalid expert dtype: {name}.{field}")
                 elif dtype not in _FLOAT_BYTES:
                     raise ValueError(f"Unsupported expert dtype: {name}")
-                if tuple(entry["shape"]) != shape:
+                valid_shape = tuple(entry["shape"]) == shape
+                if (
+                    not valid_shape
+                    and spec
+                    and spec["mode"] == "mxfp8"
+                    and field == "scales"
+                    and spec.get("group_size", 32) == 32
+                ):
+                    shape_2d = (self.count, math.ceil(logical[0] / 32), logical[1] // 32)
+                    valid_shape = tuple(entry["shape"]) == shape_2d
+                if not valid_shape:
                     raise ValueError(f"Invalid expert shape: {name}.{field}")
             size = sum(
                 e["data_offsets"][1] - e["data_offsets"][0] for e in entries.values()
@@ -217,7 +227,7 @@ class ExpertOffloadPlan:
                     ):
                         raise ValueError(f"Invalid expert scales: {name}")
                     current = {"bits": bits, "mode": f"mxfp{bits}"}
-                    size += math.prod(expected) + logical[0] * logical[1] // 32
+                    size += math.prod(expected) + math.prod(scale_shape)
                 elif dtype == "U32":
                     # mlx_lm affine packing: the declared format fixes the
                     # logical width, and the shapes below must agree with it.

@@ -8,7 +8,9 @@ from mlx_vlm.models.qwen3_5.language import Qwen3_5RMSNormGated
 from omlx.patches import qwen35_gdn_verify_fused as patch
 from omlx.patches.qwen35_gdn_verify_fused import _norm_gate_kernel
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 
 def _fused(norm, x, gate):

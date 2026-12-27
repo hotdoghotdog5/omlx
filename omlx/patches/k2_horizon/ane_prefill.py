@@ -54,8 +54,8 @@ def _projection_statements(weight, width, blob, prefix, source="x"):
     )
 
 
-def _full_mlp_procedure(projections, width, blob):
-    """Undo input scaling before SiLU. Use separate down-input scaling."""
+def _full_mlp_procedure(projections, width, blob, *, down_target_max: float = 1024.0):
+    """Undo input scaling before SiLU. Use separate down-input scaling bounded by ||W_down||_1."""
     dim = projections[0].shape[1]
     hidden = projections[0].shape[0]
     lines = [
@@ -81,7 +81,7 @@ def _full_mlp_procedure(projections, width, blob):
         f'    tensor<fp16, {shape}> act_abs = abs(x=act)[name=string("act_abs")];',
         f'    tensor<fp16, [1, 1, 1, {width}]> act_max = reduce_max(x=act_abs, axes=tensor<int32, [1]>([1]), keep_dims=bool(true))[name=string("act_max")];',
         f'    tensor<fp16, [1, 1, 1, {width}]> bounded_max = maximum(x=act_max, y=fp16(64.0))[name=string("bounded_max")];',
-        f'    tensor<fp16, [1, 1, 1, {width}]> down_scale = real_div(x=fp16(1024.0), y=bounded_max)[name=string("down_scale")];',
+        f'    tensor<fp16, [1, 1, 1, {width}]> down_scale = real_div(x=fp16({down_target_max:.6f}), y=bounded_max)[name=string("down_scale")];',
         f'    tensor<fp16, {shape}> down_input = mul(x=act, y=down_scale)[name=string("down_input")];',
     ]
     lines.append(_projection_statements(projections[2], width, blob, "d", "down_input"))
@@ -155,7 +155,24 @@ class PrefillMLP:
             _dense_part(_projection_part(ref, cut, down=i == 2))
             for i, ref in enumerate(projections)
         )
-        proc = _full_mlp_procedure(ane_weights, width, blob)
+        # Track max row L1 norm across ANE projections so input scaling keeps
+        # ||W||_1 * target_max <= 16,384 (2x below 32,768.0 ANE FP16 cutoff).
+        w_l1_max = 1.0
+        w_down_l1_max = 1.0
+        for idx, w_arr in enumerate(ane_weights):
+            w_np = np.asarray(w_arr.astype(mx.float32))
+            if not np.isfinite(w_np).all():
+                raise ValueError("ANE weights must be finite")
+            row_l1 = float(np.max(np.sum(np.abs(w_np), axis=1))) if w_np.size else 1.0
+            if row_l1 > w_l1_max:
+                w_l1_max = row_l1
+            if idx == 2 and row_l1 > w_down_l1_max:
+                w_down_l1_max = row_l1
+        self._target_max = min(1024.0, 16384.0 / max(w_l1_max, 1.0))
+        self._down_target_max = min(1024.0, 16384.0 / max(w_down_l1_max, 1.0))
+        proc = _full_mlp_procedure(
+            ane_weights, width, blob, down_target_max=self._down_target_max
+        )
         del ane_weights
         source = (
             'program(1.3)\n[buildInfo = dict<string, string>({{"coremlc-component-MIL", "3520.4.1"}, {"coremlc-version", "3520.5.1"}})]\n{\n'
@@ -200,13 +217,21 @@ class PrefillMLP:
         if count < self.width:
             x = mx.pad(x, [(0, 0), (0, self.width - count), (0, 0)])
         rows = x.reshape(-1, x.shape[-1])
+        rows_f32 = rows.astype(mx.float32)
+        if not bool(mx.all(mx.isfinite(rows_f32)).item()):
+            raise ValueError("K2 ANE prefill received non-finite input activations")
         maximum = mx.maximum(
-            mx.max(mx.abs(rows).astype(mx.float32), axis=-1, keepdims=True), 1e-20
+            mx.max(mx.abs(rows_f32), axis=-1, keepdims=True), 1e-20
         )
-        scales = mx.power(2, mx.minimum(4, mx.floor(mx.log2(1024 / maximum)))).astype(
-            x.dtype
+        target_max = getattr(self, "_target_max", 1024.0)
+        # Keep scales in float32 clamped to >= 2^-14 (IEEE FP16 min normal) so
+        # bf16->fp16 downcast never flushes input_scale to 0.0 (real_div Inf/NaN).
+        scale_exp = mx.maximum(
+            -14.0,
+            mx.minimum(4.0, mx.floor(mx.log2(target_max / maximum))),
         )
-        packed = mx.concatenate([rows * scales, scales], axis=-1)
+        scales = mx.power(2.0, scale_exp).astype(mx.float32)
+        packed = mx.concatenate([rows_f32 * scales, scales], axis=-1)
         planar = mx.contiguous(packed.astype(mx.float16).T)
         # Complete packing before submitting the independent GPU and ANE work.
         mx.eval(planar, scales)

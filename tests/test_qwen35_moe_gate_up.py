@@ -10,6 +10,8 @@ from mlx_lm.models.switch_layers import SwitchGLU
 import omlx.patches.qwen35_moe_gate_up as patch_mod
 from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 
+pytestmark = pytest.mark.gpu
+
 E, TOPK, HIDDEN, INTER = 8, 2, 64, 32
 
 

@@ -27,6 +27,7 @@ from ..m5_gather_qmm_a8 import (
     sorted_gather_qmm_a8_mx,
 )
 from ..qwen35_oq_a8 import _ACT_MODE_G64, _plan_for, apply_plan, stage_a
+from .convert import expand_2d_mxfp8_scales_for_dequant, is_mxfp8_2d_scale_tensor
 
 # (plan, min_tokens) on each tagged dense projection.
 _PLAN = "_omlx_a8_plan"
@@ -64,21 +65,30 @@ def _affine_gs64(projection, bits, ndim):
 
 
 def _mx(projection, mode, ndim):
-    """Source-precision MX codes with E8M0 scales per 32 and no bias."""
+    """Source-precision MX codes with E8M0 scales per 32 and no bias.
+
+    Supports both 1D ``[N, K//32]`` and native Pillar 4 2D ``[ceil(N/32), K//32]`` MXFP8 scales.
+    """
     weight, scales = projection.get("weight"), projection.get("scales")
-    return (
-        getattr(projection, "mode", None) == mode
-        and getattr(projection, "group_size", None) == 32
-        and "bias" not in projection
-        and projection.get("biases") is None
-        and weight is not None
-        and weight.ndim == ndim
-        and weight.dtype == mx.uint32
-        and scales is not None
-        and scales.dtype == mx.uint8
-        and scales.shape[:-1] == weight.shape[:-1]
-        and weight.shape[-1] == scales.shape[-1] * projection.bits
-    )
+    if (
+        getattr(projection, "mode", None) != mode
+        or getattr(projection, "group_size", None) != 32
+        or "bias" in projection
+        or projection.get("biases") is not None
+        or weight is None
+        or weight.ndim != ndim
+        or weight.dtype != mx.uint32
+        or scales is None
+        or scales.dtype != mx.uint8
+        or weight.shape[-1] != scales.shape[-1] * projection.bits
+    ):
+        return False
+    if scales.shape[:-1] == weight.shape[:-1]:
+        return True
+    if mode == "mxfp8" and ndim == 2:
+        k_cols = int(weight.shape[-1]) * 32 // int(projection.bits)
+        return is_mxfp8_2d_scale_tensor(scales, int(weight.shape[0]), k_cols)
+    return False
 
 
 def _tokens(x, min_tokens, dtype):
@@ -99,6 +109,8 @@ def tag_dense_a8(language_model, min_tokens, skip=(), group_scales=False) -> int
     GS64 group instead of per row, as MXFP8 and Q8 projections always do."""
     tagged = 0
     for layer in language_model.layers:
+        if layer is None:
+            continue
         for name, module in layer.named_modules():
             if name.endswith(skip):
                 continue
@@ -134,7 +146,19 @@ def _mxfp8_gather(x, projections, **kwargs):
     """Dense MXFP8 projections of ``x`` as a one-expert INT8 gather; a second
     projection is the up half of a paired SwiGLU."""
     rows = x.size // x.shape[-1]
-    (w, s), *up = [mxfp8_to_int8(p.weight[None], p.scales[None]) for p in projections]
+    (w, s), *up = [
+        mxfp8_to_int8(
+            p.weight[None],
+            (
+                expand_2d_mxfp8_scales_for_dequant(p.scales, int(p.weight.shape[0]))
+                if is_mxfp8_2d_scale_tensor(
+                    p.scales, int(p.weight.shape[0]), int(p.weight.shape[1]) * 4
+                )
+                else p.scales
+            )[None],
+        )
+        for p in projections
+    ]
     y = sorted_gather_qmm_a8_mx(
         x.reshape(rows, 1, x.shape[-1]),
         w,

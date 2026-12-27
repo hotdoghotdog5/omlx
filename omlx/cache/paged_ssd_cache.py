@@ -17,30 +17,43 @@ Reference: mlx-lm/mlx_lm/models/cache.py (save_prompt_cache, load_prompt_cache)
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import logging
+import math
+import mmap
 import os
 import queue
 import shutil
 import stat
 import struct
+import sys
 import threading
 import time
 import uuid
 import weakref
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable, Literal, overload
 
 import numpy as np
 
 from omlx.utils.formatting import format_bytes
 
 from ..utils.fatal import fatal_exit
+try:
+    from ..utils.metal_sync import _mx_buffer_access_lock
+except ImportError:
+    _mx_buffer_access_lock = threading.RLock()
+from .hash_v2 import HASH_VERSION_V2_STR
 from .interface import CacheManager
+from .paged_cache import BLOCK_HASH_SCHEMA
 from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
     POOLING_CACHE_DELTA_FORMAT_VERSION,
@@ -177,16 +190,630 @@ _MAX_INLINE_UNLINKS_PER_SAVE = 32
 # Version "1" / unset: pre-fix blocks. RotatingKVCache layers may have been
 #   zero-padded to max_size, which after the fix would leak zero positions
 #   into attention. Treat such blocks as a cache miss instead of migrating.
-_CACHE_FORMAT_VERSION = "3"
-
-# Versions whose blocks the current code can read. V3 polyfills V2 blocks
-# whose layer data was stored as the legacy 2-tuple `(keys, values)` —
-# they are upgraded to N-tuple markers on read so the rest of omlx core
-# sees a uniform shape. New writes use V3 unless a PoolingCache block carries
-# the V4 append-only delta representation.
-_READABLE_CACHE_FORMAT_VERSIONS = frozenset(
-    {"2", "3", "5", POOLING_CACHE_DELTA_FORMAT_VERSION}
+# Version "6": UP7-P6 canonical ascending-tag TLV HashVersion=2 epoch &
+# UP4-P7 range-separated Direct-DMA F_NOCACHE layout for DeepSeek-V4.1 bs=8192 blocks.
+# Orthogonal metadata key "hash_version": "2" gates readable blocks; legacy
+# files (including "4" and "5") lacking "hash_version" == "2" are purged at boot.
+_CACHE_FORMAT_VERSION = "6"
+_FORMAT6_CACHE_VERSION = "6"
+_HASH_VERSION = HASH_VERSION_V2_STR
+_LEGACY_HASH_PURGE_FORMAT_VERSIONS = frozenset(
+    {"2", "3", "4", "5", POOLING_CACHE_DELTA_FORMAT_VERSION}
 )
+# Block hash schema stamped inside meta.cache_signature.
+_BLOCK_HASH_SCHEMA = BLOCK_HASH_SCHEMA
+
+# Versions whose blocks the current code can read when paired with hash_version="2".
+_READABLE_CACHE_FORMAT_VERSIONS = frozenset(
+    {"2", "3", "4", "5", "6", POOLING_CACHE_DELTA_FORMAT_VERSION}
+)
+
+
+def _is_readable_cache_metadata(metadata: dict[str, Any] | None) -> bool:
+    """Require both a readable container format version and orthogonal hash_version='2'."""
+    if not metadata:
+        return False
+    cache_version = metadata.get("omlx_cache_format_version")
+    hash_version = metadata.get("hash_version")
+    return cache_version in _READABLE_CACHE_FORMAT_VERSIONS and hash_version == _HASH_VERSION
+
+
+# Format "6" binary layout constants (16 KiB-aligned Direct-DMA XNU cluster_io safe).
+FORMAT6_MAGIC = b"OMLXF6\x00\x00"
+FORMAT6_ALIGN_BYTES = 16384
+FORMAT6_BLOCK_TOKENS = 8192
+FORMAT6_HEADER_BYTES = FORMAT6_ALIGN_BYTES
+FORMAT6_KV_PAGES = 360
+FORMAT6_IDX_PAGES = 85
+FORMAT6_WIN_META_PAGES_MIN = 166
+FORMAT6_WIN_META_PAGES_MAX = 167
+FORMAT6_KV_BYTES = FORMAT6_KV_PAGES * FORMAT6_ALIGN_BYTES        # 5,898,240 B
+FORMAT6_IDX_BYTES = FORMAT6_IDX_PAGES * FORMAT6_ALIGN_BYTES      # 1,392,640 B
+FORMAT6_WIN_META_BYTES_MIN = FORMAT6_WIN_META_PAGES_MIN * FORMAT6_ALIGN_BYTES  # 2,719,744 B
+FORMAT6_WIN_META_BYTES_MAX = FORMAT6_WIN_META_PAGES_MAX * FORMAT6_ALIGN_BYTES  # 2,736,128 B
+FORMAT6_DMA_CHUNK_MIN_BYTES = 2 * 1024 * 1024   # 2 MiB
+FORMAT6_DMA_CHUNK_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB
+FORMAT6_DMA_THREADS = 4
+_TOUCH_DEADBAND_S = 1.0
+_PENDING_TOUCH_CAP = 4096
+
+
+def _is_16k_aligned(value: int) -> bool:
+    return (int(value) & (FORMAT6_ALIGN_BYTES - 1)) == 0
+
+
+def _configure_nocache_fd(fd: int) -> None:
+    """Enforce F_NOCACHE=1 and F_RDAHEAD=0 on macOS (zero UBC flood)."""
+    f_nocache = getattr(fcntl, "F_NOCACHE", None)
+    if f_nocache is not None:
+        fcntl.fcntl(fd, f_nocache, 1)
+    f_rdahead = getattr(fcntl, "F_RDAHEAD", None)
+    if f_rdahead is not None:
+        fcntl.fcntl(fd, f_rdahead, 0)
+
+
+def _fullfsync_fd(fd: int) -> None:
+    f_fullfsync = getattr(fcntl, "F_FULLFSYNC", None)
+    if f_fullfsync is not None:
+        try:
+            fcntl.fcntl(fd, f_fullfsync)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def _alloc_aligned_mmap(size: int) -> tuple[mmap.mmap | None, memoryview]:
+    """Allocate a strictly 16 KiB OS page-aligned buffer via anonymous mmap."""
+    if size <= 0:
+        return None, memoryview(b"")
+    if not _is_16k_aligned(size):
+        raise ValueError(f"Format 6 mmap buffer size {size} must be 16 KiB-aligned")
+    mm = mmap.mmap(-1, size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    mv = memoryview(mm)
+    addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+    if not _is_16k_aligned(addr):
+        mv.release()
+        mm.close()
+        raise RuntimeError(
+            f"OS anonymous mmap returned non-16 KiB-aligned pointer {hex(addr)}"
+        )
+    return mm, mv
+
+
+def _is_buffer_16k_aligned(mv: memoryview) -> bool:
+    if len(mv) == 0:
+        return True
+    try:
+        c_buf = (ctypes.c_char * len(mv)).from_buffer(mv)
+        return _is_16k_aligned(ctypes.addressof(c_buf))
+    except TypeError:
+        try:
+            c_buf = (ctypes.c_char * 1).from_buffer(mv)
+            return _is_16k_aligned(ctypes.addressof(c_buf))
+        except TypeError:
+            return False
+
+
+def _stage_aligned_mmap(data: bytes | bytearray | memoryview) -> tuple[mmap.mmap | None, memoryview, bool]:
+    """Return ``(mm_or_none, aligned_mv, owns_mm)`` strictly 16 KiB-aligned."""
+    mv = memoryview(data)
+    if len(mv) == 0:
+        return None, mv, False
+    if mv.c_contiguous and _is_16k_aligned(len(mv)) and _is_buffer_16k_aligned(mv):
+        return None, mv, False
+    aligned_len = len(mv)
+    if not _is_16k_aligned(aligned_len):
+        mv.release()
+        raise ValueError(f"Format 6 section length {aligned_len} must be 16 KiB-aligned")
+    mm, out_mv = _alloc_aligned_mmap(aligned_len)
+    try:
+        out_mv[:] = mv
+    except Exception:
+        out_mv.release()
+        if mm is not None:
+            mm.close()
+        raise
+    finally:
+        mv.release()
+    return mm, out_mv, True
+
+
+def _pread_exact_nocache_into(fd: int, dst_mv: memoryview, offset: int, length: int) -> None:
+    """Read exactly ``length`` bytes directly into a 16 KiB-aligned writable ``memoryview``."""
+    if not (_is_16k_aligned(offset) and _is_16k_aligned(length)):
+        raise ValueError(
+            f"Format 6 F_NOCACHE pread requires 16 KiB alignment (off={offset}, len={length})"
+        )
+    if length > 0 and not _is_buffer_16k_aligned(dst_mv):
+        raise ValueError("Format 6 F_NOCACHE pread buffer pointer must be 16 KiB-aligned")
+    done = 0
+    has_preadv = hasattr(os, "preadv")
+    while done < length:
+        chunk_len = min(FORMAT6_DMA_CHUNK_MAX_BYTES, length - done)
+        target = dst_mv[done : done + chunk_len]
+        try:
+            if has_preadv:
+                got = os.preadv(fd, [target], offset + done)
+                if got <= 0:
+                    raise EOFError(
+                        f"Format 6 F_NOCACHE preadv hit EOF at off={offset + done} (need {length - done} B)"
+                    )
+                done += got
+            else:
+                chunk = os.pread(fd, chunk_len, offset + done)
+                if not chunk:
+                    raise EOFError(
+                        f"Format 6 F_NOCACHE pread hit EOF at off={offset + done} (need {length - done} B)"
+                    )
+                target[: len(chunk)] = chunk
+                done += len(chunk)
+        finally:
+            target.release()
+
+
+def _pread_exact_nocache(fd: int, offset: int, length: int) -> bytes:
+    """Read ``length`` bytes via a temporary 16 KiB-aligned mmap buffer."""
+    mm, mv = _alloc_aligned_mmap(length)
+    try:
+        if length > 0:
+            _pread_exact_nocache_into(fd, mv, offset, length)
+            return mv.tobytes()
+        return b""
+    finally:
+        mv.release()
+        if mm is not None:
+            mm.close()
+
+
+def _pwrite_exact_nocache(fd: int, data: bytes | bytearray | memoryview, offset: int) -> None:
+    """Write ``data`` from a strictly 16 KiB-aligned buffer via ``pwritev``."""
+    mv = memoryview(data)
+    mm: mmap.mmap | None = None
+    aligned_mv: memoryview | None = None
+    owns_mm = False
+    try:
+        total = len(mv)
+        if not (_is_16k_aligned(offset) and _is_16k_aligned(total)):
+            raise ValueError(
+                f"Format 6 F_NOCACHE pwrite requires 16 KiB alignment (off={offset}, len={total})"
+            )
+        if total == 0:
+            return
+        mm, aligned_mv, owns_mm = _stage_aligned_mmap(mv)
+        done = 0
+        has_pwritev = hasattr(os, "pwritev")
+        while done < total:
+            chunk_len = min(FORMAT6_DMA_CHUNK_MAX_BYTES, total - done)
+            chunk = aligned_mv[done : done + chunk_len]
+            try:
+                if has_pwritev:
+                    put = os.pwritev(fd, [chunk], offset + done)
+                else:
+                    put = os.pwrite(fd, chunk, offset + done)
+            finally:
+                chunk.release()
+            if put <= 0:
+                raise OSError(errno.EIO, "Format 6 F_NOCACHE pwrite made zero progress")
+            done += put
+    finally:
+        if aligned_mv is not None:
+            aligned_mv.release()
+        if owns_mm and mm is not None:
+            mm.close()
+        mv.release()
+
+
+def _is_format6_file(path: Path) -> bool:
+    """Return True iff ``path`` starts with ``FORMAT6_MAGIC`` via zero-UBC ``F_NOCACHE`` probe."""
+    fd = -1
+    mm: mmap.mmap | None = None
+    mv: memoryview | None = None
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        _configure_nocache_fd(fd)
+        mm, mv = _alloc_aligned_mmap(FORMAT6_HEADER_BYTES)
+        got = os.preadv(fd, [mv], 0)
+        if got < len(FORMAT6_MAGIC):
+            return False
+        magic_mv = mv[: len(FORMAT6_MAGIC)]
+        try:
+            return magic_mv.tobytes() == FORMAT6_MAGIC
+        finally:
+            magic_mv.release()
+    except (OSError, ValueError):
+        return False
+    finally:
+        if mv is not None:
+            mv.release()
+        if mm is not None:
+            mm.close()
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_format6_header_nocache(path: Path) -> dict[str, Any]:
+    """Read and validate the 16 KiB Format ``"6"`` header via aligned ``F_NOCACHE=1``."""
+    hdr_fd = os.open(str(path), os.O_RDONLY)
+    try:
+        _configure_nocache_fd(hdr_fd)
+        header_raw = _pread_exact_nocache(hdr_fd, 0, FORMAT6_HEADER_BYTES)
+    finally:
+        os.close(hdr_fd)
+    if header_raw[0:8] != FORMAT6_MAGIC:
+        raise ValueError(f"Invalid Format 6 magic in {path}")
+    (manifest_len,) = struct.unpack_from("<I", header_raw, 8)
+    if manifest_len <= 0 or 12 + manifest_len > FORMAT6_HEADER_BYTES:
+        raise ValueError(f"Invalid Format 6 manifest length {manifest_len} in {path}")
+    manifest = json.loads(header_raw[12 : 12 + manifest_len].decode("utf-8"))
+    if manifest.get("omlx_cache_format_version") != _FORMAT6_CACHE_VERSION:
+        raise ValueError(
+            f"Unsupported Format 6 version {manifest.get('omlx_cache_format_version')!r} in {path}"
+        )
+    return manifest
+
+
+def _split_dma_jobs(
+    offset: int, length: int, chunk_bytes: int = FORMAT6_DMA_CHUNK_MIN_BYTES
+) -> list[tuple[int, int]]:
+    if length <= 0:
+        return []
+    step = max(FORMAT6_ALIGN_BYTES, min(FORMAT6_DMA_CHUNK_MAX_BYTES, int(chunk_bytes)))
+    if not _is_16k_aligned(step):
+        step = (step // FORMAT6_ALIGN_BYTES) * FORMAT6_ALIGN_BYTES
+    jobs: list[tuple[int, int]] = []
+    pos = 0
+    while pos < length:
+        n = min(step, length - pos)
+        jobs.append((offset + pos, n))
+        pos += n
+    return jobs
+
+
+def _maybe_io_wait_ctx(budget: Any | None) -> Any:
+    if budget is not None and hasattr(budget, "io_wait"):
+        return budget.io_wait()
+    return contextlib.nullcontext()
+
+
+def _get_v41_ext_format6_fn(name: str) -> Callable[..., Any] | None:
+    ext = sys.modules.get("omlx.native.deepseek_v41_metal41._v41_metal41_ext")
+    return getattr(ext, name, None) if ext is not None else None
+
+
+def _align_up_16k(size: int) -> int:
+    rem = int(size) & (FORMAT6_ALIGN_BYTES - 1)
+    return int(size) if rem == 0 else int(size) + (FORMAT6_ALIGN_BYTES - rem)
+
+
+def write_format6_block(
+    path: str | Path,
+    kv_bytes: bytes | bytearray | memoryview,
+    idx_bytes: bytes | bytearray | memoryview,
+    win_meta_bytes: bytes | bytearray | memoryview,
+    *,
+    metadata: dict[str, Any] | None = None,
+    num_threads: int = FORMAT6_DMA_THREADS,
+    budget: Any | None = None,
+    validate_canonical_sizes: bool = False,
+    atomic_rename: bool = True,
+) -> dict[str, Any]:
+    """Atomically write a range-separated Format ``"6"`` block with ``F_NOCACHE=1 + F_RDAHEAD=0``."""
+    kv_mv = memoryview(kv_bytes)
+    idx_mv = memoryview(idx_bytes)
+    win_mv = memoryview(win_meta_bytes)
+    try:
+        kv_len, idx_len, win_len = len(kv_mv), len(idx_mv), len(win_mv)
+
+        if not (_is_16k_aligned(kv_len) and _is_16k_aligned(idx_len) and _is_16k_aligned(win_len)):
+            raise ValueError(
+                f"Format 6 section lengths must be 16 KiB-aligned (got kv={kv_len}, idx={idx_len}, win={win_len})"
+            )
+        if validate_canonical_sizes:
+            if kv_len != FORMAT6_KV_BYTES:
+                raise ValueError(f"Format 6 KV section must be {FORMAT6_KV_BYTES} B, got {kv_len}")
+            if idx_len != FORMAT6_IDX_BYTES:
+                raise ValueError(f"Format 6 Idx section must be {FORMAT6_IDX_BYTES} B, got {idx_len}")
+            if win_len not in (FORMAT6_WIN_META_BYTES_MIN, FORMAT6_WIN_META_BYTES_MAX):
+                raise ValueError(
+                    f"Format 6 win_ring+meta section must be {FORMAT6_WIN_META_BYTES_MIN} or "
+                    f"{FORMAT6_WIN_META_BYTES_MAX} B, got {win_len}"
+                )
+
+        kv_off = FORMAT6_HEADER_BYTES
+        idx_off = kv_off + kv_len
+        win_off = idx_off + idx_len
+        total_bytes = win_off + win_len
+
+        manifest: dict[str, Any] = dict(metadata) if metadata else {}
+        manifest.update(
+            {
+                "omlx_cache_format_version": _FORMAT6_CACHE_VERSION,
+                "hash_version": manifest.get("hash_version", _HASH_VERSION),
+                "block_size": int(manifest.get("block_size", FORMAT6_BLOCK_TOKENS)),
+                "kv_off": kv_off,
+                "kv_len": kv_len,
+                "idx_off": idx_off,
+                "idx_len": idx_len,
+                "win_off": win_off,
+                "win_len": win_len,
+                "total_bytes": total_bytes,
+                "align_bytes": FORMAT6_ALIGN_BYTES,
+            }
+        )
+        manifest_json = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+        if 12 + len(manifest_json) > FORMAT6_HEADER_BYTES:
+            raise ValueError(
+                f"Format 6 header manifest ({len(manifest_json)} B) exceeds 16 KiB header page"
+            )
+
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        target_path = _unique_tmp_path(dest) if atomic_rename else dest
+
+        hdr_mm, hdr_mv = _alloc_aligned_mmap(FORMAT6_HEADER_BYTES)
+        kv_mm = idx_mm = win_mm = None
+        kv_amv: memoryview | None = None
+        idx_amv: memoryview | None = None
+        win_amv: memoryview | None = None
+        kv_owns = idx_owns = win_owns = False
+        try:
+            hdr_mv[0:8] = FORMAT6_MAGIC
+            struct.pack_into("<I", hdr_mv, 8, len(manifest_json))
+            hdr_mv[12 : 12 + len(manifest_json)] = manifest_json
+            kv_mm, kv_amv, kv_owns = _stage_aligned_mmap(kv_mv)
+            idx_mm, idx_amv, idx_owns = _stage_aligned_mmap(idx_mv)
+            win_mm, win_amv, win_owns = _stage_aligned_mmap(win_mv)
+
+            n_thr = max(1, min(FORMAT6_DMA_THREADS, int(num_threads)))
+            cpp_write = _get_v41_ext_format6_fn("ssd_format6_write_nocache_4t")
+            if cpp_write is not None:
+                try:
+                    with _maybe_io_wait_ctx(budget):
+                        cpp_write(
+                            str(target_path),
+                            hdr_mm, FORMAT6_HEADER_BYTES,
+                            kv_mm if kv_owns else kv_amv, kv_len,
+                            idx_mm if idx_owns else idx_amv, idx_len,
+                            win_mm if win_owns else win_amv, win_len,
+                            n_thr,
+                        )
+                except Exception:
+                    if atomic_rename:
+                        with contextlib.suppress(OSError):
+                            target_path.unlink()
+                    raise
+            else:
+                jobs: list[tuple[int, memoryview]] = []
+                create_fd = -1
+                worker_fds: list[int] = []
+                try:
+                    jobs.append((0, hdr_mv))
+                    for base_off, amv in ((kv_off, kv_amv), (idx_off, idx_amv), (win_off, win_amv)):
+                        for off, n in _split_dma_jobs(base_off, len(amv)):
+                            rel = off - base_off
+                            jobs.append((off, amv[rel : rel + n]))
+
+                    eff_thr = max(1, min(n_thr, len(jobs)))
+                    create_fd = os.open(str(target_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                    tls = threading.local()
+                    fds_lock = threading.Lock()
+                    _configure_nocache_fd(create_fd)
+                    with _maybe_io_wait_ctx(budget):
+                        if eff_thr == 1:
+                            for off, chunk_mv in jobs:
+                                _pwrite_exact_nocache(create_fd, chunk_mv, off)
+                                chunk_mv.release()
+                        else:
+                            def _get_worker_fd() -> int:
+                                fd = getattr(tls, "fd", None)
+                                if fd is None:
+                                    fd = os.open(str(target_path), os.O_WRONLY)
+                                    try:
+                                        _configure_nocache_fd(fd)
+                                    except Exception:
+                                        with contextlib.suppress(OSError):
+                                            os.close(fd)
+                                        raise
+                                    tls.fd = fd
+                                    with fds_lock:
+                                        worker_fds.append(fd)
+                                return fd
+
+                            def _write_job(job: tuple[int, memoryview]) -> None:
+                                off, chunk_mv = job
+                                _pwrite_exact_nocache(_get_worker_fd(), chunk_mv, off)
+
+                            with ThreadPoolExecutor(max_workers=eff_thr) as pool:
+                                list(pool.map(_write_job, jobs))
+                        _fullfsync_fd(create_fd)
+                except Exception:
+                    if atomic_rename:
+                        with contextlib.suppress(OSError):
+                            target_path.unlink()
+                    raise
+                finally:
+                    for _off, chunk_mv in jobs:
+                        with contextlib.suppress(ValueError):
+                            chunk_mv.release()
+                    jobs.clear()
+                    for fd in worker_fds:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                    if create_fd >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(create_fd)
+        finally:
+            if kv_amv is not None:
+                kv_amv.release()
+            if kv_owns and kv_mm is not None:
+                kv_mm.close()
+            if idx_amv is not None:
+                idx_amv.release()
+            if idx_owns and idx_mm is not None:
+                idx_mm.close()
+            if win_amv is not None:
+                win_amv.release()
+            if win_owns and win_mm is not None:
+                win_mm.close()
+            hdr_mv.release()
+            if hdr_mm is not None:
+                hdr_mm.close()
+
+        if atomic_rename:
+            os.replace(str(target_path), str(dest))
+            _fsync_parent_dir(dest)
+        return manifest
+    finally:
+        kv_mv.release()
+        idx_mv.release()
+        win_mv.release()
+
+
+def read_format6_block(
+    path: str | Path,
+    *,
+    include_win_meta: bool = False,
+    num_threads: int = FORMAT6_DMA_THREADS,
+    budget: Any | None = None,
+    read_observer: Callable[[Path, str, int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Read a Format ``"6"`` block via strict 16 KiB-aligned ``F_NOCACHE=1 + F_RDAHEAD=0`` I/O."""
+    src = Path(path)
+    with _maybe_io_wait_ctx(budget):
+        manifest = _read_format6_header_nocache(src)
+        if read_observer is not None:
+            read_observer(src, "header", 0, FORMAT6_HEADER_BYTES)
+
+    kv_off, kv_len = int(manifest["kv_off"]), int(manifest["kv_len"])
+    idx_off, idx_len = int(manifest["idx_off"]), int(manifest["idx_len"])
+    win_off, win_len = int(manifest["win_off"]), int(manifest["win_len"])
+    for label, val in (
+        ("kv_off", kv_off),
+        ("kv_len", kv_len),
+        ("idx_off", idx_off),
+        ("idx_len", idx_len),
+        ("win_off", win_off),
+        ("win_len", win_len),
+    ):
+        if val < 0 or not _is_16k_aligned(val):
+            raise ValueError(f"Format 6 field {label}={val} is not 16 KiB-aligned in {src}")
+
+    sections: list[tuple[str, int, int]] = [("kv", kv_off, kv_len), ("idx", idx_off, idx_len)]
+    if include_win_meta:
+        sections.append(("win_meta", win_off, win_len))
+
+    allocs: dict[str, tuple[mmap.mmap | None, memoryview]] = {}
+    try:
+        for name, _off, length in sections:
+            allocs[name] = _alloc_aligned_mmap(length)
+        n_thr = max(1, min(FORMAT6_DMA_THREADS, int(num_threads)))
+        cpp_read = _get_v41_ext_format6_fn("ssd_format6_read_nocache_4t")
+        if cpp_read is not None:
+            kv_dst = allocs["kv"][0] if kv_len > 0 else None
+            idx_dst = allocs["idx"][0] if idx_len > 0 else None
+            win_dst = allocs["win_meta"][0] if (include_win_meta and win_len > 0) else None
+            with _maybe_io_wait_ctx(budget):
+                cpp_read(
+                    str(src),
+                    kv_off, kv_len, kv_dst,
+                    idx_off, idx_len, idx_dst,
+                    bool(include_win_meta),
+                    win_off, win_len, win_dst,
+                    n_thr,
+                )
+            if read_observer is not None:
+                for name, off, length in sections:
+                    if length > 0:
+                        read_observer(src, name, off, length)
+        else:
+            jobs: list[tuple[str, int, int, int]] = []
+            for name, base_off, length in sections:
+                for off, n in _split_dma_jobs(base_off, length):
+                    jobs.append((name, off, n, off - base_off))
+
+            if jobs:
+                eff_thr = max(1, min(n_thr, len(jobs)))
+                tls = threading.local()
+                fds_lock = threading.Lock()
+                worker_fds: list[int] = []
+                try:
+                    def _get_read_fd() -> int:
+                        fd = getattr(tls, "fd", None)
+                        if fd is None:
+                            fd = os.open(str(src), os.O_RDONLY)
+                            try:
+                                _configure_nocache_fd(fd)
+                            except Exception:
+                                with contextlib.suppress(OSError):
+                                    os.close(fd)
+                                raise
+                            tls.fd = fd
+                            with fds_lock:
+                                worker_fds.append(fd)
+                        return fd
+
+                    with _maybe_io_wait_ctx(budget):
+                        def _read_job(job: tuple[str, int, int, int]) -> None:
+                            name, off, n, rel = job
+                            dst_mv = allocs[name][1][rel : rel + n]
+                            try:
+                                _pread_exact_nocache_into(_get_read_fd(), dst_mv, off, n)
+                            finally:
+                                dst_mv.release()
+                            if read_observer is not None:
+                                read_observer(src, name, off, n)
+
+                        if eff_thr == 1:
+                            for job in jobs:
+                                _read_job(job)
+                        else:
+                            with ThreadPoolExecutor(max_workers=eff_thr) as pool:
+                                list(pool.map(_read_job, jobs))
+                finally:
+                    for fd in worker_fds:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+
+        return {
+            "metadata": manifest,
+            "kv": allocs["kv"][1].tobytes(),
+            "idx": allocs["idx"][1].tobytes(),
+            "win_meta": allocs["win_meta"][1].tobytes() if include_win_meta else None,
+            "bytes_read": FORMAT6_HEADER_BYTES + sum(length for _name, _off, length in sections),
+        }
+    finally:
+        for mm, mv in allocs.values():
+            mv.release()
+            if mm is not None:
+                mm.close()
+
+
+def read_format6_chain(
+    paths: list[str | Path],
+    *,
+    num_threads: int = FORMAT6_DMA_THREADS,
+    budget: Any | None = None,
+    read_observer: Callable[[Path, str, int, int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Hydrate a chain of Format ``"6"`` blocks reading ``win_ring+meta`` ONLY from ``b_last``."""
+    if not paths:
+        return []
+    last_idx = len(paths) - 1
+    results: list[dict[str, Any]] = []
+    for i, path in enumerate(paths):
+        results.append(
+            read_format6_block(
+                path,
+                include_win_meta=(i == last_idx),
+                num_threads=num_threads,
+                budget=budget,
+                read_observer=read_observer,
+            )
+        )
+    return results
+
 
 _GDN_STATE_CODEC_BY_DTYPE = {
     "fp32": "fp32",
@@ -303,6 +930,7 @@ def _cache_compat_signature(
     payload_layout: str | None = None,
     gdn_sidecar_state_dtype: str | None = None,
     numerics: str | None = None,
+    block_hash_schema: str | None = _BLOCK_HASH_SCHEMA,
 ) -> str:
     """Return a stable compatibility signature for a persisted cache block."""
     payload = {
@@ -334,6 +962,8 @@ def _cache_compat_signature(
     # signatures stay byte-identical to the previous format.
     if numerics is not None:
         payload["numerics"] = numerics
+    if block_hash_schema is not None:
+        payload["block_hash_schema"] = block_hash_schema
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -925,11 +1555,21 @@ def _load_nstate_flat(
         k_zd = f"{prefix}_keys_zero_dim"
         v_zd = f"{prefix}_values_zero_dim"
         if file_metadata and k_zd in file_metadata:
-            elements.append(mx.zeros(_decode_shape(file_metadata[k_zd])))
+            elements.append(
+                mx.zeros(
+                    _decode_shape(file_metadata[k_zd]),
+                    dtype=arrays[keys_key].dtype,
+                )
+            )
         else:
             elements.append(arrays[keys_key])
         if file_metadata and v_zd in file_metadata:
-            elements.append(mx.zeros(_decode_shape(file_metadata[v_zd])))
+            elements.append(
+                mx.zeros(
+                    _decode_shape(file_metadata[v_zd]),
+                    dtype=arrays[values_key].dtype,
+                )
+            )
         else:
             elements.append(arrays[values_key])
     return ("__nstate__", class_name, elements)
@@ -964,7 +1604,9 @@ if HAS_MLX:
 _ST_DTYPE_TO_NP = {
     "F16": np.float16,
     "F32": np.float32,
-    "BF16": np.uint16,  # bfloat16 handled via uint16 view
+    "BF16": np.uint16,  # bfloat16 handled via uint16 view (mx.view, zero FP32 widening)
+    "F8_E4M3": np.uint8,  # FP8 E4M3 preserved as raw uint8 (zero 4x FP32 bloat)
+    "F8_E8M0": np.uint8,  # OCP MX UE8M0 scale preserved as raw uint8
     "I8": np.int8,
     "I16": np.int16,
     "I32": np.int32,
@@ -975,6 +1617,308 @@ _ST_DTYPE_TO_NP = {
     "U64": np.uint64,
     "BOOL": np.bool_,
 }
+
+# NP-11 (RT1-D1-27, LMCache IMNS 2026): Gate F_NOCACHE=1 strictly on file_size >= 2 MiB
+# so hot small SSD chunks (< 2 MiB) stay warm in OS pagecache while multi-MiB blocks bypass UBC!
+CACHE_NOCACHE_MIN_BYTES = 2 * 1024 * 1024  # 2 MiB
+_SAFETENSORS_MAX_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB sanity cap
+
+
+def _read_safetensors_header_only(file_path: str | Path) -> dict[str, Any]:
+    """Read ONLY the safetensors JSON header via `struct.unpack('<Q') + json.loads` (zero tensor payload I/O!)."""
+    with open(file_path, "rb") as f:
+        file_size = int(os.fstat(f.fileno()).st_size)
+        if file_size < 8:
+            raise ValueError(f"Truncated safetensors header length in {file_path}")
+        hdr_len_bytes = f.read(8)
+        if len(hdr_len_bytes) != 8:
+            raise ValueError(f"Truncated safetensors header length in {file_path}")
+        (hdr_len,) = struct.unpack("<Q", hdr_len_bytes)
+        if hdr_len == 0 or hdr_len > _SAFETENSORS_MAX_HEADER_BYTES or hdr_len > file_size - 8:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} in {file_path}")
+        hdr_raw = f.read(hdr_len)
+        if len(hdr_raw) != hdr_len:
+            raise ValueError(f"Truncated safetensors header JSON in {file_path}")
+    header = json.loads(hdr_raw.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"Safetensors header root is not a JSON object in {file_path}")
+    return header
+
+
+def _read_safetensors_metadata_only(file_path: str | Path) -> dict[str, str]:
+    """Return the `__metadata__` dict from a safetensors header without reading any tensor payloads."""
+    header = _read_safetensors_header_only(file_path)
+    meta = header.get("__metadata__")
+    if isinstance(meta, dict):
+        return {str(k): str(v) for k, v in meta.items()}
+    return {}
+
+
+def _should_use_nocache_for_file(
+    file_size: int, min_bytes: int = CACHE_NOCACHE_MIN_BYTES
+) -> bool:
+    """Return True iff `file_size >= min_bytes` (NP-11 RT1-D1-27 2 MiB threshold)."""
+    return int(file_size) >= int(min_bytes)
+
+
+_CACHE_DMA_PAGE_ALIGN = 16384  # 16 KiB Apple Silicon page alignment for XNU F_NOCACHE direct DMA
+_CACHE_DMA_STRIPE_BYTES = 4 * 1024 * 1024  # 4 MiB aligned bulk stripe
+_CACHED_LIBC_PREAD: Any = None
+
+
+def _get_libc_pread() -> Any:
+    """Resolve and cache libc ``pread`` once at module level."""
+    global _CACHED_LIBC_PREAD
+    if _CACHED_LIBC_PREAD is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        pread_fn = libc.pread
+        pread_fn.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+        pread_fn.restype = ctypes.c_ssize_t
+        _CACHED_LIBC_PREAD = pread_fn
+    return _CACHED_LIBC_PREAD
+
+
+def _pread_exact_bytes(fd: int, length: int, offset: int, file_path: str | Path) -> bytes:
+    """Read exactly ``length`` bytes starting at ``offset`` via ``os.pread``."""
+    if length == 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = length
+    cur_off = offset
+    while remaining > 0:
+        chunk = os.pread(fd, remaining, cur_off)
+        if not chunk:
+            raise ValueError(f"Unexpected EOF reading {file_path} at offset {cur_off}")
+        chunks.append(chunk)
+        cur_off += len(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _mx_load_fallback(
+    file_path: str | Path, return_metadata: bool
+) -> dict[str, mx.array] | tuple[dict[str, mx.array], dict[str, str]]:
+    """Typed fallback wrapper around ``mx.load`` (zero ``typing.cast``)."""
+    if return_metadata:
+        res_meta = mx.load(str(file_path), return_metadata=True)
+        if not (
+            isinstance(res_meta, tuple)
+            and len(res_meta) == 2
+            and isinstance(res_meta[0], dict)
+            and isinstance(res_meta[1], dict)
+        ):
+            raise ValueError(f"Unexpected mx.load(return_metadata=True) result for {file_path}")
+        return res_meta[0], {str(k): str(v) for k, v in res_meta[1].items()}
+    res = mx.load(str(file_path), return_metadata=False)
+    if not isinstance(res, dict):
+        raise ValueError(f"Unexpected mx.load result for {file_path}")
+    return res
+
+
+def _pread_into_aligned_mmap(fd: int, mm: mmap.mmap, file_size: int, file_path: str | Path) -> None:
+    """Read `file_size` bytes into a 16 KiB-aligned anonymous mmap via libc `pread` (zero PyBytes copy).
+
+    Splits `[0, file_size)` into:
+      1. 16 KiB-aligned bulk `[0, bulk_end)` read in 4 MiB aligned stripes — fails closed on any
+         non-16 KiB-aligned short pread before `bulk_end` so XNU `cluster_io` never silently bypasses `F_NOCACHE`.
+      2. Final `< 16 KiB` tail `[bulk_end, file_size)` (strictly exact, zero EOF over-read).
+    """
+    pread_fn = _get_libc_pread()
+
+    bulk_end = file_size & ~(_CACHE_DMA_PAGE_ALIGN - 1)
+    base_arr = (ctypes.c_char * file_size).from_buffer(mm)
+    base_addr = ctypes.addressof(base_arr)
+    off = 0
+    try:
+        # 1. Strictly 16 KiB-aligned bulk stripes
+        while off < bulk_end:
+            req = min(_CACHE_DMA_STRIPE_BYTES, bulk_end - off)
+            n = int(pread_fn(fd, ctypes.c_void_p(base_addr + off), req, off))
+            if n < 0:
+                err = ctypes.get_errno()
+                if err == errno.EINTR:
+                    continue
+                raise OSError(err, os.strerror(err), str(file_path))
+            if n == 0:
+                raise ValueError(f"Unexpected EOF reading {file_path} at offset {off}")
+            if (n & (_CACHE_DMA_PAGE_ALIGN - 1)) != 0:
+                raise OSError(
+                    errno.EIO,
+                    f"Unaligned short pread ({n} B) in 16 KiB F_NOCACHE bulk region at offset {off}",
+                    str(file_path),
+                )
+            off += n
+        # 2. Exact final < 16 KiB tail (zero EOF over-read)
+        while off < file_size:
+            req = file_size - off
+            n = int(pread_fn(fd, ctypes.c_void_p(base_addr + off), req, off))
+            if n < 0:
+                err = ctypes.get_errno()
+                if err == errno.EINTR:
+                    continue
+                raise OSError(err, os.strerror(err), str(file_path))
+            if n == 0:
+                raise ValueError(f"Unexpected EOF reading {file_path} at offset {off}")
+            off += n
+    finally:
+        del base_arr
+
+
+if TYPE_CHECKING:
+    @overload
+    def _load_safetensors_with_nocache_gate(
+        file_path: str | Path,
+        *,
+        return_metadata: Literal[False] = False,
+        nocache_min_bytes: int = CACHE_NOCACHE_MIN_BYTES,
+    ) -> dict[str, mx.array]: ...
+
+    @overload
+    def _load_safetensors_with_nocache_gate(
+        file_path: str | Path,
+        *,
+        return_metadata: Literal[True],
+        nocache_min_bytes: int = CACHE_NOCACHE_MIN_BYTES,
+    ) -> tuple[dict[str, mx.array], dict[str, str]]: ...
+
+
+def _load_safetensors_with_nocache_gate(
+    file_path: str | Path,
+    *,
+    return_metadata: bool = False,
+    nocache_min_bytes: int = CACHE_NOCACHE_MIN_BYTES,
+) -> dict[str, mx.array] | tuple[dict[str, mx.array], dict[str, str]]:
+    """Load safetensors tensors using `mx.view` (BF16) + raw `uint8` (F8_E4M3/F8_E8M0),
+    gating `F_NOCACHE=1` (+ `F_RDAHEAD=0`) strictly on `file_size >= nocache_min_bytes` (2 MiB).
+
+    Preserves inference-thread Metal safety (no worker threads) and produces materialized
+    non-file-backed MLX arrays safe across subsequent file unlinks.
+    """
+    fd = os.open(str(file_path), os.O_RDONLY)
+    mm: mmap.mmap | None = None
+    buf: bytearray | None = None
+    mv: memoryview | None = None
+    fallback_to_mx_load = False
+    header_entries: list[tuple[str, str, list[int], int, int]] = []
+    metadata: dict[str, str] = {}
+    data_base = 0
+    file_size = 0
+    try:
+        st = os.fstat(fd)
+        file_size = int(st.st_size)
+        if file_size < 8:
+            raise ValueError(f"Truncated safetensors file: {file_path}")
+
+        # Inspect safetensors header dtypes BEFORE any full-file F_NOCACHE read so an
+        # unmapped/exotic dtype fallback to mx.load never triggers double full-file I/O.
+        hdr_len_bytes = _pread_exact_bytes(fd, 8, 0, file_path)
+        (hdr_len,) = struct.unpack("<Q", hdr_len_bytes)
+        if hdr_len == 0 or hdr_len > _SAFETENSORS_MAX_HEADER_BYTES or 8 + hdr_len > file_size:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} in {file_path}")
+        hdr_raw = _pread_exact_bytes(fd, hdr_len, 8, file_path)
+        header = json.loads(hdr_raw.decode("utf-8"))
+        if not isinstance(header, dict):
+            raise ValueError(f"Safetensors header root is not a JSON object in {file_path}")
+        data_base = 8 + hdr_len
+        raw_meta = header.get("__metadata__")
+        metadata = (
+            {str(k): str(v) for k, v in raw_meta.items()} if isinstance(raw_meta, dict) else {}
+        )
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            if not isinstance(info, dict):
+                raise ValueError(f"Malformed tensor entry {name!r} in {file_path}")
+            dtype_str = info.get("dtype")
+            raw_shape = info.get("shape")
+            raw_offsets = info.get("data_offsets")
+            if not isinstance(dtype_str, str):
+                raise ValueError(f"Malformed dtype for {name!r} in {file_path}")
+            if not isinstance(raw_shape, list) or not all(
+                type(d) is int and d >= 0 for d in raw_shape
+            ):
+                raise ValueError(f"Malformed shape for {name!r} in {file_path}")
+            if not isinstance(raw_offsets, list) or len(raw_offsets) != 2 or not all(
+                type(x) is int for x in raw_offsets
+            ):
+                raise ValueError(f"Malformed data_offsets for {name!r} in {file_path}")
+            shape: list[int] = list(raw_shape)
+            beg, end = int(raw_offsets[0]), int(raw_offsets[1])
+            if beg < 0 or end < beg or data_base + end > file_size:
+                raise ValueError(f"Out-of-bounds data_offsets for {name!r} in {file_path}")
+            if dtype_str not in _ST_DTYPE_TO_NP:
+                fallback_to_mx_load = True
+                break
+            itemsize = int(np.dtype(_ST_DTYPE_TO_NP[dtype_str]).itemsize)
+            expected_nbytes = math.prod(shape) * itemsize
+            if (end - beg) != expected_nbytes:
+                raise ValueError(
+                    f"Byte size mismatch for {name!r} in {file_path}: got {end - beg}, expected {expected_nbytes}"
+                )
+            header_entries.append((name, dtype_str, shape, beg, end))
+
+        if not fallback_to_mx_load:
+            use_nocache = _should_use_nocache_for_file(file_size, nocache_min_bytes)
+            if use_nocache:
+                f_nocache = getattr(fcntl, "F_NOCACHE", None)
+                if f_nocache is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.fcntl(fd, f_nocache, 1)
+                f_rdahead = getattr(fcntl, "F_RDAHEAD", None)
+                if f_rdahead is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.fcntl(fd, f_rdahead, 0)
+                # 16 KiB-aligned anonymous mmap + direct libc pread: zero extra PyBytes copy & aligned DMA.
+                aligned_len = (
+                    (max(file_size, 64) + _CACHE_DMA_PAGE_ALIGN - 1)
+                    & ~(_CACHE_DMA_PAGE_ALIGN - 1)
+                )
+                mm = mmap.mmap(-1, aligned_len, access=mmap.ACCESS_WRITE)
+                _pread_into_aligned_mmap(fd, mm, file_size, file_path)
+                mv = memoryview(mm)[:file_size]
+            else:
+                buf = bytearray(file_size)
+                mv = memoryview(buf)
+                off = 0
+                while off < file_size:
+                    n = os.pread(fd, min(16 * 1024 * 1024, file_size - off), off)
+                    if not n:
+                        raise ValueError(f"Unexpected EOF reading {file_path} at offset {off}")
+                    mv[off : off + len(n)] = n
+                    off += len(n)
+    except Exception:
+        if mv is not None:
+            mv.release()
+        if mm is not None:
+            mm.close()
+        raise
+    finally:
+        os.close(fd)
+
+    if fallback_to_mx_load:
+        return _mx_load_fallback(file_path, return_metadata)
+
+    arrays: dict[str, mx.array] = {}
+    try:
+        if mv is None:
+            raise RuntimeError(f"Missing read buffer for {file_path}")
+        for name, dtype_str, shape, beg, end in header_entries:
+            raw_slice = mv[data_base + beg : data_base + end]
+            try:
+                arrays[name] = _restore_tensor_from_bytes(raw_slice, dtype_str, shape)
+            finally:
+                raw_slice.release()
+        if mm is not None and arrays and hasattr(mx, "eval"):
+            mx.eval(*arrays.values())
+    finally:
+        if mv is not None:
+            mv.release()
+        if mm is not None:
+            mm.close()
+
+    if return_metadata:
+        return arrays, metadata
+    return arrays
 
 
 def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
@@ -996,28 +1940,33 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     Returns:
         Tuple of (raw_bytes, safetensors_dtype_string, shape_list).
     """
+    # UP7-P5 / FIXABLE-08: Materialize lazy views strictly OUTSIDE
+    # _mx_buffer_access_lock; hold lock ONLY for the fast memoryview->bytes copy.
     mx.eval(arr)
     dtype_str = _MX_TO_ST_DTYPE[arr.dtype]
     shape = list(arr.shape)
     if arr.dtype == mx.bfloat16:
         u16 = arr.view(mx.uint16)
         mx.eval(u16)
-        raw = bytes(memoryview(u16))
+        with _mx_buffer_access_lock:
+            raw = bytes(memoryview(u16))
     else:
-        raw = bytes(memoryview(arr))
+        with _mx_buffer_access_lock:
+            raw = bytes(memoryview(arr))
     return raw, dtype_str, shape
 
 
 def _restore_tensor_from_bytes(
-    raw: bytes, dtype_str: str, shape: list[int]
+    raw: bytes | bytearray | memoryview, dtype_str: str, shape: list[int]
 ) -> mx.array:
     """Restore an mx.array from raw bytes extracted by _extract_tensor_bytes.
 
-    No Metal API required — uses numpy as intermediary.
+    No Metal API required — uses numpy as intermediary. Uses `mx.view(mx.bfloat16)`
+    for BF16 and raw `uint8` for FP8 (`F8_E4M3` / `F8_E8M0`) with zero FP32 widening.
 
     Args:
-        raw: Raw tensor bytes.
-        dtype_str: Safetensors dtype string (e.g., "F16", "BF16").
+        raw: Raw tensor bytes (bytes, bytearray, or memoryview).
+        dtype_str: Safetensors dtype string (e.g., "F16", "BF16", "F8_E4M3", "F8_E8M0").
         shape: Tensor shape as list of ints.
 
     Returns:
@@ -1025,10 +1974,88 @@ def _restore_tensor_from_bytes(
     """
     np_dtype = _ST_DTYPE_TO_NP[dtype_str]
     np_arr = np.frombuffer(raw, dtype=np_dtype)
-    arr = mx.array(np_arr)
-    if dtype_str == "BF16":
-        arr = arr.view(mx.bfloat16)
-    return arr.reshape(shape)
+    with _mx_buffer_access_lock:
+        arr = mx.array(np_arr)
+        if dtype_str == "BF16":
+            arr = arr.view(mx.bfloat16)
+        return arr.reshape(shape)
+
+
+def _classify_format6_tensor_section(name: str) -> str:
+    low = name.lower()
+    if "idx" in low or "indexer" in low:
+        return "idx"
+    if "win" in low or "partial" in low or "meta" in low or "engram" in low:
+        return "win_meta"
+    return "kv"
+
+
+def _pack_tensors_raw_format6(
+    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+    metadata: dict[str, str] | None = None,
+) -> tuple[bytes, bytes, bytes, dict[str, Any]]:
+    """Pack ``tensors_raw`` into 16 KiB-aligned Format ``"6"`` (kv, idx, win_meta) sections."""
+    sec_bufs: dict[str, bytearray] = {
+        "kv": bytearray(),
+        "idx": bytearray(),
+        "win_meta": bytearray(),
+    }
+    sec_code = {"kv": 0, "idx": 1, "win_meta": 2}
+    tensor_dir: dict[str, list[Any]] = {}
+    for name, (raw, dtype_str, shape) in tensors_raw.items():
+        sec = _classify_format6_tensor_section(name)
+        buf = sec_bufs[sec]
+        # Keep individual tensors 16-byte aligned within their section.
+        pad = (-len(buf)) & 15
+        if pad:
+            buf.extend(b"\x00" * pad)
+        off = len(buf)
+        buf.extend(raw)
+        tensor_dir[name] = [sec_code[sec], off, len(raw), dtype_str, list(shape)]
+
+    # Pad each section to a strict 16 KiB boundary (required by F_NOCACHE=1 DMA).
+    for buf in sec_bufs.values():
+        target = _align_up_16k(len(buf))
+        if target > len(buf):
+            buf.extend(b"\x00" * (target - len(buf)))
+
+    manifest: dict[str, Any] = dict(metadata) if metadata else {}
+    manifest["omlx_cache_format_version"] = _FORMAT6_CACHE_VERSION
+    manifest["tensors"] = tensor_dir
+    return (
+        bytes(sec_bufs["kv"]),
+        bytes(sec_bufs["idx"]),
+        bytes(sec_bufs["win_meta"]),
+        manifest,
+    )
+
+
+def _unpack_format6_block(
+    blk: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Unpack a ``read_format6_block()`` result into ``(arrays, file_metadata)``."""
+    manifest = blk["metadata"]
+    sec_data = {
+        0: blk["kv"],
+        1: blk["idx"],
+        2: blk["win_meta"],
+    }
+    tensor_dir = manifest.get("tensors") or {}
+    arrays: dict[str, Any] = {}
+    for name, desc in tensor_dir.items():
+        code, off, length, dtype_str, shape = desc
+        buf = sec_data.get(int(code))
+        if buf is None:
+            continue
+        raw = buf[int(off) : int(off) + int(length)]
+        arrays[name] = _restore_tensor_from_bytes(raw, str(dtype_str), list(shape))
+
+    file_metadata = {
+        k: (v if isinstance(v, str) else json.dumps(v))
+        for k, v in manifest.items()
+        if k != "tensors"
+    }
+    return arrays, file_metadata
 
 
 def _fsync_parent_dir(path: str | Path) -> None:
@@ -1109,23 +2136,104 @@ def _write_safetensors_no_mx(
     # Safetensors spec: header must be 8-byte aligned
     pad = (8 - len(header_json) % 8) % 8
     header_json += b" " * pad
+    header_prefix = struct.pack("<Q", len(header_json))
+    total_size = len(header_prefix) + len(header_json) + offset
 
-    with open(path, "wb") as f:
-        f.write(struct.pack("<Q", len(header_json)))
-        f.write(header_json)
-        for d in all_data:
-            f.write(d)
-        # Durable before any caller renames this file into place (all four
-        # call sites across paged_ssd_cache.py and boundary_snapshot_store.py
-        # write to a *_tmp.safetensors path and rename/replace it into the
-        # final name right after this returns). Without this, a crash or
-        # power loss between close() and the rename can leave the temp file's
-        # data only in the OS page cache -- the rename still lands, but the
-        # file it points at can read back as truncated/zero-filled garbage.
-        f.flush()
-        os.fsync(f.fileno())
+    # UP7-P11 (FIXABLE-05): Coalesce >= 64 MiB staging payloads through the persistent
+    # 1-2 arena WarmMmapPool (paired MADV_FREE_REUSE on checkout, zero giant libmalloc churn!).
+    wrote_via_warm_pool = False
+    if total_size >= 64 * 1024 * 1024:
+        try:
+            from ..utils.warm_mmap_pool import get_default_warm_mmap_pool
 
-    return 8 + len(header_json) + offset
+            pool = get_default_warm_mmap_pool()
+            with pool.borrow(total_size) as lease:
+                mv = lease.view
+                pos = 0
+                h_end = len(header_prefix)
+                mv[pos:h_end] = header_prefix
+                pos = h_end
+                j_end = pos + len(header_json)
+                mv[pos:j_end] = header_json
+                pos = j_end
+                for d in all_data:
+                    d_len = len(d)
+                    mv[pos : pos + d_len] = d
+                    pos += d_len
+                with open(path, "wb") as f:
+                    f.write(mv[:pos])
+                    f.flush()
+                    os.fsync(f.fileno())
+                wrote_via_warm_pool = True
+        except RuntimeError as exc:
+            logger.debug("warm_mmap_pool busy/unavailable, falling back to stream write: %s", exc)
+
+    if not wrote_via_warm_pool:
+        with open(path, "wb") as f:
+            f.write(header_prefix)
+            f.write(header_json)
+            for d in all_data:
+                f.write(d)
+            f.flush()
+            os.fsync(f.fileno())
+
+    return total_size
+
+
+def is_native_v41_raw_cache(cache_obj: Any) -> bool:
+    """True strictly for native Metal 4.1 DeepSeek V4.1 caches exposing raw NumPy export.
+
+    UP4-P4 / RT1-UP4-D4-16: Native-only dual-path bypasses MLX entirely (zero `mx.array`,
+    zero `with mx.stream(mx.cpu):`, zero `Q2b` interference) while preserving the existing
+    `mx.array` path for non-V4.1 models and MLX fallback caches.
+    """
+    if cache_obj is None:
+        return False
+    if getattr(cache_obj, "_v41_native_slot_id", None) is not None:
+        return True
+    return bool(getattr(cache_obj, "is_native_raw_np", False))
+
+
+def write_native_snapshot_np(
+    path: str,
+    arrays_np: Mapping[str, Any],
+    metadata: dict[str, str] | None = None,
+) -> int:
+    """Write a pure-NumPy native snapshot via zero-MLX `_write_safetensors_no_mx()`.
+
+    NEVER touches `mx.array`, `mx.eval`, or `with mx.stream(mx.cpu):` (`mlx==0.32.5` #5196).
+    """
+    _np_to_st = {
+        np.dtype("bool"): "BOOL",
+        np.dtype("uint8"): "U8",
+        np.dtype("int8"): "I8",
+        np.dtype("uint16"): "U16",
+        np.dtype("int16"): "I16",
+        np.dtype("uint32"): "U32",
+        np.dtype("int32"): "I32",
+        np.dtype("uint64"): "U64",
+        np.dtype("int64"): "I64",
+        np.dtype("float16"): "F16",
+        np.dtype("float32"): "F32",
+        np.dtype("float64"): "F64",
+    }
+    tensors_raw: dict[str, tuple[bytes, str, list[int]]] = {}
+    for name, val in arrays_np.items():
+        if isinstance(val, np.ndarray):
+            arr = np.ascontiguousarray(val)
+            dtype_str = _np_to_st.get(arr.dtype)
+            if dtype_str is None:
+                raise TypeError(f"Unsupported NumPy dtype for native snapshot '{name}': {arr.dtype}")
+            tensors_raw[name] = (arr.tobytes(), dtype_str, [int(d) for d in arr.shape])
+        elif isinstance(val, tuple) and len(val) == 3:
+            raw_b, dtype_str, shape = val
+            tensors_raw[name] = (bytes(raw_b), str(dtype_str), [int(d) for d in shape])
+        else:
+            raise TypeError(
+                f"write_native_snapshot_np expects np.ndarray or (bytes, dtype, shape) for '{name}', "
+                f"got {type(val).__name__}"
+            )
+    return _write_safetensors_no_mx(path, tensors_raw, metadata=metadata)
 
 
 def parse_size(size_str: str) -> int:
@@ -1281,10 +2389,46 @@ class PagedSSDCacheIndex:
         self._max_size: int = max_size_bytes
         self._directory = directory
         self._views: weakref.WeakSet[PagedSSDCacheIndex] = weakref.WeakSet()
+        self._pending_touches: deque[tuple[bytes, float]] = deque(
+            maxlen=_PENDING_TOUCH_CAP
+        )
+        self._last_touch_ts: dict[bytes, float] = {}
+        self._touch_deadband_s: float = _TOUCH_DEADBAND_S
+        self._lru_tail_hash: bytes | None = None
+        self._touch_lock = threading.Lock()
         self._lock = threading.RLock() if directory is None else directory._lock
         if directory is not None:
             with self._lock:
                 directory._views.add(self)
+
+    def _drain_pending_touches_locked(self) -> None:
+        """Apply coalesced deadband touches while ``self._lock`` is held.
+
+        Always acquires ``root._touch_lock`` symmetrically with ``touch()``
+        when draining ``root._pending_touches`` so concurrent hot reads never
+        race queue pops.
+        """
+        root = self._directory if self._directory is not None else self
+        with root._touch_lock:
+            if not root._pending_touches:
+                return
+            batch = list(root._pending_touches)
+            root._pending_touches.clear()
+        for block_hash, ts in batch:
+            root._apply_touch_locked(block_hash, ts)
+            for view in list(root._views):
+                view._apply_touch_locked(block_hash, ts)
+
+    def _apply_touch_locked(self, block_hash: bytes, ts: float) -> None:
+        meta = self._index.get(block_hash)
+        if meta is None:
+            return
+        if ts > meta.last_access:
+            meta.last_access = ts
+        if block_hash in self._lru:
+            self._lru.move_to_end(block_hash)
+            self._lru[block_hash] = meta.last_access
+            self._lru_tail_hash = block_hash
 
     def add(self, metadata: PagedSSDBlockMetadata) -> None:
         """
@@ -1302,6 +2446,7 @@ class PagedSSDCacheIndex:
 
             self._index[metadata.block_hash] = metadata
             self._lru[metadata.block_hash] = metadata.last_access
+            self._lru_tail_hash = metadata.block_hash
             self._total_size += metadata.file_size
             if self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
@@ -1310,6 +2455,7 @@ class PagedSSDCacheIndex:
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
         with self._lock:
+            self._drain_pending_touches_locked()
             self._lru = OrderedDict(
                 sorted(
                     (
@@ -1322,55 +2468,78 @@ class PagedSSDCacheIndex:
             )
 
     def get(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
-        """
-        Get block metadata by hash.
+        """Get block metadata by hash (GIL-atomic lock-free dict.get)."""
+        return self._index.get(block_hash)
 
-        Args:
-            block_hash: Block content hash.
+    def remove(
+        self, block_hash: bytes, *, _propagate: bool = True
+    ) -> PagedSSDBlockMetadata | None:
+        """Remove a block from the index.
 
-        Returns:
-            PagedSSDBlockMetadata if found, None otherwise.
-        """
-        with self._lock:
-            return self._index.get(block_hash)
-
-    def remove(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
-        """
-        Remove a block from the index.
-
-        Args:
-            block_hash: Block content hash.
-
-        Returns:
-            Removed metadata if found, None otherwise.
+        Iterates a snapshot of ``self._views`` with ``_propagate=False`` to
+        prevent recursive view bouncing and WeakSet mutation hazards.
         """
         with self._lock:
             if block_hash not in self._index:
                 return None
 
             metadata = self._index.pop(block_hash)
-            del self._lru[block_hash]
+            self._lru.pop(block_hash, None)
+            root = self._directory if self._directory is not None else self
+            with root._touch_lock:
+                root._last_touch_ts.pop(block_hash, None)
+            if self._lru_tail_hash == block_hash:
+                self._lru_tail_hash = None
             self._total_size -= metadata.file_size
-            if self._directory is not None:
-                self._directory.remove(block_hash)
-            for view in self._views:
-                view.remove(block_hash)
+            if _propagate:
+                if self._directory is not None:
+                    self._directory.remove(block_hash, _propagate=True)
+                for view in list(self._views):
+                    view.remove(block_hash, _propagate=False)
             return metadata
 
-    def touch(self, block_hash: bytes) -> None:
-        """
-        Update last access time (move to end of LRU).
-
-        Args:
-            block_hash: Block content hash.
-        """
+    def remove_if_same(
+        self, block_hash: bytes, expected_metadata: PagedSSDBlockMetadata
+    ) -> PagedSSDBlockMetadata | None:
+        """Atomically remove ``block_hash`` only if it still maps to ``expected_metadata``."""
         with self._lock:
-            if block_hash in self._index:
-                self._index[block_hash].touch()
-                self._lru.move_to_end(block_hash)
-                self._lru[block_hash] = self._index[block_hash].last_access
-                if self._directory is not None:
-                    self._directory.touch(block_hash)
+            if self._index.get(block_hash) is not expected_metadata:
+                return None
+            return self.remove(block_hash)
+
+    def touch(self, block_hash: bytes) -> None:
+        """Coalesced 1.0 s deadband touch (avoids lock contention on hot reads).
+
+        Tracks per-hash last-touch timestamps under ``root._touch_lock`` so
+        alternating reads across 2+ hot blocks honor the 1.0 s deadband without
+        flooding ``_pending_touches``. Promotes via the bounded pending ring
+        (drained on LRU reads/evictions) so warm blocks stay protected.
+        """
+        metadata = self._index.get(block_hash)
+        if metadata is None:
+            return
+        now = time.time()
+        root = self._directory if self._directory is not None else self
+        need_drain = False
+        with root._touch_lock:
+            last_ts = root._last_touch_ts.get(block_hash)
+            if last_ts is not None and now - last_ts < self._touch_deadband_s:
+                return
+            if now <= metadata.last_access:
+                now = metadata.last_access + 1e-6
+            metadata.last_access = now
+            self._lru_tail_hash = block_hash
+            root._last_touch_ts[block_hash] = now
+            if len(root._last_touch_ts) > _PENDING_TOUCH_CAP * 4:
+                cutoff = now - self._touch_deadband_s
+                root._last_touch_ts = {
+                    h: ts for h, ts in root._last_touch_ts.items() if ts >= cutoff
+                }
+            root._pending_touches.append((block_hash, now))
+            need_drain = len(root._pending_touches) >= _PENDING_TOUCH_CAP // 2
+        if need_drain:
+            with self._lock:
+                self._drain_pending_touches_locked()
 
     def get_lru_entries(self, count: int) -> list[PagedSSDBlockMetadata]:
         """
@@ -1383,6 +2552,7 @@ class PagedSSDCacheIndex:
             List of LRU metadata entries.
         """
         with self._lock:
+            self._drain_pending_touches_locked()
             result = []
             for block_hash in list(self._lru.keys())[:count]:
                 if block_hash in self._index:
@@ -1396,31 +2566,9 @@ class PagedSSDCacheIndex:
     ) -> list[PagedSSDBlockMetadata]:
         """
         Evict LRU entries until total size is below target.
-
-        Args:
-            target_size: Target total size in bytes.
-            max_count: Optional cap on the number of entries removed in
-                one call. When the cap is hit before ``total_size`` drops
-                below ``target_size`` the call returns the partial slice
-                and leaves the remaining LRU entries in the index; the
-                caller is expected to retry on the next save. The cap is
-                pushed down here (rather than the caller popping a
-                surplus and reinserting it) so the index never exposes a
-                transient "evicted but not yet unlinked" gap that a
-                concurrent writer's ``contains()`` check could observe
-                as a deleted block.
-
-        Returns:
-            List of evicted metadata (files need to be deleted by caller).
-
-        Note:
-            Loop termination depends on ``remove()`` decrementing
-            ``_total_size`` for every popped entry. If a future refactor
-            moves the decrement to "after the on-disk unlink succeeds",
-            this loop must also gain a "skip entries already pulled this
-            pass" guard or it can spin forever when unlinks fail.
         """
         with self._lock:
+            self._drain_pending_touches_locked()
             evicted = []
             while self._total_size > target_size and self._lru:
                 if max_count is not None and len(evicted) >= max_count:
@@ -1433,9 +2581,8 @@ class PagedSSDCacheIndex:
             return evicted
 
     def contains(self, block_hash: bytes) -> bool:
-        """Check if block exists in index."""
-        with self._lock:
-            return block_hash in self._index
+        """Check if block exists in index (GIL-atomic)."""
+        return block_hash in self._index
 
     def view_of(self, block_hash: bytes) -> PagedSSDCacheIndex:
         """Return a view that holds the block, or this index."""
@@ -1878,7 +3025,10 @@ class PagedSSDCacheManager(CacheManager):
         expected_layer_cache_types: list[str] | None = None,
         gdn_ssd_split_enabled: bool = False,
         gdn_sidecar_state_dtype: str = "fp32",
+        format6_enabled: bool = False,
         auto_size: bool = False,
+        v41_arena: Any | None = None,
+        opt_in_arena_deferred_fsync: bool = False,
     ):
         """
         Initialize the SSD cache manager.
@@ -1956,6 +3106,17 @@ class PagedSSDCacheManager(CacheManager):
         self._expected_block_size = expected_block_size
         self._expected_layer_cache_types = expected_layer_cache_types
         self._gdn_ssd_split_enabled = bool(gdn_ssd_split_enabled)
+        self._format6_enabled = bool(format6_enabled)
+        self._v41_arena = v41_arena
+        if self._v41_arena is not None:
+            arena_deferred = bool(self._v41_arena.opt_in_deferred_fsync)
+            if bool(opt_in_arena_deferred_fsync) != arena_deferred:
+                raise ValueError(
+                    "opt_in_arena_deferred_fsync must match v41_arena.opt_in_deferred_fsync"
+                )
+            self._opt_in_arena_deferred_fsync = arena_deferred
+        else:
+            self._opt_in_arena_deferred_fsync = bool(opt_in_arena_deferred_fsync)
         self._gdn_sidecar_state_dtype = str(gdn_sidecar_state_dtype).lower()
         if self._gdn_sidecar_state_dtype not in {
             "fp32",
@@ -1993,6 +3154,8 @@ class PagedSSDCacheManager(CacheManager):
         # ``adopt_layer_signature_if_unset``) resets this so the new
         # signature triggers its own one-shot sweep.
         self._signature_sweep_completed = False
+        self._block_hash_schema_sweep_completed = False
+        self._pending_schema_unlinks: list[Path] = []
         self._lock = threading.RLock()
 
         # Disk usage cache for dynamic effective max size (30s TTL)
@@ -2039,9 +3202,14 @@ class PagedSSDCacheManager(CacheManager):
         # Track which block hashes are queued for background write
         self._pending_write_hashes: set = set()
         self._pending_write_hashes_lock = threading.Lock()
+        self._pending_write_cond = threading.Condition(self._pending_write_hashes_lock)
         # Set by bounded_pending_writes(): save_block waits for the writer
         # before serializing another block once this many are queued.
+        # UP7-P5: token-tracked active limits make concurrent/nested callers safe.
         self._pending_write_limit: int | None = None
+        self._pending_write_limits: dict[int, int] = {}
+        self._pending_write_limit_seq: int = 0
+        self._pending_write_slot_timeouts: int = 0
         # Lock ordering invariant: _hot_cache_lock -> _pending_write_hashes_lock.
         # Never acquire in reverse. Load path: _hot_cache_get (holds _hot_cache_lock,
         # releases), then _pending_write_buffer_get (holds _pending_write_hashes_lock).
@@ -2353,6 +3521,9 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure or when
         the hot cache is disabled.
         """
+        if self._v41_arena is not None:
+            return int(self._v41_arena.preload_blocks(block_hashes))
+
         if not self._hot_cache_enabled:
             return False
         try:
@@ -2558,6 +3729,7 @@ class PagedSSDCacheManager(CacheManager):
         skipped_incompatible_bytes = 0
         errors = 0
         orphaned_tmp_cleaned = 0
+        purged_legacy_orphans = 0
         unreadable_orphans = 0
         added: list[PagedSSDBlockMetadata] = []
 
@@ -2571,6 +3743,9 @@ class PagedSSDCacheManager(CacheManager):
                 try:
                     metadata = self._read_file_metadata(file_path)
                     if metadata is None:
+                        if self._maybe_purge_legacy_hash_orphan(file_path):
+                            purged_legacy_orphans += 1
+                            continue
                         # An unreadable tmp file is a torn write. Skip recent
                         # ones, which another manager may still be writing.
                         stem = file_path.stem
@@ -2634,6 +3809,8 @@ class PagedSSDCacheManager(CacheManager):
             log_msg += f", gdn_size={format_bytes(sidecars_bytes)}"
         if orphaned_tmp_cleaned > 0:
             log_msg += f", removed_torn_tmp={orphaned_tmp_cleaned}"
+        if purged_legacy_orphans > 0:
+            log_msg += f", purged_legacy_hash_orphans={purged_legacy_orphans}"
         if unreadable_orphans > 0:
             log_msg += (
                 f", unreadable_orphans={unreadable_orphans} "
@@ -3045,7 +4222,7 @@ class PagedSSDCacheManager(CacheManager):
         if not self._signature_numerics_match(metadata.cache_signature):
             return False
 
-        return True
+        return payload.get("block_hash_schema") == _BLOCK_HASH_SCHEMA
 
     def _signature_numerics_match(self, cache_signature: str) -> bool:
         """True when a block was computed with the live model's numerics."""
@@ -3120,6 +4297,11 @@ class PagedSSDCacheManager(CacheManager):
             return (
                 f"numerics: expected {self._expected_numerics}, "
                 f"got {_signature_numerics(cache_signature)}"
+            )
+        if signature_payload.get("block_hash_schema") != _BLOCK_HASH_SCHEMA:
+            return (
+                f"block_hash_schema: expected {_BLOCK_HASH_SCHEMA}, "
+                f"got {signature_payload.get('block_hash_schema')!r}"
             )
 
         expected_subtypes = self._expected_cachelist_subtypes
@@ -3283,28 +4465,31 @@ class PagedSSDCacheManager(CacheManager):
             return None
 
         try:
-            # Load just the metadata without loading tensors
-            _, metadata = mx.load(str(file_path), return_metadata=True)
+            # Format "6" Direct-DMA blocks read the 16 KiB header manifest via aligned F_NOCACHE=1 I/O.
+            if _is_format6_file(file_path):
+                raw_manifest = _read_format6_header_nocache(file_path)
+                metadata = {
+                    k: (v if isinstance(v, str) else json.dumps(v))
+                    for k, v in raw_manifest.items()
+                    if k != "tensors"
+                }
+            else:
+                # NP-11 (RT1-D1-27): Header-only struct.unpack("<Q")+json.loads (zero tensor payload I/O!)
+                metadata = _read_safetensors_metadata_only(file_path)
 
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
                 return None
 
-            # Reject pre-fix blocks. RotatingKVCache layers in those files
-            # may have been zero-padded to max_size, which the new merge
-            # contract would treat as real attention keys. See #934 / #903
-            # and the _CACHE_FORMAT_VERSION docstring for context.
-            #
-            # V3 polyfills V2 blocks at read time so already-stored caches
-            # stay valid after the N-tuple state refactor. Versions outside
-            # _READABLE_CACHE_FORMAT_VERSIONS are still rejected.
             cache_version = metadata.get("omlx_cache_format_version")
-            if cache_version not in _READABLE_CACHE_FORMAT_VERSIONS:
+            if not _is_readable_cache_metadata(metadata):
                 logger.debug(
-                    "Skipping cache block with unsupported format version "
-                    "%r (readable %r): %s",
+                    "Skipping cache block with unsupported format/hash version "
+                    "(fmt=%r, hash=%r, readable_fmt=%r, required_hash=%r): %s",
                     cache_version,
+                    metadata.get("hash_version"),
                     sorted(_READABLE_CACHE_FORMAT_VERSIONS),
+                    _HASH_VERSION,
                     file_path,
                 )
                 return None
@@ -3365,6 +4550,33 @@ class PagedSSDCacheManager(CacheManager):
             logger.debug(f"Failed to read metadata from {file_path}: {e}")
             return None
 
+    def _maybe_purge_legacy_hash_orphan(self, file_path: Path) -> bool:
+        """Purge legacy format ('2'/'3'/'4'/'5') files lacking hash_version='2'."""
+        if not HAS_MLX:
+            return False
+        try:
+            _, metadata = mx.load(str(file_path), return_metadata=True)
+        except Exception as exc:
+            logger.debug("Skipping orphan check for unreadable %s: %s", file_path, exc)
+            return False
+        if not isinstance(metadata, dict):
+            return False
+        fmt = metadata.get("omlx_cache_format_version")
+        hash_ver = metadata.get("hash_version")
+        if fmt in _LEGACY_HASH_PURGE_FORMAT_VERSIONS and hash_ver != _HASH_VERSION:
+            try:
+                file_path.unlink(missing_ok=True)
+                logger.info(
+                    "Purged legacy hash-v1 orphan cache file (fmt=%r, hash=%r): %s",
+                    fmt,
+                    hash_ver,
+                    file_path,
+                )
+                return True
+            except OSError as exc:
+                logger.warning("Failed to purge legacy orphan %s: %s", file_path, exc)
+        return False
+
     @contextlib.contextmanager
     def _persistence_io(self):
         thread_id = threading.get_ident()
@@ -3402,9 +4614,26 @@ class PagedSSDCacheManager(CacheManager):
             try:
                 file_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path = _unique_tmp_path(file_path)
-                actual_size = _write_safetensors_no_mx(
-                    str(temp_path), entry["tensors_raw"], entry["file_metadata"]
-                )
+                if (
+                    getattr(self, "_format6_enabled", False)
+                    and entry["file_metadata"].get("omlx_cache_format_version") == _FORMAT6_CACHE_VERSION
+                ):
+                    kv_b, idx_b, win_b, f6_manifest = _pack_tensors_raw_format6(
+                        entry["tensors_raw"], entry["file_metadata"]
+                    )
+                    write_format6_block(
+                        temp_path,
+                        kv_b,
+                        idx_b,
+                        win_b,
+                        metadata=f6_manifest,
+                        atomic_rename=False,
+                    )
+                    actual_size = int(temp_path.stat().st_size)
+                else:
+                    actual_size = _write_safetensors_no_mx(
+                        str(temp_path), entry["tensors_raw"], entry["file_metadata"]
+                    )
 
                 with self._write_commit_lock:
                     if self._pending_write_buffer_get(block_hash) is not entry:
@@ -3480,25 +4709,55 @@ class PagedSSDCacheManager(CacheManager):
         """Keep at most ``max_pending`` serialized blocks queued while active.
 
         A store under memory pressure must not buffer a whole request's KV
-        in host RAM ahead of the writer.
+        in host RAM ahead of the writer. Token-tracked under
+        ``_pending_write_hashes_lock`` so concurrent/nested contexts enforce
+        ``min(active_limits)`` and never clobber one another on exit (UP7-P5).
         """
-        previous = self._pending_write_limit
-        self._pending_write_limit = max(1, int(max_pending))
+        clamped = max(1, int(max_pending))
+        cond = getattr(self, "_pending_write_cond", None)
+        with self._pending_write_hashes_lock:
+            if not hasattr(self, "_pending_write_limits"):
+                self._pending_write_limits = {}
+                self._pending_write_limit_seq = 0
+            self._pending_write_limit_seq += 1
+            tok = self._pending_write_limit_seq
+            self._pending_write_limits[tok] = clamped
+            self._pending_write_limit = min(self._pending_write_limits.values())
         try:
             yield
         finally:
-            self._pending_write_limit = previous
+            with self._pending_write_hashes_lock:
+                self._pending_write_limits.pop(tok, None)
+                self._pending_write_limit = (
+                    min(self._pending_write_limits.values())
+                    if self._pending_write_limits
+                    else None
+                )
+                if cond is not None:
+                    cond.notify_all()
 
     def _wait_for_pending_write_slot(self) -> None:
-        limit = self._pending_write_limit
-        if limit is None:
-            return
         deadline = time.monotonic() + _PENDING_WRITE_SLOT_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            with self._pending_write_hashes_lock:
-                if len(self._pending_write_hashes) < limit:
+        cond = getattr(self, "_pending_write_cond", None)
+        with self._pending_write_hashes_lock:
+            while True:
+                limit = self._pending_write_limit
+                if limit is None or len(self._pending_write_hashes) < limit:
                     return
-            time.sleep(0.002)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._pending_write_slot_timeouts = (
+                        getattr(self, "_pending_write_slot_timeouts", 0) + 1
+                    )
+                    return
+                if cond is not None:
+                    cond.wait(timeout=min(remaining, 0.05))
+                else:
+                    self._pending_write_hashes_lock.release()
+                    try:
+                        time.sleep(min(remaining, 0.002))
+                    finally:
+                        self._pending_write_hashes_lock.acquire()
 
     def wait_for_pending_writes(self, timeout: float) -> bool:
         """Wait until queued SSD writes finish. Returns False on timeout."""
@@ -3524,6 +4783,9 @@ class PagedSSDCacheManager(CacheManager):
             if self._pending_write_buffers.get(block_hash) is entry:
                 self._pending_write_buffers.pop(block_hash)
                 self._pending_write_hashes.discard(block_hash)
+                cond = getattr(self, "_pending_write_cond", None)
+                if cond is not None:
+                    cond.notify_all()
 
     def _writer_loop(self) -> None:
         """Background writer that drains the write queue.
@@ -3603,9 +4865,123 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             True if enqueued successfully, False otherwise.
         """
+        # UP4-P4 / RT1-UP4-D4-16: Native-only dual-path pure-NumPy bypass (ZERO mx.array / mx.stream(mx.cpu)!).
+        if is_native_v41_raw_cache(cache_data):
+            raw_map = getattr(cache_data, "raw_arrays_np", None)
+            if not isinstance(raw_map, Mapping):
+                logger.error(
+                    "Native V4.1 raw cache missing raw_arrays_np mapping; failing closed without MLX fallback"
+                )
+                return False
+            file_path = self._get_block_path(block_hash)
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = _unique_tmp_path(file_path)
+            meta = {
+                "model_name": model_name,
+                "token_count": str(int(token_count)),
+                "format": "native_v41_raw_np",
+                "hash_version": _HASH_VERSION,
+            }
+            actual_size = write_native_snapshot_np(str(temp_path), raw_map, metadata=meta)
+            os.replace(str(temp_path), str(file_path))
+            _fsync_parent_dir(file_path)
+            self._index.update_file_size(block_hash, actual_size)
+            return True
+
         if not HAS_MLX:
             logger.error("MLX not available, cannot save block")
             return False
+
+        # Arena mode (UP7-P8): serialize tensor bytes directly into V41KvArena's
+        # async F_FULLFSYNC group-commit writer (zero legacy safetensors path).
+        if self._v41_arena is not None and not self._hot_cache_only:
+            if replace_existing is False and self._v41_arena.has_extent(block_hash):
+                return True
+            from .v41_kv_arena import pack_arena_block_envelope
+
+            norm_ltypes = _storage_layer_cache_types(layer_cache_types)
+            arrays_map: dict[str, Any] = {}
+            file_meta: dict[str, str] = {}
+            for layer_idx, item in enumerate(cache_data):
+                prefix = f"layer_{layer_idx}"
+                if (
+                    isinstance(item, (list, tuple))
+                    and len(item) == 2
+                    and all(hasattr(x, "shape") for x in item)
+                ):
+                    if _has_zero_dim(item[0]):
+                        arrays_map[f"{prefix}_keys"] = mx.zeros((1,), dtype=item[0].dtype)
+                        file_meta[f"{prefix}_keys_zero_dim"] = _encode_shape(item[0].shape)
+                    else:
+                        arrays_map[f"{prefix}_keys"] = item[0]
+                    if _has_zero_dim(item[1]):
+                        arrays_map[f"{prefix}_values"] = mx.zeros((1,), dtype=item[1].dtype)
+                        file_meta[f"{prefix}_values_zero_dim"] = _encode_shape(item[1].shape)
+                    else:
+                        arrays_map[f"{prefix}_values"] = item[1]
+                elif (
+                    isinstance(item, tuple)
+                    and len(item) >= 3
+                    and item[0] == "__nstate__"
+                ):
+                    if item[1]:
+                        file_meta[f"{prefix}_state_class_name"] = str(item[1])
+                    _store_nstate_elements_flat(arrays_map, file_meta, prefix, item[2])
+                else:
+                    logger.warning(
+                        "V41KvArena save_block: unsupported layer %d format %s",
+                        layer_idx,
+                        type(item).__name__,
+                    )
+                    return False
+            tensors_raw: dict[str, tuple[bytes, str, list[int]]] = {
+                name: _extract_tensor_bytes(arr) for name, arr in arrays_map.items()
+            }
+            block_size = int(self._expected_block_size or int(token_count))
+            block_bits = _block_turboquant_bits(norm_ltypes, layer_meta_states)
+            cache_sig = _cache_compat_signature(
+                layer_cache_types=norm_ltypes,
+                model_name=model_name,
+                num_layers=len(cache_data),
+                block_size=block_size,
+                turboquant_kv_bits=(
+                    block_bits
+                    if block_bits is not None
+                    else self._expected_turboquant_kv_bits
+                ),
+                cachelist_subtypes=_block_cachelist_subtypes(
+                    cache_data, norm_ltypes, layer_meta_states
+                ),
+                payload_layout=self._payload_layout,
+                numerics=self._expected_numerics,
+            )
+            env_meta = {
+                "num_layers": len(cache_data),
+                "token_count": int(token_count),
+                "model_name": model_name,
+                "block_size": block_size,
+                "cache_signature": cache_sig,
+                "file_metadata": file_meta,
+                "layer_cache_types": list(norm_ltypes) if norm_ltypes else [],
+                "layer_meta_states": [
+                    list(m) if m else [] for m in (layer_meta_states or [])
+                ],
+                "parent_hash": parent_hash.hex() if parent_hash is not None else None,
+                "tail_terminal": bool(tail_terminal),
+            }
+            payload = pack_arena_block_envelope(tensors_raw, env_meta)
+            ok = bool(
+                self._v41_arena.put_extent(
+                    block_hash,
+                    0,
+                    payload,
+                    local_rows=int(token_count),
+                    cum_token_offset=int(token_count),
+                )
+            )
+            if ok:
+                self._stats["saves"] += 1
+            return ok
 
         layer_cache_types = _storage_layer_cache_types(layer_cache_types)
 
@@ -3666,6 +5042,7 @@ class PagedSSDCacheManager(CacheManager):
         if self.adopt_layer_signature_if_unset(layer_cache_types):
             try:
                 self.invalidate_stale_layer_signature()
+                self.invalidate_stale_block_hash_schema()
             except Exception as e:
                 logger.warning("Stale-signature sweep failed: %s", e)
 
@@ -3894,12 +5271,15 @@ class PagedSSDCacheManager(CacheManager):
             # Prepare metadata
             metadata = {
                 "omlx_cache_format_version": (
-                    "5"
+                    _FORMAT6_CACHE_VERSION
+                    if self._format6_enabled
+                    else "5"
                     if self._gdn_ssd_split_enabled
                     else POOLING_CACHE_DELTA_FORMAT_VERSION
                     if has_pooling_cache_delta
                     else _CACHE_FORMAT_VERSION
                 ),
+                "hash_version": _HASH_VERSION,
                 "block_hash": block_hash.hex(),
                 "token_count": str(token_count),
                 "num_layers": str(len(cache_data)),
@@ -4029,6 +5409,7 @@ class PagedSSDCacheManager(CacheManager):
             # Evict LRU blocks to make room for the new block. Done here
             # (post-tensor-build) so the actual block size is known and the
             # cache doesn't oscillate around the configured limit.
+            self.drain_pending_schema_unlinks(_MAX_INLINE_UNLINKS_PER_SAVE)
             self._enforce_size_limit_for_new_block(estimated_size)
 
             # SSD path: add to index for SSD file tracking
@@ -4325,6 +5706,11 @@ class PagedSSDCacheManager(CacheManager):
             - (keys, values) tuple for standard caches
             - List[Tuple[keys, values]] for CacheList layers
         """
+        # Arena mode (UP7-P8): serve arena-backed blocks without touching legacy files.
+        if self._v41_arena is not None and self._v41_arena.has_extent(block_hash):
+            cache_data, _meta = self.load_block_with_metadata(block_hash)
+            return cache_data
+
         if not HAS_MLX:
             logger.error("MLX not available, cannot load block")
             return None
@@ -4386,35 +5772,37 @@ class PagedSSDCacheManager(CacheManager):
 
         if not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
-            self._index.remove(block_hash)
+            self._index.remove_if_same(block_hash, metadata)
             self._stats["misses"] += 1
             return None
 
         try:
             # Load directly on the inference thread (Metal-safe).
-            # SSD read for a ~10MB block takes ~2ms @ 5GB/s — negligible.
-            # Previous executor-based approach caused deadlocks when
-            # mx.load() in a worker thread contested Metal GPU resources
-            # with the main inference thread.
+            # Format "6" Direct-DMA blocks read via aligned F_NOCACHE=1 multifd I/O;
+            # safetensors files use NP-11 _load_safetensors_with_nocache_gate (>= 2 MiB F_NOCACHE).
             try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+                if _is_format6_file(file_path):
+                    blk = read_format6_block(
+                        file_path,
+                        include_win_meta=bool(metadata.tail_terminal),
+                    )
+                    arrays, file_metadata = _unpack_format6_block(blk)
+                    if file_metadata is not None and "hash_version" not in file_metadata:
+                        file_metadata["hash_version"] = _HASH_VERSION
+                else:
+                    arrays, file_metadata = _load_safetensors_with_nocache_gate(
+                        file_path, return_metadata=True
+                    )
             except FileNotFoundError:
                 # Concurrent evictor unlinked the file between the
-                # exists() check above and this load. Treat as a miss
-                # and prune the stale index entry.
-                self._index.remove(block_hash)
+                # exists() check above and this load. Drop only if the
+                # entry still refers to the metadata snapshot we attempted to load.
+                self._index.remove_if_same(block_hash, metadata)
                 self._stats["misses"] += 1
                 return None
 
-            # Defensive: even if the index is stale (e.g. from a previous
-            # run that pre-dates the format version field), reject blocks
-            # without a readable version marker before they can poison
-            # the hot cache or downstream merge logic.
-            if (
-                file_metadata
-                and file_metadata.get("omlx_cache_format_version")
-                not in _READABLE_CACHE_FORMAT_VERSIONS
-            ):
+            # Defensive: reject blocks without readable format + hash_version='2'.
+            if file_metadata and not _is_readable_cache_metadata(file_metadata):
                 self._index.remove(block_hash)
                 self._stats["misses"] += 1
                 return None
@@ -4471,6 +5859,10 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        *,
+        include_win_meta: bool | None = None,
+        budget: Any | None = None,
+        read_observer: Callable[[Path, str, int, int], None] | None = None,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4496,6 +5888,75 @@ class PagedSSDCacheManager(CacheManager):
                   "token_count": int,
               }
         """
+        # Arena mode (UP7-P8): route arena-owned blocks directly through
+        # V41KvArena's pipelined 8T F_NOCACHE + CRC32CX reader (zero mx.load()).
+        if self._v41_arena is not None and self._v41_arena.has_extent(block_hash):
+            res = self._v41_arena.get_extent(block_hash)
+            if not res.get("ok", False):
+                logger.error(
+                    "V41KvArena load/CRC failure for %s: %s",
+                    block_hash.hex()[:16],
+                    res.get("error", "unknown"),
+                )
+                self._stats["errors"] += 1
+                rw_raw = res.get("rewind") or {}
+                cum_off = int(res.get("cum_token_offset", 0))
+                self._v41_arena.coordinate_rewind(
+                    request_id=f"ssd_load_{block_hash.hex()[:12]}",
+                    confirmed_pos=int(rw_raw.get("confirmed_pos", cum_off) or cum_off),
+                    kept_tokens=int(rw_raw.get("kept_tokens", cum_off) or cum_off),
+                    failed_block_hash=block_hash,
+                    last_valid_verified_block=int(rw_raw.get("last_valid_verified_block", 0)),
+                    has_valid_verified_block=bool(rw_raw.get("has_valid_verified_block", False)),
+                    valid_prefix_blocks=int(rw_raw.get("valid_prefix_blocks", 0)),
+                )
+                self._index.remove(block_hash)
+                return None, None
+            self._stats["loads"] += 1
+            payload = res.get("payload", b"")
+            from .v41_kv_arena import unpack_arena_block_envelope
+
+            unpacked = unpack_arena_block_envelope(payload)
+            if unpacked is not None and HAS_MLX:
+                tensors_raw, env_meta = unpacked
+                arrays = self._arrays_from_tensors_raw(tensors_raw)
+                n_layers = int(env_meta.get("num_layers", 0))
+                l_types = env_meta.get("layer_cache_types") or None
+                file_meta = dict(env_meta.get("file_metadata") or {})
+                cache_data = self._reconstruct_cache_data(
+                    arrays, file_meta, n_layers, l_types
+                )
+                if cache_data is None:
+                    self._stats["errors"] += 1
+                    return None, None
+                self._stats["hits"] += 1
+                parent_hex = env_meta.get("parent_hash")
+                meta_out = {
+                    "arena_backed": True,
+                    "num_layers": n_layers,
+                    "token_count": int(
+                        env_meta.get("token_count", res.get("cum_token_offset", 0))
+                    ),
+                    "model_name": env_meta.get("model_name", ""),
+                    "block_size": int(env_meta.get("block_size", 0)),
+                    "cache_signature": str(env_meta.get("cache_signature", "")),
+                    "parent_hash": bytes.fromhex(parent_hex) if parent_hex else None,
+                    "layer_cache_types": l_types,
+                    "layer_meta_states": [
+                        tuple(m) if m else ()
+                        for m in env_meta.get("layer_meta_states", [])
+                    ],
+                }
+                return cache_data, meta_out
+            self._stats["hits"] += 1
+            return None, {
+                "arena_backed": True,
+                "token_count": int(res.get("cum_token_offset", 0)),
+                "local_rows": int(res.get("local_rows", 0)),
+                "plane_kind": int(res.get("plane_kind", 0)),
+                "payload": payload,
+            }
+
         if not HAS_MLX:
             logger.error("MLX not available, cannot load block")
             return None, None
@@ -4586,21 +6047,36 @@ class PagedSSDCacheManager(CacheManager):
 
         if not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
-            self._index.remove(block_hash)
+            self._index.remove_if_same(block_hash, block_metadata)
             self._stats["misses"] += 1
             return None, None
 
         try:
             # Load directly on the inference thread (Metal-safe).
-            # See load_block() for rationale on removing the executor.
-            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+            # Format "6" Direct-DMA blocks read via aligned F_NOCACHE=1 multifd I/O;
+            # safetensors files use NP-11 _load_safetensors_with_nocache_gate (>= 2 MiB F_NOCACHE).
+            if _is_format6_file(file_path):
+                eff_win = (
+                    bool(block_metadata.tail_terminal)
+                    if include_win_meta is None
+                    else bool(include_win_meta)
+                )
+                blk = read_format6_block(
+                    file_path,
+                    include_win_meta=eff_win,
+                    budget=budget,
+                    read_observer=read_observer,
+                )
+                arrays, file_metadata = _unpack_format6_block(blk)
+                if file_metadata is not None and "hash_version" not in file_metadata:
+                    file_metadata["hash_version"] = _HASH_VERSION
+            else:
+                arrays, file_metadata = _load_safetensors_with_nocache_gate(
+                    file_path, return_metadata=True
+                )
 
             # Defensive version check, mirrors load_block().
-            if (
-                file_metadata
-                and file_metadata.get("omlx_cache_format_version")
-                not in _READABLE_CACHE_FORMAT_VERSIONS
-            ):
+            if file_metadata and not _is_readable_cache_metadata(file_metadata):
                 self._index.remove(block_hash)
                 self._stats["misses"] += 1
                 return None, None
@@ -4664,6 +6140,12 @@ class PagedSSDCacheManager(CacheManager):
             )
             return cache_data, metadata_dict
 
+        except FileNotFoundError:
+            # Stale reader raced a concurrent eviction/unlink; drop only if
+            # the entry still refers to the metadata snapshot we attempted to load.
+            self._index.remove_if_same(block_hash, block_metadata)
+            self._stats["misses"] += 1
+            return None, None
         except Exception as e:
             logger.error(f"Failed to load block from SSD cache: {e}")
             self._stats["errors"] += 1
@@ -4679,13 +6161,90 @@ class PagedSSDCacheManager(CacheManager):
                 )
             return None, None
 
+    def restore_chain(
+        self,
+        block_hashes: list[bytes],
+        *,
+        promote_to_hot_cache: bool = True,
+        budget: Any | None = None,
+        read_observer: Callable[[Path, str, int, int], None] | None = None,
+    ) -> list[tuple[list[Any] | None, dict[str, Any] | None]]:
+        """Restore a chain of blocks, reading Format ``"6"`` ``win_ring+meta`` ONLY from ``b_last``."""
+        if not block_hashes:
+            return []
+        last_idx = len(block_hashes) - 1
+        results: list[tuple[list[Any] | None, dict[str, Any] | None]] = []
+        for i, bh in enumerate(block_hashes):
+            results.append(
+                self.load_block_with_metadata(
+                    bh,
+                    promote_to_hot_cache=promote_to_hot_cache,
+                    include_win_meta=(i == last_idx),
+                    budget=budget,
+                    read_observer=read_observer,
+                )
+            )
+        return results
+
+    def coordinate_prefix_rewind(
+        self,
+        request_id: str,
+        confirmed_pos: int,
+        kept_tokens: int,
+        failed_block_hash: bytes,
+        last_valid_verified_block: int = 0,
+        has_valid_verified_block: bool = False,
+        valid_prefix_blocks: int = 0,
+    ) -> dict[str, Any]:
+        """Coordinate vllm#53298 REPAIRING_PREFIX rewind to min(confirmed_pos, kept_tokens)."""
+        if self._v41_arena is not None:
+            dec = self._v41_arena.coordinate_rewind(
+                request_id=request_id,
+                confirmed_pos=confirmed_pos,
+                kept_tokens=kept_tokens,
+                failed_block_hash=failed_block_hash,
+                last_valid_verified_block=last_valid_verified_block,
+                has_valid_verified_block=has_valid_verified_block,
+                valid_prefix_blocks=valid_prefix_blocks,
+            )
+            return {
+                "state": dec.state,
+                "confirmed_pos": dec.confirmed_pos,
+                "kept_tokens": dec.kept_tokens,
+                "rewind_target_tokens": dec.rewind_target_tokens,
+                "failed_block_hash": dec.failed_block_hash,
+                "last_valid_verified_block": dec.last_valid_verified_block,
+                "has_valid_verified_block": dec.has_valid_verified_block,
+                "valid_prefix_blocks": dec.valid_prefix_blocks,
+            }
+        target = max(0, min(int(confirmed_pos), int(kept_tokens)))
+        hv = bool(has_valid_verified_block)
+        return {
+            "state": 1,
+            "confirmed_pos": max(0, int(confirmed_pos)),
+            "kept_tokens": max(0, int(kept_tokens)),
+            "rewind_target_tokens": target,
+            "failed_block_hash": failed_block_hash,
+            "last_valid_verified_block": max(0, int(last_valid_verified_block)) if hv else 0,
+            "has_valid_verified_block": hv,
+            "valid_prefix_blocks": max(0, int(valid_prefix_blocks)),
+        }
+
     def prefetch_candidates(self, block_hashes: list[bytes]) -> list[tuple[Path, int]]:
         """Return (file, size) for the leading blocks that only the SSD holds.
 
         Blocks in the hot cache or the pending-write buffer are skipped. The
         walk stops at the first block the index does not know, as the restore
         does. LRU order is not changed.
+
+        In ``V41KvArena`` mode (UP7-P8), always returns ``[]`` so
+        ``Scheduler.warm_files()`` is completely bypassed (0 UBC leak).
         """
+        if self._v41_arena is not None:
+            arena_cands: list[tuple[Path, int]] = self._v41_arena.prefetch_candidates(
+                block_hashes
+            )
+            return arena_cands
         if self._hot_cache_only:
             return []
         files: list[tuple[Path, int]] = []
@@ -4718,6 +6277,8 @@ class PagedSSDCacheManager(CacheManager):
         n_bytes = 0
         for path, _size in files:
             try:
+                if _is_format6_file(path):
+                    continue
                 with open(path, "rb", buffering=0) as f:
                     while got := f.readinto(view):
                         n_bytes += got
@@ -4757,6 +6318,8 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             True if block exists in hot cache, pending write buffer, or SSD index.
         """
+        if self._v41_arena is not None and self._v41_arena.has_extent(block_hash):
+            return True
         if self._index.contains(block_hash):
             return True
         # Block may have been evicted from SSD index but still in hot cache
@@ -4794,6 +6357,9 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Number of blocks successfully loaded into hot cache.
         """
+        if self._v41_arena is not None:
+            return int(self._v41_arena.preload_blocks(block_hashes))
+
         if not self._hot_cache_enabled:
             return 0
 
@@ -4848,12 +6414,10 @@ class PagedSSDCacheManager(CacheManager):
             if not file_path.exists():
                 return False
             try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
-                if (
-                    file_metadata
-                    and file_metadata.get("omlx_cache_format_version")
-                    not in _READABLE_CACHE_FORMAT_VERSIONS
-                ):
+                arrays, file_metadata = _load_safetensors_with_nocache_gate(
+                    file_path, return_metadata=True
+                )
+                if file_metadata and not _is_readable_cache_metadata(file_metadata):
                     return False
                 return self._promote_to_hot_cache(
                     block_hash, arrays, file_metadata, metadata
@@ -4978,6 +6542,7 @@ class PagedSSDCacheManager(CacheManager):
             self._expected_numerics = numerics
             self._expected_numerics_known = True
             self._signature_sweep_completed = False
+            self._block_hash_schema_sweep_completed = False
 
         logger.info(
             "PagedSSDCacheManager updated layer cache signature "
@@ -5072,6 +6637,64 @@ class PagedSSDCacheManager(CacheManager):
                 len(stale),
                 self._expected_model_name,
                 len(self._index._index),
+            )
+        return len(stale)
+
+    def drain_pending_schema_unlinks(self, max_unlinks: int = _MAX_INLINE_UNLINKS_PER_SAVE) -> int:
+        """Unlink at most ``max_unlinks`` stale-schema SSD files per call."""
+        unlinked = 0
+        budget = max(0, int(max_unlinks))
+        while unlinked < budget and self._pending_schema_unlinks:
+            path = self._pending_schema_unlinks.pop()
+            try:
+                path.unlink()
+                unlinked += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning("Failed to unlink stale-schema SSD block %s: %s", path, exc)
+        return unlinked
+
+    def invalidate_stale_block_hash_schema(self, expected_schema: str = _BLOCK_HASH_SCHEMA) -> int:
+        """Model-scoped lazy startup sweep for pre-v2 block-hash SSD entries.
+
+        Strictly scopes to ``self._expected_model_name`` so other models sharing
+        the SSD directory are untouched. Defers file unlinks into
+        ``_pending_schema_unlinks`` drained at ``_MAX_INLINE_UNLINKS_PER_SAVE = 32``
+        per save to avoid startup syscall storms.
+        """
+        if not self._expected_model_name:
+            return 0
+        if self._block_hash_schema_sweep_completed:
+            return 0
+
+        stale: list[tuple[bytes, Path | None]] = []
+        with self._index._lock:
+            for h, meta in self._index._index.items():
+                if not meta.model_name or meta.model_name != self._expected_model_name:
+                    continue
+                try:
+                    sig = json.loads(meta.cache_signature or "{}")
+                except (TypeError, ValueError):
+                    sig = {}
+                if not isinstance(sig, dict) or sig.get("block_hash_schema") != expected_schema:
+                    stale.append((h, getattr(meta, "file_path", None)))
+
+        for h, fpath in stale:
+            self.forget_block(h)
+            if fpath is not None:
+                self._pending_schema_unlinks.append(Path(fpath))
+
+        self._block_hash_schema_sweep_completed = True
+        self.drain_pending_schema_unlinks(_MAX_INLINE_UNLINKS_PER_SAVE)
+        if stale:
+            logger.info(
+                "Invalidated %d SSD index entries with stale block_hash_schema "
+                "(expected %r) for model %r (pending_unlinks=%d)",
+                len(stale),
+                expected_schema,
+                self._expected_model_name,
+                len(self._pending_schema_unlinks),
             )
         return len(stale)
 
@@ -5211,27 +6834,29 @@ class PagedSSDCacheManager(CacheManager):
         """
         evicted: list[tuple[Any, Any]] = []
 
-        while self._tracked_ssd_size() > target_size:
-            if max_count is not None and len(evicted) >= max_count:
-                break
+        # Canonical dual-lock order: _directory_index._lock -> _gdn_sidecar_index._lock
+        with self._directory_index._lock, self._gdn_sidecar_index._lock:
+            while self._tracked_ssd_size() > target_size:
+                if max_count is not None and len(evicted) >= max_count:
+                    break
 
-            blocks = self._directory_index.get_lru_entries(1)
-            sidecars = self._gdn_sidecar_index.get_lru_entries(1)
-            if not blocks and not sidecars:
-                break
+                blocks = self._directory_index.get_lru_entries(1)
+                sidecars = self._gdn_sidecar_index.get_lru_entries(1)
+                if not blocks and not sidecars:
+                    break
 
-            if sidecars and (
-                not blocks or sidecars[0].last_access < blocks[0].last_access
-            ):
-                source_index = self._gdn_sidecar_index
-                metadata = source_index.remove_key(sidecars[0].key)
-            else:
-                # Only the owner's view can serve the block again if its
-                # unlink fails, so restore through that view.
-                source_index = self._directory_index.view_of(blocks[0].block_hash)
-                metadata = source_index.remove(blocks[0].block_hash)
-            if metadata is not None:
-                evicted.append((source_index, metadata))
+                if sidecars and (
+                    not blocks or sidecars[0].last_access < blocks[0].last_access
+                ):
+                    source_index = self._gdn_sidecar_index
+                    metadata = source_index.remove_key(sidecars[0].key)
+                else:
+                    # Only the owner's view can serve the block again if its
+                    # unlink fails, so restore through that view.
+                    source_index = self._directory_index.view_of(blocks[0].block_hash)
+                    metadata = source_index.remove(blocks[0].block_hash)
+                if metadata is not None:
+                    evicted.append((source_index, metadata))
 
         return evicted
 
@@ -5271,11 +6896,17 @@ class PagedSSDCacheManager(CacheManager):
         if max_count is None and not unbounded:
             max_count = _MAX_INLINE_UNLINKS_PER_SAVE
 
-        if self._tracked_ssd_size() > target_size:
-            evicted = self._evict_tracked_until_size(
-                target_size,
-                max_count=max_count,
+        with self._directory_index._lock, self._gdn_sidecar_index._lock:
+            needs_evict = self._tracked_ssd_size() > target_size
+            evicted = (
+                self._evict_tracked_until_size(
+                    target_size,
+                    max_count=max_count,
+                )
+                if needs_evict
+                else []
             )
+        if evicted:
             # Inline unlinks on the calling thread. Eviction typically returns
             # a single entry per save because the tracked LRU walk stops as
             # soon as the shared SSD budget is back under target. Inline
@@ -5752,6 +7383,9 @@ class PagedSSDCacheManager(CacheManager):
             with self._pending_write_hashes_lock:
                 self._pending_write_buffers.clear()
                 self._pending_write_hashes.clear()
+
+        if self._v41_arena is not None:
+            self._v41_arena.close()
 
         logger.debug("PagedSSDCacheManager closed")
 

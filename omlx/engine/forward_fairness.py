@@ -7,6 +7,7 @@ shared hold deadline and decode-time debt between embedding batches.
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import mlx.core as mx
@@ -74,6 +75,20 @@ class ForwardFairnessGate:
             if delay <= 0.0:
                 break
             time.sleep(min(delay, 0.1))
+        return contended
+
+    async def async_wait_turn(self) -> bool:
+        """Async non-blocking fairness wait executed on the event loop.
+
+        Avoids stalling the single-worker MLX executor thread with time.sleep.
+        """
+        contended = False
+        while self.contended():
+            contended = True
+            delay = get_decode_activity().hold_until() - time.perf_counter()
+            if delay <= 0.0:
+                break
+            await asyncio.sleep(min(delay, 0.1))
         return contended
 
     def settle(self, forward_seconds: float, items: int, contended: bool) -> None:

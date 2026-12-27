@@ -468,6 +468,8 @@ class DFlashDrafter:
         ``committed[-1]`` is the newest committed token, which anchors the
         block. Writes ``state.drafts`` and clears the head-only logprob lists.
         """
+        if not jobs:
+            return
         rows = []
         for gen_batch, state, captured, committed, _prev_buf in jobs:
             row = self._row(state.uid)

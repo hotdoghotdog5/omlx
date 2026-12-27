@@ -6,6 +6,8 @@ import math
 import mlx.core as mx
 import pytest
 
+pytestmark = pytest.mark.gpu
+
 requires_metal = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Metal is required"
 )

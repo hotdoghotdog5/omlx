@@ -1,3 +1,17 @@
+## M5 Ultra DeepSeek-V4.1-Flash Metal 4.1 Fork (`m5-ultra-deepseek-v41`)
+
+This fork of [jundot/omlx](https://github.com/jundot/omlx) adds a native Apple Silicon Metal 4.1 inference backend for `DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp` on Apple M5 Ultra (512 GiB unified memory).
+
+What changed on top of upstream oMLX v0.8.5 (`318f6c65`):
+- **Native Metal 4.1 backend (`omlx/native/deepseek_v41_metal41/`)**: custom NAX MXFP4/MXFP8 kernels (`p1..p9`), 4-slot residency arena, paged KV/sparse-indexer state pool, and zero-spill shader verification (`MTL_SHADER_VALIDATION=1` bit-exact against `SV=0`).
+- **RAM-resident Engram (`ECF4`)**: keeps the 159.6 GiB `L1`/`L14` n-gram tables compressed in unified RAM instead of streaming from SSD.
+- **Exact lossless CED prefill**: skips redundant deep layers on non-tail prefix chunks while preserving bit-exact output (`0.000000` max abs diff verified against full 40-layer prefill).
+- **DSpark MTP speculative decoding + native `wo_b` LoRA**: runs up to `B=32` concurrent speculative decode with native fused LoRA projections.
+- **Model weights (original precision, zero requantization)**: [mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp](https://huggingface.co/mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp)
+- **Live benchmarks and raw JSON evidence**: [hotdoghotdog5.github.io/m5-ultra-deepseek-v41-benchmarks](https://hotdoghotdog5.github.io/m5-ultra-deepseek-v41-benchmarks/)
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">

@@ -207,6 +207,12 @@ def _mtp_load_settings(args: argparse.Namespace) -> SimpleNamespace | None:
     )
 
 
+def _host_has_native_m41_mtp(host: Any) -> bool:
+    from omlx.patches.deepseek_v41 import host_has_native_m41_mtp
+
+    return host_has_native_m41_mtp(host)
+
+
 def _arm_cluster_mtp(model: Any, group: Any, rank: int, mx: Any) -> Any:
     """Give the loaded rank its Lightning MTP decision channel, or none at all.
 
@@ -218,7 +224,7 @@ def _arm_cluster_mtp(model: Any, group: Any, rank: int, mx: Any) -> Any:
     host = getattr(model, "language_model", model)
     if rank == 0:
         ready = bool(getattr(host, "_omlx_mtp_decode_enabled", False)) and (
-            getattr(host, "mtp", None) is not None
+            getattr(host, "mtp", None) is not None or _host_has_native_m41_mtp(host)
         )
     else:
         ready = bool(getattr(host, "_omlx_mtp_verify_only", False))

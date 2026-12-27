@@ -4,7 +4,10 @@
 import copy
 import json
 import logging
+import queue
+import threading
 import uuid
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -611,39 +614,257 @@ def format_sse_event(event_type: str, data: Any) -> str:
 
 MAX_STORED_RESPONSES = 1000
 
+_RESPONSE_STORE_REG_LOCK = threading.Lock()
+_RESPONSE_STORE_BY_DIR: dict[Path, weakref.ReferenceType["ResponseStore"]] = {}
+
+
+def _register_response_store(state_dir: Path, store: "ResponseStore") -> None:
+    with _RESPONSE_STORE_REG_LOCK:
+        _RESPONSE_STORE_BY_DIR[state_dir] = weakref.ref(store)
+
+
+def _flush_pending_response_stores(state_dir: Path) -> None:
+    with _RESPONSE_STORE_REG_LOCK:
+        ref = _RESPONSE_STORE_BY_DIR.get(state_dir)
+    prev = ref() if ref is not None else None
+    if prev is not None:
+        prev.flush()
+
+
+def _freeze_record_value(value: Any) -> Any:
+    """Recursively freeze a JSON-compatible tree into immutable read-only views."""
+    from types import MappingProxyType
+
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_record_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_record_value(item) for item in value)
+    if isinstance(value, MappingProxyType):
+        return value
+    return value
+
+
+class _AsyncResponseDiskWriter:
+    """Single ordered background writer draining ResponseStore persistence off-loop."""
+
+    def __init__(self, state_dir: Path) -> None:
+        import atexit
+        import queue
+        import threading
+
+        self._state_dir = state_dir
+        self._queue: queue.SimpleQueue[tuple[str, str, bytes | None] | None] = (
+            queue.SimpleQueue()
+        )
+        self._closed = False
+        self._lock = threading.Lock()
+        self._pending_cond = threading.Condition(self._lock)
+        self._pending = 0
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"response-store-writer-{state_dir.name[:16]}",
+            daemon=True,
+        )
+        self._thread.start()
+        atexit.register(self.flush)
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                break
+            op, response_id, payload = item
+            try:
+                path = self._state_dir / f"{response_id}.json"
+                if op == "put" and payload is not None:
+                    tmp_path = path.with_suffix(".tmp")
+                    tmp_path.write_bytes(payload)
+                    tmp_path.replace(path)
+                elif op == "delete":
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Async ResponseStore %s failed for %s: %s", op, response_id, exc
+                )
+            finally:
+                with self._pending_cond:
+                    self._pending -= 1
+                    if self._pending <= 0:
+                        self._pending = 0
+                        self._pending_cond.notify_all()
+
+    def enqueue_put(self, response_id: str, payload: bytes) -> None:
+        with self._pending_cond:
+            if self._closed:
+                return
+            self._pending += 1
+        self._queue.put(("put", response_id, payload))
+
+    def enqueue_delete(self, response_id: str) -> None:
+        with self._pending_cond:
+            if self._closed:
+                return
+            self._pending += 1
+        self._queue.put(("delete", response_id, None))
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        import time
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._pending_cond:
+            while self._pending > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._pending_cond.wait(timeout=remaining)
+            return True
+
+    def close(self, timeout: float = 5.0) -> None:
+        self.flush(timeout=timeout)
+        with self._pending_cond:
+            if self._closed:
+                return
+            self._closed = True
+        self._queue.put(None)
+        self._thread.join(timeout=timeout)
+
+
+_STATE_DIR_WRITERS: dict[Path, _AsyncResponseDiskWriter] = {}
+_STATE_DIR_WRITERS_LOCK = None
+
+
+def _get_or_create_writer(state_dir: Path) -> _AsyncResponseDiskWriter:
+    import threading
+
+    global _STATE_DIR_WRITERS_LOCK
+    if _STATE_DIR_WRITERS_LOCK is None:
+        _STATE_DIR_WRITERS_LOCK = threading.Lock()
+    with _STATE_DIR_WRITERS_LOCK:
+        writer = _STATE_DIR_WRITERS.get(state_dir)
+        if writer is None or writer._closed:
+            writer = _AsyncResponseDiskWriter(state_dir)
+            _STATE_DIR_WRITERS[state_dir] = writer
+        return writer
+
+
+def _encode_json_bytes(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _decode_json_bytes(payload: bytes) -> dict[str, Any]:
+    import pydantic_core
+
+    decoded: dict[str, Any] = pydantic_core.from_json(payload, allow_inf_nan=True)
+    return decoded
+
+
+class _StoredResponseEntry:
+    """Immutable stored record holding serialized UTF-8 JSON and frozen read-only view."""
+
+    __slots__ = (
+        "response_id",
+        "previous_response_id",
+        "created_at",
+        "json_bytes",
+        "frozen",
+    )
+
+    def __init__(
+        self,
+        response_id: str,
+        previous_response_id: Optional[str],
+        created_at: Any,
+        json_bytes: bytes,
+        frozen: Any,
+    ) -> None:
+        self.response_id = response_id
+        self.previous_response_id = previous_response_id
+        self.created_at = created_at
+        self.json_bytes = json_bytes
+        self.frozen = frozen
+
 
 class ResponseStore:
-    """Bounded persisted store for response state and public responses."""
+    """Bounded persisted store backed by immutable snapshots and an async FIFO writer."""
 
     def __init__(
         self,
         max_size: int = MAX_STORED_RESPONSES,
         state_dir: Optional[Union[str, Path]] = None,
     ):
-        self._store: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        import threading
+
+        self._lock = threading.Lock()
+        self._store: OrderedDict[str, _StoredResponseEntry] = OrderedDict()
         self._max_size = max_size
+        # UP7-P11 (RT2-D5-15): Off-loop Tier-2 QOS_CLASS_UTILITY disk persistence queue.
+        self._io_queue: Optional[Any] = None
+        self._io_thread: Optional[Any] = None
+        self._io_stop = None
         self._state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
+        self._writer: Optional[_AsyncResponseDiskWriter] = None
         if self._state_dir:
             self._state_dir.mkdir(parents=True, exist_ok=True)
+            self._writer = _get_or_create_writer(self._state_dir)
+            # Ensure prior store instance writes to this directory hit disk before reload.
+            self._writer.flush()
             self._load_persisted_records()
+
+    def _io_worker_loop(self) -> None:
+        try:
+            from ..utils.macos_qos import QosTier, apply_thread_qos_tier
+
+            apply_thread_qos_tier(QosTier.TIER2_PY_MAINTENANCE)
+        except Exception as exc:
+            logger.debug("response-store-writer QoS setup skipped: %s", exc)
+        if self._io_queue is None:
+            return
+        while True:
+            try:
+                op = self._io_queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._io_stop is not None and self._io_stop.is_set():
+                    break
+                continue
+            if op is None:
+                self._io_queue.task_done()
+                break
+            kind, payload = op
+            try:
+                if kind == "put":
+                    self._write_record_sync(payload)
+                elif kind == "del":
+                    self._delete_record_sync(payload)
+            finally:
+                self._io_queue.task_done()
+
+    def flush(self) -> None:
+        if self._io_queue is not None:
+            self._io_queue.join()
+
+    def close(self) -> None:
+        if self._io_stop is not None:
+            self._io_stop.set()
+        if self._io_queue is not None:
+            self._io_queue.put(None)
+        if self._io_thread is not None and self._io_thread.is_alive():
+            self._io_thread.join(timeout=3.0)
 
     @property
     def state_dir(self) -> Optional[Path]:
         """Resolved directory used for persisted response state."""
         return self._state_dir
 
-    def _record_path(self, response_id: str) -> Optional[Path]:
-        if self._state_dir is None:
-            return None
-        return self._state_dir / f"{response_id}.json"
-
-    def _normalize_record(
+    def _normalize_to_entry(
         self,
         response_id: str,
         response_data: Dict[str, Any],
-    ) -> Dict[str, Any]:
+    ) -> _StoredResponseEntry:
+        # Round-trip once through JSON bytes to guarantee immutability and JSON-safety
+        # without copy.deepcopy object-graph overhead.
         if "public_response" in response_data:
-            record = copy.deepcopy(response_data)
+            raw_bytes = _encode_json_bytes(response_data)
+            record = _decode_json_bytes(raw_bytes)
             record.setdefault("response_id", response_id)
             record.setdefault(
                 "created_at", record.get("public_response", {}).get("created_at", 0)
@@ -659,80 +880,102 @@ class ResponseStore:
                     record.get("public_response", {}).get("output", [])
                 ),
             )
-            return record
+        else:
+            public_response = _decode_json_bytes(_encode_json_bytes(response_data))
+            public_response.setdefault("id", response_id)
+            record = {
+                "response_id": response_id,
+                "previous_response_id": public_response.get("previous_response_id"),
+                "input_messages": [],
+                "output_messages": normalize_response_output_to_messages(
+                    public_response.get("output", [])
+                ),
+                "public_response": public_response,
+                "created_at": public_response.get("created_at", 0),
+            }
+        final_bytes = _encode_json_bytes(record)
+        return _StoredResponseEntry(
+            response_id=response_id,
+            previous_response_id=record.get("previous_response_id"),
+            created_at=record.get("created_at", 0),
+            json_bytes=final_bytes,
+            frozen=_freeze_record_value(record),
+        )
 
-        public_response = copy.deepcopy(response_data)
-        public_response.setdefault("id", response_id)
-        return {
-            "response_id": response_id,
-            "previous_response_id": public_response.get("previous_response_id"),
-            "input_messages": [],
-            "output_messages": normalize_response_output_to_messages(
-                public_response.get("output", [])
-            ),
-            "public_response": public_response,
-            "created_at": public_response.get("created_at", 0),
-        }
-
-    def _persist_record(self, record: Dict[str, Any]) -> None:
-        path = self._record_path(record["response_id"])
-        if path is None:
-            return
-        tmp_path = path.with_suffix(".tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(record, f, ensure_ascii=False)
-        tmp_path.replace(path)
-
-    def _remove_persisted_record(self, response_id: str) -> None:
-        path = self._record_path(response_id)
-        if path is None or not path.exists():
-            return
-        path.unlink()
-
-    def _evict_oldest(self) -> None:
+    def _evict_oldest_locked(self) -> list[str]:
+        evicted: list[str] = []
         while len(self._store) > self._max_size:
-            response_id, _record = self._store.popitem(last=False)
-            self._remove_persisted_record(response_id)
+            response_id, _entry = self._store.popitem(last=False)
+            evicted.append(response_id)
+        return evicted
 
     def _load_persisted_records(self) -> None:
-        assert self._state_dir is not None
-        loaded: List[Dict[str, Any]] = []
+        if self._state_dir is None:
+            return
+        loaded: list[_StoredResponseEntry] = []
         for path in sorted(self._state_dir.glob("*.json")):
             try:
-                with path.open("r", encoding="utf-8") as f:
-                    raw = json.load(f)
+                raw_bytes = path.read_bytes()
+                raw = _decode_json_bytes(raw_bytes)
                 response_id = raw.get("response_id") or raw.get(
                     "public_response", {}
                 ).get("id")
                 if not response_id:
                     raise ValueError("missing response_id")
-                loaded.append(self._normalize_record(response_id, raw))
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                loaded.append(self._normalize_to_entry(response_id, raw))
+            except (OSError, ValueError) as exc:
                 logger.warning("Skipping corrupt response state file %s: %s", path, exc)
 
-        loaded.sort(
-            key=lambda record: (record.get("created_at", 0), record["response_id"])
-        )
-        for record in loaded:
-            self._store[record["response_id"]] = record
-        self._evict_oldest()
+        loaded.sort(key=lambda entry: (entry.created_at, entry.response_id))
+        with self._lock:
+            for entry in loaded:
+                self._store[entry.response_id] = entry
+            evicted = self._evict_oldest_locked()
+        if self._writer is not None:
+            for resp_id in evicted:
+                self._writer.enqueue_delete(resp_id)
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait for queued async disk writes to complete."""
+        if self._writer is None:
+            return True
+        return self._writer.flush(timeout=timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Flush queued async disk writes."""
+        self.flush(timeout=timeout)
 
     def put(self, response_id: str, response_data: Dict[str, Any]) -> None:
-        """Store response state, evicting oldest records if needed."""
-        record = self._normalize_record(response_id, response_data)
-        if response_id in self._store:
+        """Store immutable response snapshot and persist asynchronously in FIFO order."""
+        entry = self._normalize_to_entry(response_id, response_data)
+        with self._lock:
+            if response_id in self._store:
+                self._store.move_to_end(response_id)
+            self._store[response_id] = entry
+            evicted = self._evict_oldest_locked()
+        if self._writer is not None:
+            self._writer.enqueue_put(response_id, entry.json_bytes)
+            for evicted_id in evicted:
+                self._writer.enqueue_delete(evicted_id)
+
+    def get_immutable_record(self, response_id: str) -> Optional[Any]:
+        """Return the zero-copy frozen read-only MappingProxyType view of a stored record."""
+        with self._lock:
+            entry = self._store.get(response_id)
+            if entry is None:
+                return None
             self._store.move_to_end(response_id)
-        self._store[response_id] = record
-        self._persist_record(record)
-        self._evict_oldest()
+            return entry.frozen
 
     def get_record(self, response_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve a stored response-state record."""
-        data = self._store.get(response_id)
-        if data is not None:
+        """Retrieve a detached mutable copy decoded from immutable snapshot bytes."""
+        with self._lock:
+            entry = self._store.get(response_id)
+            if entry is None:
+                return None
             self._store.move_to_end(response_id)
-            return copy.deepcopy(data)
-        return None
+            payload = entry.json_bytes
+        return _decode_json_bytes(payload)
 
     def get(self, response_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve the public response object for a stored record."""
@@ -743,44 +986,50 @@ class ResponseStore:
 
     def resolve_chain_messages(self, response_id: str) -> List[Dict[str, Any]]:
         """Resolve the full previous_response_id chain into message history."""
-        if response_id not in self._store:
-            raise ResponseStateNotFoundError(f"Response state not found: {response_id}")
-
-        chain: List[Dict[str, Any]] = []
+        chain_bytes: list[bytes] = []
         seen: set[str] = set()
-        current_id: Optional[str] = response_id
-        while current_id:
-            if current_id in seen:
-                raise ResponseStateCorruptError(
-                    f"Cycle detected in previous_response_id chain at {current_id}"
+        with self._lock:
+            if response_id not in self._store:
+                raise ResponseStateNotFoundError(
+                    f"Response state not found: {response_id}"
                 )
-            seen.add(current_id)
-            record = self._store.get(current_id)
-            if record is None:
-                raise ResponseStateCorruptError(
-                    f"Missing ancestor response state: {current_id}"
-                )
-            self._store.move_to_end(current_id)
-            chain.append(record)
-            current_id = record.get("previous_response_id")
+            current_id: Optional[str] = response_id
+            while current_id:
+                if current_id in seen:
+                    raise ResponseStateCorruptError(
+                        f"Cycle detected in previous_response_id chain at {current_id}"
+                    )
+                seen.add(current_id)
+                entry = self._store.get(current_id)
+                if entry is None:
+                    raise ResponseStateCorruptError(
+                        f"Missing ancestor response state: {current_id}"
+                    )
+                self._store.move_to_end(current_id)
+                chain_bytes.append(entry.json_bytes)
+                current_id = entry.previous_response_id
 
-        chain.reverse()
+        chain_bytes.reverse()
         messages: List[Dict[str, Any]] = []
-        for record in chain:
-            messages.extend(copy.deepcopy(record.get("input_messages", [])))
-            messages.extend(copy.deepcopy(record.get("output_messages", [])))
+        for payload in chain_bytes:
+            record = _decode_json_bytes(payload)
+            messages.extend(record.get("input_messages", []))
+            messages.extend(record.get("output_messages", []))
         return _consolidate_system_messages(messages)
 
     def delete(self, response_id: str) -> bool:
         """Delete a stored response. Returns True if found."""
-        if response_id not in self._store:
-            return False
-        del self._store[response_id]
-        self._remove_persisted_record(response_id)
+        with self._lock:
+            if response_id not in self._store:
+                return False
+            del self._store[response_id]
+        if self._writer is not None:
+            self._writer.enqueue_delete(response_id)
         return True
 
     def __len__(self) -> int:
-        return len(self._store)
+        with self._lock:
+            return len(self._store)
 
 
 # =============================================================================

@@ -53,17 +53,62 @@ def checkpoint_signature(model_path):
     )
 
 
-def deepseek_v41_residency_estimate(model_path):
+def deepseek_v41_residency_estimate(
+    model_path,
+    *,
+    native_metal41: bool = False,
+    preserve_mtp: bool = True,
+):
     path = Path(model_path).expanduser().resolve()
-    return _estimate(str(path), checkpoint_signature(path))
+    return _estimate(
+        str(path),
+        checkpoint_signature(path),
+        bool(native_metal41),
+        bool(preserve_mtp),
+    )
+
+
+# Canonical ECF4_BitPack Engram sizing (v41_integrated_model_exec.mm:725, ecf4_engram_pack.h:51):
+# Each physical Engram FP8_E4M3 table row has `engram_head_dim == 256` elements
+# (+ 8 UE8M0 scale bytes = 264 B/row raw) and packs to 221.19 B/row (22119 / 100 B/row),
+# giving 158.212 GiB across 768,022,850 rows (7 x 22.60 GiB/set), or ~162.17 GiB
+# with the 1.025 slab alignment/metadata margin.
+_CANONICAL_ENGRAM_ROW_DIM = 256
+_ECF4_CENTIBYTES_PER_CANONICAL_ROW = 22119
+_ECF4_SLAB_OVERHEAD_MARGIN = 1.025
+
+
+def _ecf4_engram_centibytes(wt_entry: dict) -> int:
+    """Estimate packed ECF4_BitPack Engram footprint in centibytes (0.01 B) for one table.
+
+    Validates ``wt_shape[1]`` against the canonical 256-dim FP8 row layout
+    (``v41_integrated_model_exec.mm:725``, ``ecf4_engram_pack.h:51``). For any
+    other row dimension ``D``, scales proportionally as ``(22119 * D) // 256``.
+    Handles U32-packed FP8 tensors (4 FP8 elements per u32 word) if encountered.
+    Returns 0 when shape metadata is missing/incomplete so callers fall back cleanly.
+    """
+    wt_shape = wt_entry.get("shape") or []
+    if len(wt_shape) < 2:
+        return 0
+    rows = int(wt_shape[0])
+    raw_dim = int(wt_shape[1])
+    if rows <= 0 or raw_dim <= 0:
+        return 0
+    wt_dtype = str(wt_entry.get("dtype") or "")
+    eff_dim = raw_dim * 4 if wt_dtype == "U32" else raw_dim
+    if eff_dim == _CANONICAL_ENGRAM_ROW_DIM:
+        row_cb = _ECF4_CENTIBYTES_PER_CANONICAL_ROW
+    else:
+        row_cb = (_ECF4_CENTIBYTES_PER_CANONICAL_ROW * eff_dim) // _CANONICAL_ENGRAM_ROW_DIM
+    return rows * row_cb
 
 
 @lru_cache(maxsize=128)
-def _estimate(model_path, signature):
+def _estimate(model_path, signature, native_metal41=False, preserve_mtp=True):
     path = Path(model_path)
     config = json.loads((path / "config.json").read_text())
     spec = config.get("omlx_deepseek_v41")
-    if spec is not None and spec.get("version") != 1:
+    if spec is not None and spec.get("version") not in (1, 2):
         return EngramResidencyEstimate(False, 0, 0, 0)
     mapping = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
@@ -84,6 +129,9 @@ def _estimate(model_path, signature):
         return end - start
 
     base, engram = 0, 0
+    moe_scale_bytes = 0
+    head_embed_bytes = 0
+    engram_ecf4_centibytes = 0
     if spec is not None:
         tables = spec.get("engram_tables", {})
         if not tables:
@@ -94,12 +142,29 @@ def _estimate(model_path, signature):
             for key in ("weight_key", "scale_key", "bias_key")
             if table.get(key)
         }
-        base = sum(
-            tensor_bytes(filename, key)
-            for key, filename in mapping.items()
-            if key not in engram_keys
-        )
+        for key, filename in mapping.items():
+            if key in engram_keys:
+                continue
+            is_mtp_key = key.startswith("language_model.mtp.") or key.startswith("mtp.")
+            if not preserve_mtp and is_mtp_key:
+                continue
+            sz = tensor_bytes(filename, key)
+            base += sz
+            if native_metal41 and not is_mtp_key:
+                if ".experts." in key and key.endswith(".scales"):
+                    moe_scale_bytes += sz
+                elif key in (
+                    "language_model.lm_head.weight",
+                    "language_model.model.embed_tokens.weight",
+                    "language_model.head.weight",
+                    "language_model.embed.weight",
+                    "head.weight",
+                    "embed.weight",
+                ):
+                    head_embed_bytes += sz
         for table in tables.values():
+            wt_entry = entry(table["weight_file"], table["weight_key"])
+            engram_ecf4_centibytes += _ecf4_engram_centibytes(wt_entry)
             engram += tensor_bytes(table["weight_file"], table["weight_key"])
             if table.get("scale_key"):
                 engram += tensor_bytes(
@@ -113,33 +178,60 @@ def _estimate(model_path, signature):
         if config.get("model_type") != "deepseek_v41":
             return EngramResidencyEstimate(False, 0, 0, 0)
         for key, filename in mapping.items():
-            if key.startswith("mtp."):
+            is_mtp_key = key.startswith("mtp.") or key.startswith("language_model.mtp.")
+            if not preserve_mtp and is_mtp_key:
                 continue
             size = tensor_bytes(filename, key)
             if ".engram.embed." in key:
                 engram += size
+                if key.endswith(".weight"):
+                    engram_ecf4_centibytes += _ecf4_engram_centibytes(
+                        entry(filename, key)
+                    )
                 continue
             weight_key = (
                 key.removesuffix(".scale") + ".weight"
                 if key.endswith(".scale")
                 else key
             )
-            dense = weight_key.endswith("wo_a.weight") or weight_key in (
-                "head.weight",
-                "embed.weight",
-            )
+            # v3/v4 Pillar 4: wo_a stays native 2D [32,32] MXFP8 (no duplicate BF16 wo_a!).
+            # Only head.weight and embed.weight expand to BF16 (or SplitZip-12b).
+            dense = weight_key in ("head.weight", "embed.weight")
             weight = entry(mapping[weight_key], weight_key)
             if weight["dtype"].startswith("F8_E4M3"):
                 if key.endswith(".scale"):
-                    # MLX MXFP8 uses one scale per row and 32 channels.
-                    size = (
-                        0
-                        if dense
-                        else weight["shape"][0] * entry(filename, key)["shape"][1]
-                    )
+                    # Keep native 2D [ceil(N/32), ceil(K/32)] UE8M0 scale footprint (ZERO 32x bloat!).
+                    size = 0 if dense else size
                 elif dense:
                     size *= 2
             base += size
+            if native_metal41 and not is_mtp_key:
+                if ".experts." in key and (key.endswith(".scale") or key.endswith(".scales")):
+                    moe_scale_bytes += size
+                elif dense and not key.endswith(".scale"):
+                    head_embed_bytes += size
+
+    if native_metal41 and engram > 0:
+        # Native Metal 4.1 packed residency (v3/v4, v41_integrated_model_exec.mm:725):
+        #   - C4 MoE 4-bit inline scales save 50% of 8-bit backbone MoE scale bytes (~7.91 GiB)
+        #   - SplitZip-12b head + embed save 25% of BF16 weight bytes (~0.61 GiB)
+        #   - ECF4_BitPack Engram packs 256-dim FP8 rows to 221.19 B/row
+        #     (+2.5% slab overhead margin = ~162.17 GiB across 768M rows)
+        base_native = max(0, base - (moe_scale_bytes // 2) - (head_embed_bytes // 4))
+        if engram_ecf4_centibytes > 0:
+            engram_ecf4 = int(
+                ((engram_ecf4_centibytes + 99) // 100) * _ECF4_SLAB_OVERHEAD_MARGIN
+            )
+        else:
+            engram_ecf4 = int(engram * 0.858)
+        # Include ~2% for StatePool/KV/scratch overhead (~3.5 GiB).
+        return EngramResidencyEstimate(
+            True,
+            int((base_native + engram_ecf4) * 1.02),
+            int(base_native * 1.02) + 32 * 1024 * 1024,
+            engram_ecf4,
+        )
+
     return EngramResidencyEstimate(
         engram > 0,
         int((base + engram) * 1.05),

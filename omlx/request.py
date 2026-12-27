@@ -9,6 +9,7 @@ request management system, simplified for MLX backend.
 
 import enum
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -195,6 +196,9 @@ class Request:
 
     # Set after tokenization
     prompt_token_ids: Optional[List[int]] = None
+    # UP7-P1: Immutable read-only np.uint32 view (0 <= tid < 2^31) paired cleanly
+    # until UP7-P6 HashVersion=2 migrates legacy paged_cache.py hashing.
+    prompt_token_ids_u32: Optional[Any] = None
     num_prompt_tokens: int = 0
 
     # Generation state
@@ -343,6 +347,19 @@ class Request:
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
+
+    # UP7-P9: Mandatory tenant scope for --affinity-scope=tenant_only (fail-closed UUID!).
+    tenant_id: str | None = None
+
+    def ensure_tenant_id(self, *, affinity_scope: str = "tenant_only") -> str:
+        """Return validated tenant_id, minting a fail-closed UUIDv4 if missing."""
+        tid = (self.tenant_id or "").strip()
+        if not tid:
+            tid = f"anon-{uuid.uuid4()}"
+            self.tenant_id = tid
+        if affinity_scope not in ("tenant_only", "global"):
+            raise ValueError(f"Unsupported affinity_scope: {affinity_scope!r}")
+        return tid
 
     @property
     def num_output_tokens(self) -> int:

@@ -1,0 +1,395 @@
+# 6-Gate Bare-Metal (NO Docker) GitLab CI Pipeline for oMLX DSP41 Fork
+# Triggers automatically on every Merge Request and pushes to MR branches.
+# Hardware mutex rule: mac-studio runner runs with concurrency = 1 AND Gate 2 wraps
+# GPU benchmarks in /Users/omlx/.cache/m5-ultra-gpu/run_exclusive.sh.
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "dsp41/v0.8.5-custom"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+stages:
+  - gate0_security_and_sast
+  - gate1_unit_and_compile
+  - gate1b_coverage_proof_gap
+  - gate2_mac_studio_bench_kld
+  - gate3_agent_proof_review
+  - gate4_mutation_proof_check
+  - gate5_fleet_plan
+  - gate5_distributed_fleet_proofs
+  - gate6_human_review_report
+
+variables:
+  GIT_STRATEGY: "fetch"
+  # Full history required so Gate 0 Gitleaks scans complete MR commit ranges.
+  GIT_DEPTH: "0"
+  GPU_MUTEX_SCRIPT: "/Users/omlx/.cache/m5-ultra-gpu/run_exclusive.sh"
+  # Mandatory human review approval before merge is enabled by default ("0").
+  CI_BYPASS_HUMAN_REVIEW: "0"
+
+# ---------------------------------------------------------------------------
+# Gate 0: Bare-Metal Gitleaks Secret Scan, Multi-Language SAST & Suppression Audit
+# ---------------------------------------------------------------------------
+gitleaks_secret_scan:
+  stage: gate0_security_and_sast
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - python3 ci/gate0_gitleaks.py --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" --head-sha HEAD --config ci/gitleaks.toml --out artifacts/gate0_gitleaks.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate0_gitleaks.json
+
+sast_cross_platform:
+  stage: gate0_security_and_sast
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:/usr/local/bin"
+    - python3 ci/gate0_sast.py --mode cross-platform --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --out artifacts/gate0_sast_cpu.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate0_sast_cpu.json
+
+sast_macos_native:
+  stage: gate0_security_and_sast
+  tags:
+    - bare-metal
+    - apple-silicon
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:/usr/local/bin"
+    - python3 ci/gate0_sast.py --mode macos-native --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --out artifacts/gate0_sast_macos.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate0_sast_macos.json
+
+# ---------------------------------------------------------------------------
+# Gate 1: Fast CPU unit tests, py_compile, C++20 -Werror, Metal 4.1 -Werror
+# ---------------------------------------------------------------------------
+unit_and_compile:
+  stage: gate1_unit_and_compile
+  needs:
+    - job: gitleaks_secret_scan
+      artifacts: true
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - python3 ci/gate1_unit_compile.py --skip-metal --require-pytest --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --cov-xml artifacts/coverage.xml --out artifacts/gate1_unit_compile.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate1_unit_compile.json
+      - artifacts/coverage.xml
+
+gate1_apple_cpu_coverage:
+  stage: gate1_unit_and_compile
+  needs:
+    - job: gitleaks_secret_scan
+      artifacts: true
+  tags:
+    - macbook
+    - bare-metal
+    - apple-silicon
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - |
+      CI_VENV_PYTHON="${CI_VENV_PYTHON:-/Users/omlx/.gitlab-runner/ci-venv/bin/python}"
+      if [ ! -x "${CI_VENV_PYTHON}" ]; then
+        CI_VENV_PYTHON="$(command -v python3)"
+      fi
+      VENV_BIN="$(dirname "${CI_VENV_PYTHON}")"
+      export PATH="$PATH:${VENV_BIN}"
+      mkdir -p artifacts
+      "${CI_VENV_PYTHON}" -c '
+      import pathlib, subprocess, sys, tempfile
+      sys.path.insert(0, "ci")
+      import gate1b_coverage_proof_gap as g
+      tests = g.validate_apple_cpu_unit_tests(pathlib.Path("ci/apple_cpu_unit_tests.json"), pathlib.Path("."))
+      out_xml = pathlib.Path("artifacts/coverage_apple.xml")
+      if not tests:
+          out_xml.write_text("<?xml version=\"1.0\" ?><coverage version=\"1.0\"><sources/><packages/></coverage>\n", encoding="utf-8")
+          sys.exit(0)
+      with tempfile.TemporaryDirectory(prefix="omlx_apple_cov_") as td:
+          data_file = str(pathlib.Path(td) / ".coverage_apple")
+          run_cmd = [sys.argv[1], "-m", "coverage", "run", f"--data-file={data_file}", "--branch", "--source=omlx,scripts,ci,formal", "-m", "pytest", "-m", "not gpu", *tests]
+          rc = subprocess.call(run_cmd)
+          if rc != 0:
+              sys.exit(rc)
+          xml_cmd = [sys.argv[1], "-m", "coverage", "xml", f"--data-file={data_file}", "-o", str(out_xml)]
+          sys.exit(subprocess.call(xml_cmd))
+      ' "${CI_VENV_PYTHON}"
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/coverage_apple.xml
+
+gate1_metal41_objcxx_compile:
+  stage: gate1_unit_and_compile
+  needs:
+    - job: gitleaks_secret_scan
+      artifacts: true
+  tags:
+    - mac-studio
+    - bare-metal
+    - apple-silicon
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - OMLX_VENV_PYTHON="${OMLX_VENV_PYTHON:-/Users/omlx/dsp41-dspine/omlx-venv-085/bin/python}"
+    - python3 ci/gate1_unit_compile.py --skip-pytest --require-cpp20 --require-objcxx --require-metal --build-ext --ext-python "${OMLX_VENV_PYTHON}" --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" --out artifacts/gate1_metal41_objcxx.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate1_metal41_objcxx.json
+      - build/_v41_metal41_ext*.so
+      - build/o3b_spec_host/_o3b_spec_host*.so
+
+# ---------------------------------------------------------------------------
+# Gate 1b: Diff Coverage & Formal Proof Obligation Gap Check (fail-closed)
+# ---------------------------------------------------------------------------
+coverage_and_proof_gap:
+  stage: gate1b_coverage_proof_gap
+  needs:
+    - job: unit_and_compile
+      artifacts: true
+    - job: gate1_apple_cpu_coverage
+      artifacts: true
+    - job: gate1_metal41_objcxx_compile
+      artifacts: true
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - python3 ci/gate1b_coverage_proof_gap.py --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --head-sha "${CI_COMMIT_SHA:-HEAD}" --cov-xml artifacts/coverage.xml --apple-cov-xml artifacts/coverage_apple.xml --gate1-native-json artifacts/gate1_metal41_objcxx.json --out artifacts/gate1b_coverage_proof_gap.json --out-md artifacts/gate1b_coverage_proof_gap.md
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate1b_coverage_proof_gap.json
+      - artifacts/gate1b_coverage_proof_gap.md
+
+# ---------------------------------------------------------------------------
+# Gate 2: Mac Studio Exclusive Benchmark & Effectively-Lossless KLD Gate
+# ---------------------------------------------------------------------------
+mac_studio_bench_kld:
+  stage: gate2_mac_studio_bench_kld
+  needs:
+    - job: unit_and_compile
+      artifacts: true
+    - job: gate1_metal41_objcxx_compile
+      artifacts: true
+    - job: coverage_and_proof_gap
+      artifacts: true
+  tags:
+    - mac-studio
+    - bare-metal
+    - gpu-bench
+  script:
+    - |
+      mkdir -p artifacts
+      if [ -f ci/kld_attribution_ledger.json ]; then
+        cp ci/kld_attribution_ledger.json artifacts/kld_attribution_ledger.json
+      fi
+      # Optional parent-tip golden logits path for per-MR incremental KLD attribution.
+      export CI_GATE2_PARENT_GOLDEN_NPY="${CI_GATE2_PARENT_GOLDEN_NPY:-}"
+      if [ -n "${CI_GATE2_BENCH_CMD:-}" ]; then
+        python3 ci/gate2_bench_kld.py \
+          --thresholds ci/kld_thresholds.json \
+          --baseline ci/baseline_metrics.json \
+          --mutex-script "${GPU_MUTEX_SCRIPT}" \
+          --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" \
+          --head-sha "${CI_COMMIT_SHA:-HEAD}" \
+          --skip-if-omlx-unchanged \
+          --record-ledger artifacts/kld_attribution_ledger.json \
+          --bench-cmd "${CI_GATE2_BENCH_CMD}" \
+          --out artifacts/gate2_bench_kld.json
+      elif [ "${CI_PIPELINE_SOURCE:-}" = "web" ] && [ "${CI_ALLOW_GATE2_DRY_RUN:-}" = "1" ]; then
+        echo "[Gate 2] Explicit web self-test dry-run requested (CI_ALLOW_GATE2_DRY_RUN=1)."
+        python3 ci/gate2_bench_kld.py \
+          --thresholds ci/kld_thresholds.json \
+          --baseline ci/baseline_metrics.json \
+          --self-test
+        python3 ci/gate2_bench_kld.py \
+          --thresholds ci/kld_thresholds.json \
+          --baseline ci/baseline_metrics.json \
+          --dry-run \
+          --out artifacts/gate2_bench_kld.json
+      else
+        python3 ci/gate2_bench_kld.py \
+          --thresholds ci/kld_thresholds.json \
+          --baseline ci/baseline_metrics.json \
+          --mutex-script "${GPU_MUTEX_SCRIPT}" \
+          --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" \
+          --head-sha "${CI_COMMIT_SHA:-HEAD}" \
+          --skip-if-omlx-unchanged \
+          --record-ledger artifacts/kld_attribution_ledger.json \
+          --bench-cmd "" \
+          --out artifacts/gate2_bench_kld.json
+      fi
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate2_bench_kld.json
+      - artifacts/gate2_candidate_raw.json
+      - artifacts/kld_attribution_ledger.json
+
+# ---------------------------------------------------------------------------
+# Gate 3: Fresh Subagent Code, Test & Proof Adequacy Review
+# ---------------------------------------------------------------------------
+agent_proof_review:
+  stage: gate3_agent_proof_review
+  needs:
+    - job: unit_and_compile
+      artifacts: true
+  tags:
+    - macbook
+    - bare-metal
+    - apple-silicon
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:$HOME/.pi/agent/bin:/opt/homebrew/bin:/usr/local/bin"
+    - python3 ci/agent_mr_review.py --require-agent --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --out-json artifacts/gate3_review.json --out-md artifacts/gate3_review.md
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate3_review.json
+      - artifacts/gate3_review.md
+
+# ---------------------------------------------------------------------------
+# Gate 4: Anti-Cheat Bug-Reintroduction Mutation Verification
+# ---------------------------------------------------------------------------
+mutation_proof_check:
+  stage: gate4_mutation_proof_check
+  needs:
+    - job: unit_and_compile
+      artifacts: true
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - python3 ci/verify_proof_mutations.py --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --out artifacts/gate4_mutations.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate4_mutations.json
+
+mutation_proof_check_apple:
+  stage: gate4_mutation_proof_check
+  needs:
+    - job: unit_and_compile
+      artifacts: true
+  tags:
+    - macbook
+    - bare-metal
+    - apple-silicon
+  allow_failure: false
+  script:
+    - export PATH="$PATH:$HOME/.elan/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    - |
+      CI_VENV_PYTHON="${CI_VENV_PYTHON:-/Users/omlx/.gitlab-runner/ci-venv/bin/python}"
+      if [ ! -x "${CI_VENV_PYTHON}" ]; then
+        CI_VENV_PYTHON="$(command -v python3)"
+      fi
+      VENV_BIN="$(dirname "${CI_VENV_PYTHON}")"
+      export PATH="$PATH:${VENV_BIN}"
+      if [ -x "${VENV_BIN}/pytest" ]; then
+        export CI_PYTEST_BIN="${VENV_BIN}/pytest"
+      fi
+      "${CI_VENV_PYTHON}" ci/verify_proof_mutations.py --only-apple-cpu-manifest --base-sha "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}" --head-sha "${CI_COMMIT_SHA:-HEAD}" --out artifacts/gate4_mutations_apple.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - artifacts/gate4_mutations_apple.json
+
+# ---------------------------------------------------------------------------
+# Gate 5: Dynamic Fleet Plan + Parallel Distributed Proof Child Pipeline
+# ---------------------------------------------------------------------------
+generate_proof_pipeline:
+  stage: gate5_fleet_plan
+  needs:
+    - job: unit_and_compile
+      artifacts: true
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - python3 ci/run_distributed_proofs.py --out-yaml generated-proof-pipeline.yml --out-summary artifacts/gate5_fleet_plan.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - generated-proof-pipeline.yml
+      - artifacts/gate5_fleet_plan.json
+
+distributed_fleet_proofs:
+  stage: gate5_distributed_fleet_proofs
+  needs:
+    - job: generate_proof_pipeline
+      artifacts: true
+  trigger:
+    include:
+      - artifact: generated-proof-pipeline.yml
+        job: generate_proof_pipeline
+    strategy: depend
+
+# ---------------------------------------------------------------------------
+# Gate 6: Human-Review Merge Report (Artifact + MR API Note)
+# ---------------------------------------------------------------------------
+human_review_report:
+  stage: gate6_human_review_report
+  needs:
+    - job: gitleaks_secret_scan
+      artifacts: true
+    - job: sast_cross_platform
+      artifacts: true
+    - job: sast_macos_native
+      artifacts: true
+    - job: unit_and_compile
+      artifacts: true
+    - job: gate1_apple_cpu_coverage
+      artifacts: true
+    - job: gate1_metal41_objcxx_compile
+      artifacts: true
+    - job: coverage_and_proof_gap
+      artifacts: true
+    - job: mac_studio_bench_kld
+      artifacts: true
+    - job: agent_proof_review
+      artifacts: true
+    - job: mutation_proof_check
+      artifacts: true
+    - job: mutation_proof_check_apple
+      artifacts: true
+    - job: generate_proof_pipeline
+      artifacts: true
+    - job: distributed_fleet_proofs
+  tags:
+    - bare-metal
+    - proof-fleet
+  script:
+    - python3 ci/generate_merge_report.py --artifacts-dir artifacts --gate4-apple-json artifacts/gate4_mutations_apple.json --out ci_merge_report.md --post-mr-note --auto-merge-on-bypass
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - ci_merge_report.md
+      - ci_merge_report.json

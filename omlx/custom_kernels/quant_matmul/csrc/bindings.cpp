@@ -172,6 +172,9 @@ NB_MODULE(_ext, m) {
           "sequence_length",
           &omlx::quant_matmul::AneLinearModel::sequence_length)
       .def_prop_ro(
+          "ane_instance",
+          &omlx::quant_matmul::AneLinearModel::ane_instance)
+      .def_prop_ro(
           "weight_bytes",
           &omlx::quant_matmul::AneLinearModel::weight_bytes)
       .def(
@@ -242,10 +245,38 @@ NB_MODULE(_ext, m) {
       "weight"_a,
       "sequence_length"_a,
       nb::call_guard<nb::gil_scoped_release>());
-  m.def("ane_planar", &omlx::quant_matmul::ane_planar, "x"_a, "model"_a);
+  nb::class_<omlx::quant_matmul::AneMultiIOProgram>(m, "AneMultiIOProgram")
+      .def_prop_ro(
+          "ane_instance",
+          &omlx::quant_matmul::AneMultiIOProgram::ane_instance)
+      .def_prop_ro(
+          "input_count",
+          &omlx::quant_matmul::AneMultiIOProgram::input_count)
+      .def_prop_ro(
+          "output_count",
+          &omlx::quant_matmul::AneMultiIOProgram::output_count)
+      .def_prop_ro(
+          "weight_bytes",
+          &omlx::quant_matmul::AneMultiIOProgram::weight_bytes)
+      .def(
+          "has_error",
+          &omlx::quant_matmul::AneMultiIOProgram::has_error)
+      .def(
+          "evaluate",
+          &omlx::quant_matmul::AneMultiIOProgram::evaluate,
+          "inputs"_a,
+          nb::call_guard<nb::gil_scoped_release>());
+  m.def("ane_planar", &omlx::quant_matmul::ane_planar, "x"_a, "model"_a,
+        nb::call_guard<nb::gil_scoped_release>());
   m.def("ane_compile_program", &omlx::quant_matmul::ane_compile_program,
         "mil"_a, "weight_blob"_a, "input_dim"_a, "output_dim"_a,
-        "sequence_length"_a, nb::call_guard<nb::gil_scoped_release>());
+        "sequence_length"_a, "ane_instance"_a = 0,
+        nb::call_guard<nb::gil_scoped_release>());
+  m.def("ane_compile_multi_io_program",
+        &omlx::quant_matmul::ane_compile_multi_io_program,
+        "mil"_a, "weight_blob"_a, "input_shapes"_a, "output_shapes"_a,
+        "ane_instance"_a = 0,
+        nb::call_guard<nb::gil_scoped_release>());
   m.def(
       "ane_compile_swiglu_down",
       &omlx::quant_matmul::ane_compile_swiglu_down,
@@ -277,12 +308,13 @@ NB_MODULE(_ext, m) {
       "group_size"_a = 128,
       "profile_category"_a = 1,
       "stream"_a = nb::none());
+  // nb::arg(...) replaces "..."_a literals on bool defaults so cppcheck parses cleanly.
   m.def("ane_cpu_fp16_affine_qmm_t",
         &omlx::quant_matmul::ane_cpu_fp16_affine_qmm_t, "x"_a,
         "cpu_weight"_a, "gpu_weight"_a, "gpu_scales"_a, "gpu_biases"_a,
         "ane_model"_a, "bits"_a, "variant"_a = 8, "group_size"_a = 128,
         "profile_category"_a = 1, "cpu_threads"_a = 0,
-        "cpu_shared_resource"_a = false, "stream"_a = nb::none());
+        nb::arg("cpu_shared_resource") = false, "stream"_a = nb::none());
   m.def(
       "cpu_shared_resource_available",
       &omlx::quant_matmul::cpu_shared_resource_available);
@@ -298,7 +330,7 @@ NB_MODULE(_ext, m) {
       "variant"_a = 8,
       "group_size"_a = 128,
       "cpu_threads"_a = 0,
-      "cpu_shared_resource"_a = false,
+      nb::arg("cpu_shared_resource") = false,
       "stream"_a = nb::none());
   m.def(
       "ane_q4_affine_qmm_t",
@@ -341,14 +373,14 @@ NB_MODULE(_ext, m) {
         &omlx::quant_matmul::ane_cpu_fp16_swiglu_t, "x"_a,
         "cpu_weight"_a, "gpu_weight"_a, "gpu_scales"_a, "gpu_biases"_a,
         "ane_model"_a, "bits"_a, "variant"_a = 8, "group_size"_a = 128,
-        "cpu_threads"_a = 0, "cpu_shared_resource"_a = false,
+        "cpu_threads"_a = 0, nb::arg("cpu_shared_resource") = false,
         "up_weight"_a = nb::none(), "up_scales"_a = nb::none(),
       "up_biases"_a = nb::none(), "stream"_a = nb::none());
   m.def("ane_cpu_fp16_q4_swiglu_t",
         &omlx::quant_matmul::ane_cpu_fp16_q4_swiglu_t, "x"_a,
         "cpu_weight"_a, "gpu_weight"_a, "gpu_scales"_a, "gpu_biases"_a,
         "ane_model"_a, "variant"_a = 8, "group_size"_a = 128,
-        "cpu_threads"_a = 0, "cpu_shared_resource"_a = false,
+        "cpu_threads"_a = 0, nb::arg("cpu_shared_resource") = false,
         "up_weight"_a = nb::none(), "up_scales"_a = nb::none(),
       "up_biases"_a = nb::none(), "stream"_a = nb::none());
   m.def(
@@ -380,7 +412,7 @@ NB_MODULE(_ext, m) {
       "group_size"_a = 128,
       "profile_category"_a = 1,
       "cpu_threads"_a = 0,
-      "cpu_shared_resource"_a = false,
+      nb::arg("cpu_shared_resource") = false,
       "stream"_a = nb::none());
   m.def(
       "ane_dual_cpu_fp16_swiglu_t",
@@ -396,7 +428,7 @@ NB_MODULE(_ext, m) {
       "variant"_a = 8,
       "group_size"_a = 128,
       "cpu_threads"_a = 0,
-      "cpu_shared_resource"_a = false,
+      nb::arg("cpu_shared_resource") = false,
       "up_weight"_a = nb::none(), "up_scales"_a = nb::none(),
       "up_biases"_a = nb::none(), "stream"_a = nb::none());
   m.def(
@@ -441,7 +473,7 @@ NB_MODULE(_ext, m) {
       "variant"_a = 8,
       "group_size"_a = 128,
       "cpu_threads"_a = 0,
-      "cpu_shared_resource"_a = false,
+      nb::arg("cpu_shared_resource") = false,
       "up_weight"_a = nb::none(), "up_scales"_a = nb::none(),
       "up_biases"_a = nb::none(), "stream"_a = nb::none());
   m.def(
@@ -491,7 +523,7 @@ NB_MODULE(_ext, m) {
       "variant"_a = 8,
       "group_size"_a = 128,
       "cpu_threads"_a = 0,
-      "cpu_shared_resource"_a = false,
+      nb::arg("cpu_shared_resource") = false,
       "stream"_a = nb::none());
   m.def(
       "affine_q2_qmm_t",
@@ -501,7 +533,7 @@ NB_MODULE(_ext, m) {
       "scales"_a,
       "biases"_a,
       "variant"_a = 8,
-      "use_nax"_a = false,
+      nb::arg("use_nax") = false,
       "nax_variant"_a = 0,
       "group_size"_a = 64,
       "stream"_a = nb::none());
@@ -513,7 +545,7 @@ NB_MODULE(_ext, m) {
       "scales"_a,
       "biases"_a,
       "variant"_a = 8,
-      "use_nax"_a = false,
+      nb::arg("use_nax") = false,
       "nax_variant"_a = 0,
       "group_size"_a = 64,
       "stream"_a = nb::none());
@@ -525,7 +557,7 @@ NB_MODULE(_ext, m) {
       "scales"_a,
       "biases"_a,
       "variant"_a = 8,
-      "use_nax"_a = false,
+      nb::arg("use_nax") = false,
       "nax_variant"_a = 0,
       "group_size"_a = 64,
       "stream"_a = nb::none());
@@ -537,7 +569,7 @@ NB_MODULE(_ext, m) {
       "scales"_a,
       "biases"_a,
       "variant"_a = 8,
-      "use_nax"_a = false,
+      nb::arg("use_nax") = false,
       "nax_variant"_a = 0,
       "group_size"_a = 64,
       "stream"_a = nb::none());
@@ -549,7 +581,7 @@ NB_MODULE(_ext, m) {
       "scales"_a,
       "biases"_a,
       "variant"_a = 8,
-      "use_nax"_a = false,
+      nb::arg("use_nax") = false,
       "nax_variant"_a = 0,
       "group_size"_a = 64,
       "stream"_a = nb::none());
@@ -574,7 +606,7 @@ NB_MODULE(_ext, m) {
       "bits"_a,
       "act_mode"_a = 0,
       "variant"_a = 800,
-      "packed"_a = false,
+      nb::arg("packed") = false,
       "stream"_a = nb::none());
   m.def(
       "oq_a8_decode_weights",

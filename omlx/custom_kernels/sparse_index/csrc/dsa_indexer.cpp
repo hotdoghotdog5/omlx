@@ -33,7 +33,7 @@ struct DSATopKParams {
 };
 
 bool row_contiguous(const array& arr) {
-  return arr.flags().row_contiguous && arr.strides(-1) == 1 &&
+  return (arr.ndim() == 0 || (arr.flags().row_contiguous && arr.strides(-1) == 1)) &&
       arr.offset() == 0;
 }
 
@@ -109,12 +109,12 @@ class DSAIndexerScoresPrimitive : public Primitive {
     if (q.dtype() != float16 && q.dtype() != bfloat16) {
       return true;
     }
-    if (!row_contiguous(q) || !row_contiguous(k) ||
-        !row_contiguous(weights)) {
-      return true;
-    }
     if (q.ndim() != 4 || k.ndim() != 4 ||
         (weights.ndim() != 3 && weights.ndim() != 4)) {
+      return true;
+    }
+    if (!row_contiguous(q) || !row_contiguous(k) ||
+        !row_contiguous(weights)) {
       return true;
     }
     const bool weights_lh = weights.ndim() == 3;
@@ -304,10 +304,10 @@ class QSAIndexerScoresPrimitive : public Primitive {
     if (q.dtype() != float16 && q.dtype() != bfloat16) {
       return true;
     }
-    if (!row_contiguous(q) || !row_contiguous(k)) {
+    if (q.ndim() != 4 || k.ndim() != 4) {
       return true;
     }
-    if (q.ndim() != 4 || k.ndim() != 4) {
+    if (!row_contiguous(q) || !row_contiguous(k)) {
       return true;
     }
     // This is intentionally the production Qwen4-Exp geometry only. A stale
@@ -449,11 +449,11 @@ class MMADSAIndexerScoresPrimitive : public Primitive {
         weights.dtype() != bfloat16) {
       return true;
     }
-    if (!row_contiguous(q) || !row_contiguous(k) ||
-        !row_contiguous(weights)) {
+    if (q.ndim() != 4 || k.ndim() != 4 || weights.ndim() != 3) {
       return true;
     }
-    if (q.ndim() != 4 || k.ndim() != 4 || weights.ndim() != 3) {
+    if (!row_contiguous(q) || !row_contiguous(k) ||
+        !row_contiguous(weights)) {
       return true;
     }
     if (q.shape(1) != 64 || k.shape(1) != 1) {
@@ -568,10 +568,10 @@ class DSATopKIndicesPrimitive : public Primitive {
     if (scores.dtype() != float16 && scores.dtype() != bfloat16) {
       return true;
     }
-    if (!row_contiguous(scores)) {
+    if (scores.ndim() != 4 || scores.shape(1) != 1) {
       return true;
     }
-    if (scores.ndim() != 4 || scores.shape(1) != 1) {
+    if (!row_contiguous(scores)) {
       return true;
     }
     if (topk != 512 && topk != 2048) {
@@ -985,10 +985,10 @@ class DSADecodeScoresPrimitive : public Primitive {
     if (q.dtype() != float16 && q.dtype() != bfloat16) {
       return true;
     }
-    if (!row_contiguous(q) || !row_contiguous(w)) {
+    if (q.ndim() != 4 || k.ndim() != 4 || w.ndim() != 2) {
       return true;
     }
-    if (q.ndim() != 4 || k.ndim() != 4 || w.ndim() != 2) {
+    if (!row_contiguous(q) || !row_contiguous(w)) {
       return true;
     }
     // q [B,32,1,128] contiguous; k [B,1,S,128] with contiguous rows only

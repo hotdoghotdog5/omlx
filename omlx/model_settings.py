@@ -303,6 +303,26 @@ def ced_prefill_on(settings: Any) -> bool:
     return _setting(settings, "deepseek_v41_ced_prefill_enabled") is not False
 
 
+def _env_opt_in_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def opt_in_moe_k5_unnorm_on(settings: Any) -> bool:
+    """Track B (TB-1) opt-in k=5 unnormalized MoE routing (strictly OFF by default)."""
+    if bool(_setting(settings, "deepseek_v41_opt_in_moe_k5_unnorm")):
+        return True
+    return _env_opt_in_flag("OMLX_OPT_IN_MOE_K5_UNNORM")
+
+
+def opt_in_moe_k5_specdec_on(settings: Any) -> bool:
+    """Track B (TB-1) secondary opt-in for SpecDec R>=2 verify (requires master opt-in)."""
+    if not opt_in_moe_k5_unnorm_on(settings):
+        return False
+    if bool(_setting(settings, "deepseek_v41_opt_in_moe_k5_specdec")):
+        return True
+    return _env_opt_in_flag("OMLX_OPT_IN_MOE_K5_SPECDEC")
+
+
 PROFILES_VERSION = 2
 TEMPLATES_VERSION = 2
 
@@ -507,6 +527,9 @@ class ModelSettings:
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
+    # PREFERENCES_LOCKED_v13 / O3B-P6: RAM ECF4 is the default serving mode for
+    # DeepSeek-V4.1 (highest lossless token decode); explicit True still honors
+    # disk-streamed Engram SSD offload when requested.
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
@@ -514,6 +537,11 @@ class ModelSettings:
     # projection already produced by the midpoint CSA2 layer.
     # None (never saved) means on; only a saved False turns it off.
     deepseek_v41_ced_prefill_enabled: Optional[bool] = None
+    # Track B (TB-1) strictly opt-in bounded-KLD unnormalized k=5 MoE routing.
+    # Strictly OFF by default (0.000000% Track A drift). Default Track B scope
+    # is R=1 decode only; SpecDec R>=2 stacking requires secondary opt-in below.
+    deepseek_v41_opt_in_moe_k5_unnorm: bool = False
+    deepseek_v41_opt_in_moe_k5_specdec: bool = False
     # Prefill Accelerator: the paired Mac (cluster node id) that runs the
     # first layers of each prompt chunk, and how many (None picks them from
     # measured speed). Applied without reloading the model.

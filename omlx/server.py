@@ -55,7 +55,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -97,6 +97,16 @@ from .api.anthropic_utils import (
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.decisions import (
+    READOUT_TEMPLATE_KWARGS,
+    DecisionsRequestError,
+    decide,
+    decisions_request,
+    from_systemone,
+    systemone_answers,
+    to_systemone,
+)
+from .api.decisions_models import DecisionRequest
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -178,16 +188,7 @@ from .api.responses_utils import (
     normalize_response_output_to_messages,
     split_namespace_tool_name,
 )
-from .api.decisions import (
-    READOUT_TEMPLATE_KWARGS,
-    DecisionsRequestError,
-    decide,
-    decisions_request,
-    from_systemone,
-    systemone_answers,
-    to_systemone,
-)
-from .api.decisions_models import DecisionRequest
+from .api.strict_json_route import StrictUtf8JsonRoute
 from .api.systemone_models import SystemOneRequest
 from .api.thinking import (
     ThinkingParser,
@@ -197,8 +198,8 @@ from .api.thinking import (
 )
 from .api.tool_calling import (
     ToolCallExtraction,
-    ToolCallStreamSegment,
     ToolCallStreamFilter,
+    ToolCallStreamSegment,
     build_json_system_prompt,
     convert_tools_for_template,
     enrich_tool_params_for_gemma4,
@@ -209,23 +210,25 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    cache_reasoning_output,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
     extract_text_content,
     find_lone_surrogate,
     has_nonleading_system_message,
+    loads_json_strict,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
-    cache_reasoning_output,
+    remove_special_tokens_preserve_whitespace,
     uses_native_reasoning_content,
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
+from .engine.decision import DecisionEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
-from .engine.decision import DecisionEngine
+from .engine.vlm import MINIMAX_M3_MODEL_TYPES
 from .engine_pool import (
     CLAUDE_DESKTOP_TIER_FAMILY,
     EnginePool,
@@ -245,6 +248,8 @@ from .exceptions import (
     RequestAbortedError,
     SchedulerQueueFullError,
 )
+from .fast_sse import FastSseStreamResponse
+from .http_protocol import OmLxH11Protocol, disable_raw_chunked_write
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
@@ -259,6 +264,18 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .sse_egress import (
+    USING_NATIVE_SERVING_FSM,
+    DesignAEgressTextTracker,
+    PrebuiltSseChunkFormatter,
+    SseContentParityFilter,
+    create_native_serving_fsm_engine,
+    finalize_nonstream_chat_content,
+    format_choice_logprobs_json_native,
+    get_native_serving_fsm,
+    get_or_build_cached_flat_vocab,
+    normalize_stop_strings,
+)
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -819,6 +836,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# UP7-P1: Strict UTF-8 + GIL-free yyjson ingress route across all JSON endpoints
+# (rejects WTF-8, UTF-16/32, BOM, lone surrogates in dict keys/values, and
+# depth > 512 with canonical HTTP 400 + error.param before Pydantic runs).
+app.router.route_class = StrictUtf8JsonRoute
+
 # Include MCP routes
 from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
@@ -1330,6 +1352,8 @@ class DebugRequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Trace-level body inspection disables raw chunked fast-path framing.
+        disable_raw_chunked_write(scope)
         headers = {
             k.decode("latin-1").lower(): v.decode("latin-1")
             for k, v in scope.get("headers", [])
@@ -1701,7 +1725,29 @@ def _suggest_endpoint_for_engine(engine: object) -> str:
     return "Use the model's dedicated endpoint (see /v1/models)."
 
 
-def _reject_lone_surrogates(request: BaseModel) -> None:
+def _attach_prepared_prompt_fp(
+    engine: Any,
+    chat_kwargs: dict[str, Any],
+    *,
+    tools: list | None = None,
+    chat_template_kwargs: dict | None = None,
+    is_partial: bool | None = None,
+) -> None:
+    """Attach the strict text-only V4.1 fingerprint alongside `_prepared_prompt`."""
+    fp_fn = getattr(engine, "_prepared_prompt_fingerprint", None)
+    if callable(fp_fn):
+        chat_kwargs["_prepared_prompt_fp"] = fp_fn(
+            chat_template_kwargs, is_partial, tools, add_special_tokens=False
+        )
+
+
+def _reject_lone_surrogates(
+    request: BaseModel, http_request: Optional[FastAPIRequest] = None
+) -> None:
+    if http_request is not None and getattr(
+        getattr(http_request, "state", None), "strict_utf8_verified", False
+    ):
+        return
     # JSON allows lone surrogate escapes, but the tokenizer cannot encode them.
     field = find_lone_surrogate(request.model_dump(exclude_none=True))
     if field:
@@ -1773,6 +1819,22 @@ async def _raise_if_llm_lease_abort_requested(lease: _LLMEngineLease) -> None:
                 "context or after memory pressure drops."
             ),
         )
+
+
+def _parse_json_body_strict(raw_body: bytes | bytearray | memoryview | str) -> Any:
+    """Single-pass Rust `jiter` (`pydantic_core.from_json`) JSON parser & surrogate gate.
+
+    Routes `>= 64 KB` byte payloads through the shared `spawn` unlinked-fd `mmap`
+    tokenizer/ingress worker when active; otherwise parses in-process via Rust
+    `jiter`. Zero dependency on banned `orjson`.
+    """
+    if isinstance(raw_body, (bytes, bytearray, memoryview)) and len(raw_body) >= 65_536:
+        from .utils.shm_tokenizer_worker import get_any_shared_tokenizer_pool
+
+        pool = get_any_shared_tokenizer_pool()
+        if pool is not None:
+            return pool.parse_json_offload(raw_body)
+    return loads_json_strict(raw_body)
 
 
 async def _release_after_stream(
@@ -2481,17 +2543,54 @@ def get_rerank_max_length(
     return None
 
 
+def _filter_ingress_digests(
+    http_request: FastAPIRequest | None,
+    *,
+    allow_messages: bool,
+    allow_tools: bool,
+    allow_response_format: bool,
+) -> Any:
+    """Return a filtered copy of wire ingress_digests safe for TurnTrie reuse."""
+    raw_digests = getattr(getattr(http_request, "state", None), "ingress_digests", None)
+    if raw_digests is None:
+        return None
+    msg_chain = raw_digests.message_chain_digests if allow_messages else None
+    msg_raw = raw_digests.message_raw_xxh3 if allow_messages else None
+    has_tools = bool(allow_tools and raw_digests.has_tools)
+    tools_dig = raw_digests.tools_digest if has_tools else b""
+    has_rf = bool(allow_response_format and raw_digests.has_response_format)
+    rf_dig = raw_digests.response_format_digest if has_rf else b""
+    if msg_chain is None and not has_tools and not has_rf:
+        return None
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        message_chain_digests=msg_chain,
+        message_raw_xxh3=msg_raw,
+        tools_digest=tools_dig,
+        has_tools=has_tools,
+        response_format_digest=rf_dig,
+        has_response_format=has_rf,
+    )
+
+
 def _prepare_chat_prompt_for_request(
     engine: BaseEngine,
     messages: list,
     tools: list | None = None,
     chat_template_kwargs: dict | None = None,
     is_partial: bool | None = None,
+    ingress_digests: Any = None,
 ) -> tuple[int, tuple[str, list[int]] | None]:
     # Subclasses (e.g. distributed) have their own prompt handling.
     if type(engine) in (BatchedEngine, VLMBatchedEngine):
+        extra = (
+            {"ingress_digests": ingress_digests}
+            if ingress_digests is not None
+            else {}
+        )
         prepared = engine.prepare_chat_prompt(
-            messages, tools, chat_template_kwargs, is_partial
+            messages, tools, chat_template_kwargs, is_partial, **extra
         )
         return len(prepared[1]), prepared
     return (
@@ -3091,6 +3190,35 @@ async def _with_prompt_progress(
 _REQUEST_ID_HEADER = "X-oMLX-Request-ID"
 
 
+def _make_v41_aware_keepalive(
+    engine: BaseEngine,
+    request_id: str,
+    base_keepalive: str | Callable[[], str | None] | None,
+) -> Callable[[], str | None]:
+    """Option 3B v3 (O3B-P6 / B-H4): Non-mutating `: queued\\n\\n` SSE keepalive check while a
+    DeepSeek-V4.1 request is waiting in ReservationFCFS for KV capacity (never drains other
+    requests' keepalive timestamps!)."""
+    from .engine_core import SSE_QUEUED_KEEPALIVE_LINE
+
+    rid_str = str(request_id)
+
+    def _next_keepalive() -> str | None:
+        sched = getattr(getattr(engine, "_core", None), "scheduler", None)
+        if sched is None:
+            sched = getattr(engine, "scheduler", None)
+        if sched is not None:
+            queued_set = getattr(sched, "_v41_queued_for_kv", None)
+            if queued_set:
+                try:
+                    if rid_str in queued_set:
+                        return SSE_QUEUED_KEEPALIVE_LINE
+                except RuntimeError:
+                    pass
+        return base_keepalive() if callable(base_keepalive) else base_keepalive
+
+    return _next_keepalive
+
+
 async def _with_request_disconnect_abort(
     generator: AsyncIterator[str],
     http_request: FastAPIRequest,
@@ -3116,6 +3244,7 @@ async def _with_request_disconnect_abort(
             )
 
         token = signal.register(abort_disconnected_request)
+    http_request = None
 
     try:
         async for chunk in generator:
@@ -3148,9 +3277,21 @@ async def _with_sse_keepalive(
     where uvicorn's ASGI disconnect message is not delivered until after
     the generator yields.
     """
+    if http_request is not None:
+        # Release potentially multi-MB cached raw/parsed body buffers while keeping
+        # scope/receive alive for periodic is_disconnected() checks.
+        req_dict = getattr(http_request, "__dict__", None)
+        if isinstance(req_dict, dict):
+            if "_body" in req_dict:
+                req_dict["_body"] = b""
+            req_dict.pop("_json", None)
+
     ait = generator.__aiter__()
-    task = None
-    keepalive_elapsed = 0.0
+    loop = asyncio.get_running_loop()
+    tick_interval = (
+        min(disconnect_poll, interval) if http_request is not None else interval
+    )
+    tick_interval = max(tick_interval, 1e-3)
     next_disconnect_check = (
         time.monotonic() + disconnect_poll if http_request is not None else None
     )
@@ -3167,82 +3308,129 @@ async def _with_sse_keepalive(
             )
         return disconnected
 
-    # Send initial keepalive immediately so clients with short read
+    # Invariant 1: Send initial keepalive immediately so clients with short read
     # timeouts (e.g. openclaw ~15s) don't disconnect during prefill.
     if keepalive_chunk is not None:
         chunk = keepalive_chunk() if callable(keepalive_chunk) else keepalive_chunk
         if chunk is not None:
             yield chunk
 
+    # Pillar 8: Replace per-token asyncio.ensure_future(_safe_anext(ait)) +
+    # asyncio.wait({task}) churn with ONE persistent rendezvous producer task
+    # and ONE lightweight periodic timer handle. Preserves all 5 invariants:
+    # (1) immediate initial keepalive, (2) periodic is_disconnected() checks on
+    # fast AND stalled streams, (3) pre-TTFT & mid-stream slow-stall keepalive,
+    # (4) OpenAI SSE error JSON + [DONE], and (5) shielded anyio cleanup.
+    _SSE_ITEM = 0
+    _SSE_DONE = 1
+    _SSE_ERR = 2
+    _SSE_TICK = 3
+
+    queue: asyncio.Queue[tuple[int, Any]] = asyncio.Queue()
+    pull_next = asyncio.Event()
+    waiting = False
+    closed = False
+    tick_handle: asyncio.TimerHandle | None = None
+
+    async def _producer() -> None:
+        try:
+            while True:
+                await pull_next.wait()
+                pull_next.clear()
+                item = await ait.__anext__()
+                queue.put_nowait((_SSE_ITEM, item))
+        except StopAsyncIteration:
+            queue.put_nowait((_SSE_DONE, None))
+        except Exception as exc:
+            queue.put_nowait((_SSE_ERR, exc))
+
+    def _arm_tick() -> None:
+        nonlocal tick_handle
+        if closed:
+            return
+        tick_handle = loop.call_later(tick_interval, _on_tick)
+
+    def _on_tick() -> None:
+        nonlocal tick_handle
+        tick_handle = None
+        if closed:
+            return
+        if waiting:
+            queue.put_nowait((_SSE_TICK, None))
+        _arm_tick()
+
+    producer_task = asyncio.create_task(_producer())
+    _arm_tick()
+
     try:
         while True:
-            # A continuously-ready token stream never enters the timeout branch
-            # below. Probe on elapsed wall time as well so aborting a fast client
-            # still closes the upstream generator and its inference request.
-            if (
-                next_disconnect_check is not None
-                and time.monotonic() >= next_disconnect_check
-            ):
-                next_disconnect_check = time.monotonic() + disconnect_poll
+            # Invariant 2: Probe on elapsed wall time even on a fast token stream
+            # so aborting a fast client still closes the upstream generator.
+            now = time.monotonic()
+            if next_disconnect_check is not None and now >= next_disconnect_check:
+                next_disconnect_check = now + disconnect_poll
                 if await client_disconnected():
                     return
-            task = asyncio.ensure_future(_safe_anext(ait))
-            keepalive_elapsed = 0.0
-            while not task.done():
-                # Use shorter poll interval for disconnect detection,
-                # accumulate time for keepalive emission
-                wait_time = disconnect_poll if http_request else interval
-                done, _ = await asyncio.wait({task}, timeout=wait_time)
-                if done:
-                    break
-                # Check for client disconnect
-                if http_request is not None:
-                    next_disconnect_check = time.monotonic() + disconnect_poll
-                    if await client_disconnected():
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
+
+            last_keepalive_at = now
+            waiting = True
+            pull_next.set()
+
+            while True:
+                kind, payload = await queue.get()
+                if kind == _SSE_TICK:
+                    now = time.monotonic()
+                    if http_request is not None:
+                        next_disconnect_check = now + disconnect_poll
+                        if await client_disconnected():
+                            return
+                    # Invariant 3: Emit keepalive on pre-TTFT or mid-stream stalls.
+                    if now - last_keepalive_at >= interval:
+                        last_keepalive_at = now
+                        if keepalive_chunk is not None:
+                            chunk = (
+                                keepalive_chunk()
+                                if callable(keepalive_chunk)
+                                else keepalive_chunk
+                            )
+                            if chunk is not None:
+                                yield chunk
+                    continue
+
+                waiting = False
+                if kind == _SSE_ITEM:
+                    if payload is _KEEPALIVE_SENTINEL:
                         return
-                # Send keepalive at the configured interval
-                keepalive_elapsed += wait_time
-                if keepalive_elapsed >= interval:
-                    keepalive_elapsed = 0.0
-                    if keepalive_chunk is not None:
-                        chunk = (
-                            keepalive_chunk()
-                            if callable(keepalive_chunk)
-                            else keepalive_chunk
-                        )
-                        if chunk is not None:
-                            yield chunk
-            if task.done():
-                try:
-                    result = task.result()
-                except Exception as e:
-                    if isinstance(e, PrefillMemoryExceededError):
-                        logger.warning(f"SSE generator prefill rejected: {e}")
-                        error_data = _prefill_memory_openai_error_body(e)
-                    else:
-                        logger.error(f"SSE generator error: {e}")
-                        error_data = {
-                            "error": {"message": str(e), "type": "server_error"}
-                        }
-                    yield f"data: {json.dumps(error_data)}\n\n"
-                    yield "data: [DONE]\n\n"
+                    yield payload
+                    break
+                if kind == _SSE_DONE:
                     return
-                if result is _KEEPALIVE_SENTINEL:
-                    return
-                yield result
+                # Invariant 4: Exact OpenAI SSE error JSON + [DONE] framing.
+                e = payload
+                if isinstance(e, PrefillMemoryExceededError):
+                    logger.warning(f"SSE generator prefill rejected: {e}")
+                    error_data = _prefill_memory_openai_error_body(e)
+                else:
+                    logger.error(f"SSE generator error: {e}")
+                    error_data = {
+                        "error": {"message": str(e), "type": "server_error"}
+                    }
+                yield f"data: {json.dumps(error_data)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
     finally:
-        # Starlette's cancelled response scope would cancel this cleanup again
-        # and cut it short, e.g. closing an upstream connection.
+        # Invariant 5: Starlette's cancelled response scope would cancel this
+        # cleanup again and cut it short, e.g. closing an upstream connection.
+        closed = True
+        waiting = False
+        if tick_handle is not None:
+            tick_handle.cancel()
+            tick_handle = None
         with anyio.CancelScope(shield=True):
-            if task is not None and not task.done():
-                task.cancel()
+            if not producer_task.done():
+                producer_task.cancel()
                 try:
-                    await task
+                    await producer_task
                 except (asyncio.CancelledError, StopAsyncIteration):
                     pass
             if hasattr(ait, "aclose"):
@@ -4466,7 +4654,7 @@ async def create_systemone(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
-    _reject_lone_surrogates(request)
+    _reject_lone_surrogates(request, http_request)
 
     # Tokenize and preprocess images before the keepalive response starts, so
     # request errors keep their real status codes.
@@ -4582,7 +4770,7 @@ async def create_decisions(
             status_code=503,
             detail="Server is busy with oQ quantization. Please try again after quantization completes.",
         )
-    _reject_lone_surrogates(request)
+    _reject_lone_surrogates(request, http_request)
 
     # The lease keeps the model loaded until the response is sent.
     lease = _LLMEngineLease()
@@ -4647,7 +4835,14 @@ async def _chat_model_decisions(
         validate_context_window(num_prompt_tokens, request.model)
         if prepared is None:
             return chat_kwargs
-        return {**chat_kwargs, "_prepared_prompt": prepared}
+        out = {**chat_kwargs, "_prepared_prompt": prepared}
+        _attach_prepared_prompt_fp(
+            engine,
+            out,
+            chat_template_kwargs=READOUT_TEMPLATE_KWARGS,
+            is_partial=True,
+        )
+        return out
 
     async def _decide():
         await _raise_if_llm_lease_abort_requested(lease)
@@ -4712,7 +4907,7 @@ async def create_completion(
     _: bool = Depends(verify_inference_api_key),
 ):
     """Create a text completion."""
-    _reject_lone_surrogates(request)
+    _reject_lone_surrogates(request, http_request)
     unsupported = [
         name
         for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
@@ -4756,8 +4951,12 @@ async def create_completion(
         # the client is using on its side.
         upstream_request_id = http_request.headers.get("x-request-id")
         await _raise_if_llm_lease_abort_requested(lease)
-        for prompt in prompts:
-            await engine.preflight_completion(prompt, request_id=upstream_request_id)
+        for i, prompt in enumerate(prompts):
+            await engine.preflight_completion(
+                prompt,
+                request_id=upstream_request_id,
+                prompt_token_ids=prompt_token_ids_by_prompt[i],
+            )
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
 
@@ -4766,7 +4965,7 @@ async def create_completion(
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
                 keepalive = _completion_keepalive_chunk(response_id, request.model)
-            return StreamingResponse(
+            return FastSseStreamResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -4796,6 +4995,9 @@ async def create_completion(
                     "Cache-Control": "no-cache",
                     _REQUEST_ID_HEADER: inference_request_id,
                 },
+                engine=engine,
+                request_id=inference_request_id,
+                keepalive_chunk=keepalive,
             )
 
         # Non-streaming response with keepalive during prefill
@@ -4859,7 +5061,7 @@ async def create_completion(
             first_token_at = None
             for i, prompt in enumerate(prompts):
                 output = await engine.generate(
-                    prompt=prompt,
+                    prompt=prompt_token_ids_by_prompt[i],
                     max_tokens=max_tokens,
                     temperature=temperature,
                     top_p=top_p,
@@ -5163,7 +5365,7 @@ async def create_chat_completion(
     }
     ```
     """
-    _reject_lone_surrogates(request)
+    _reject_lone_surrogates(request, http_request)
     # Log incoming request summary at debug, message content at trace
     logger.debug(
         f"Chat completion request received: model={request.model}, "
@@ -5266,6 +5468,7 @@ async def create_chat_completion(
         # (json_object / json_schema) can be "unenforced"; a plain text format
         # never asked for enforcement, so it must not warn (#1241 review).
         response_format_warning = None
+        json_instruction_injected = False
         if (
             native_response_format is None
             and compiled_grammar is None
@@ -5275,11 +5478,13 @@ async def create_chat_completion(
             json_instruction = build_json_system_prompt(response_format)
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
+                json_instruction_injected = True
 
         tools_for_template = _resolve_template_tools(request, engine, resolved_model)
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
         await _ensure_tokenizer_for_system_probe(engine, messages)
+        messages_before_sys = messages
         messages = prepare_system_messages_for_template(
             messages,
             engine.tokenizer,
@@ -5287,6 +5492,39 @@ async def create_chat_completion(
             chat_template_kwargs=merged_ct_kwargs or None,
             is_partial=is_partial,
             unsupported_mid_system_policy=_unsupported_mid_system_policy(),
+        )
+        # Only reuse raw wire ingress digests when provably equal to prepared inputs.
+        _mcp_merged = bool(
+            _server_state.mcp_manager
+            and request.tool_choice != "none"
+            and mcp_tools_exposed()
+        )
+        _diffusion_blocks_tools = bool(
+            getattr(engine, "is_diffusion_model", False)
+            and not getattr(engine, "supports_tool_calling", False)
+        )
+        _gemma_tools_enriched = "gemma" in (resolved_model or "").lower()
+        safe_ingress_digests = _filter_ingress_digests(
+            http_request,
+            allow_messages=(
+                not json_instruction_injected
+                and max_tool_result_tokens is None
+                and not is_partial
+                and messages is messages_before_sys
+                and not tools_for_template
+            ),
+            allow_tools=(
+                bool(tools_for_template)
+                and request.tool_choice != "none"
+                and not _diffusion_blocks_tools
+                and not _mcp_merged
+                and not _gemma_tools_enriched
+            ),
+            allow_response_format=(
+                bool(response_format)
+                and not json_instruction_injected
+                and structured_outputs is None
+            ),
         )
         # Validate context window before sending to model
         try:
@@ -5297,6 +5535,7 @@ async def create_chat_completion(
                 tools_for_template,
                 chat_template_kwargs=merged_ct_kwargs or None,
                 is_partial=is_partial,
+                ingress_digests=safe_ingress_digests,
             )
         except Exception as e:
             if _is_chat_template_error(e):
@@ -5366,9 +5605,6 @@ async def create_chat_completion(
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
-
         # Add compiled grammar for logit-level structured output.
         # When a reasoning_parser is configured, the structural tag includes
         # a thinking phase — auto-set a thinking_budget so the model exits
@@ -5395,6 +5631,15 @@ async def create_chat_completion(
 
         # Forward partial-mode decision to the engine explicitly
         chat_kwargs["is_partial"] = is_partial
+        if prepared_prompt is not None:
+            chat_kwargs["_prepared_prompt"] = prepared_prompt
+            _attach_prepared_prompt_fp(
+                engine,
+                chat_kwargs,
+                tools=chat_kwargs.get("tools"),
+                chat_template_kwargs=chat_kwargs.get("chat_template_kwargs"),
+                is_partial=chat_kwargs.get("is_partial"),
+            )
         chat_kwargs["preserve_reasoning"] = cache_reasoning_output(
             ms, native_reasoning=native_reasoning, chat_template_kwargs=merged_ct_kwargs
         )
@@ -5409,8 +5654,9 @@ async def create_chat_completion(
 
         if request.stop:
             chat_kwargs["stop"] = request.stop
-            # Reasoning comes back separately, so stop strings skip it (#3943).
-            chat_kwargs["stop_skips_reasoning"] = True
+            # Reasoning comes back separately by default, so stop strings skip it (#3943),
+            # while honoring an explicit caller stop_skips_reasoning / stop_mode override.
+            chat_kwargs.setdefault("stop_skips_reasoning", True)
 
         # Pre-flight prefill memory guard. Must run BEFORE either branch wraps
         # the response in a StreamingResponse — starlette emits
@@ -5433,10 +5679,16 @@ async def create_chat_completion(
         if request.stream:
             # Pre-mint the completion id so the keepalive frame (emitted before the
             # generator starts) can share it. See _chat_keepalive_chunk.
+            from .engine_core import wants_chunk_tokens_header
+
             response_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_chat")
             if keepalive == _KEEPALIVE_CHAT_CHUNK:
                 keepalive = _chat_keepalive_chunk(response_id, request.model)
+            v41_keepalive = _make_v41_aware_keepalive(
+                engine, inference_request_id, keepalive
+            )
+            include_chunk_tokens = wants_chunk_tokens_header(http_request.headers)
             sse_headers = {
                 "X-Accel-Buffering": "no",
                 "Cache-Control": "no-cache",
@@ -5446,7 +5698,7 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
-            return StreamingResponse(
+            return FastSseStreamResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -5457,10 +5709,11 @@ async def create_chat_completion(
                                 model_load_duration=model_load_duration,
                                 resolved_model=resolved_model,
                                 response_id=response_id,
+                                include_chunk_tokens=include_chunk_tokens,
                                 **chat_kwargs,
                             ),
                             http_request=http_request,
-                            keepalive_chunk=keepalive,
+                            keepalive_chunk=v41_keepalive,
                         ),
                         http_request,
                         engine,
@@ -5470,6 +5723,9 @@ async def create_chat_completion(
                 ),
                 media_type="text/event-stream",
                 headers=sse_headers,
+                engine=engine,
+                request_id=inference_request_id,
+                keepalive_chunk=v41_keepalive,
             )
 
         # Non-streaming response with keepalive during prefill
@@ -5522,6 +5778,11 @@ async def create_chat_completion(
             )
 
             # Separate thinking from content
+            raw_text_unstripped = (
+                remove_special_tokens_preserve_whitespace(output.text)
+                if output.text
+                else ""
+            )
             raw_text = clean_special_tokens(output.text) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
@@ -5582,10 +5843,10 @@ async def create_chat_completion(
                 for tc in tool_calls:
                     if tc.function and tc.function.arguments:
                         try:
-                            args = json.loads(tc.function.arguments)
+                            args = _parse_json_body_strict(tc.function.arguments)
                             args = restore_gemma4_param_names(args)
                             tc.function.arguments = json.dumps(args, ensure_ascii=False)
-                        except (json.JSONDecodeError, AttributeError):
+                        except (ValueError, TypeError, AttributeError):
                             pass
 
             # A length stop can cut a later call, so it wins over tool_calls.
@@ -5604,7 +5865,12 @@ async def create_chat_completion(
                 choices=[
                     ChatCompletionChoice(
                         message=AssistantMessage(
-                            content=cleaned_text.strip() if cleaned_text else None,
+                            content=finalize_nonstream_chat_content(
+                                cleaned_text,
+                                raw_text=raw_text_unstripped,
+                                has_tool_calls=bool(tool_calls),
+                                had_thinking=bool(thinking_content),
+                            ),
                             reasoning_content=(
                                 cleaned_thinking if cleaned_thinking else None
                             ),
@@ -5806,7 +6072,7 @@ def _build_format_element(structured_outputs=None, response_format=None):
         if structured_outputs.json_schema is not None:
             schema = structured_outputs.json_schema
             if isinstance(schema, str):
-                schema = _json.loads(schema)
+                schema = _parse_json_body_strict(schema)
             return {"type": "json_schema", "json_schema": schema}
         if structured_outputs.grammar is not None:
             return {"type": "grammar", "grammar": structured_outputs.grammar}
@@ -6285,7 +6551,7 @@ async def stream_completion(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
     outputs = engine.stream_generate(
-        prompt=prompt,
+        prompt=prompt_token_ids if prompt_token_ids is not None else prompt,
         max_tokens=max_tokens,
         temperature=temperature,
         top_p=top_p,
@@ -6345,6 +6611,8 @@ async def stream_completion(
         yield f"data: {json.dumps(error_data)}\n\n"
         yield "data: [DONE]\n\n"
         return
+    finally:
+        await _aclose_async_iterator(outputs)
 
     # Record metrics
     if last_output and last_output.finished:
@@ -6705,7 +6973,7 @@ def _tool_call_semantic_key(tool_call: object) -> tuple[str, str] | None:
     if not isinstance(name, str) or not name or not isinstance(arguments, str):
         return None
     try:
-        parsed = json.loads(arguments)
+        parsed = _parse_json_body_strict(arguments)
     except (TypeError, ValueError):
         return None
     if not isinstance(parsed, dict):
@@ -6769,6 +7037,7 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
+    include_chunk_tokens: bool = False,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -6783,6 +7052,7 @@ async def stream_chat_completion(
     last_output = None
     accumulated_text = ""
     accumulated_reasoning = ""
+    prev_completion_tokens = 0
     has_tools = bool(kwargs.get("tools"))
     start_in_thinking = False
     try:
@@ -6809,6 +7079,13 @@ async def stream_chat_completion(
     # Token logprobs ride on the next emitted delta; the finish chunk takes
     # whatever is left.
     pending_logprobs: list = []
+    _native_fsm_mod = get_native_serving_fsm() if USING_NATIVE_SERVING_FSM else None
+    _native_tok_src = getattr(engine, "model_path", None) or getattr(engine, "tokenizer", None)
+    _native_vocab = (
+        get_or_build_cached_flat_vocab(_native_tok_src)
+        if (_native_fsm_mod is not None and _native_tok_src is not None)
+        else None
+    )
 
     def take_logprobs() -> Optional[ChoiceLogprobs]:
         if not pending_logprobs:
@@ -6817,14 +7094,128 @@ async def stream_chat_completion(
         pending_logprobs.clear()
         return choice_logprobs
 
+    # UP7-P1: Extract small scalar/config fields from request up front so we
+    # can drop request/messages/_prepared_prompt refs once streaming starts.
+    req_model = request.model
+    req_stop = getattr(request, "stop", None)
+    req_return_progress = bool(request.return_progress)
+    req_logprobs = bool(request.logprobs)
+    req_response_format = request.response_format
+    req_max_tokens = request.max_tokens
+    req_include_usage = bool(
+        request.stream_options and request.stream_options.include_usage
+    )
+
+    def take_logprobs_json() -> Optional[str]:
+        if not pending_logprobs or _native_vocab is None:
+            return None
+        serialized = format_choice_logprobs_json_native(pending_logprobs, _native_vocab)
+        if serialized is None:
+            return None
+        pending_logprobs.clear()
+        return serialized
+
     # Reuse the id pre-minted by the caller (so the keepalive frame can share
     # it); otherwise mint one for direct/non-streaming callers.
     response_id = response_id or f"chatcmpl-{uuid.uuid4().hex[:8]}"
 
+    # Option 3B v3 (O3B-P7 / S2-H3 / B-L1 / B-M2): Pre-built JSON SSE template formatter with
+    # strictly opt-in `X-OMLX-Chunk-Tokens: 1` gating + Design A egress stop/UTF-8 tracker!
+    sse_formatter = PrebuiltSseChunkFormatter(
+        response_id=response_id,
+        model=req_model,
+        include_chunk_tokens=bool(include_chunk_tokens),
+    )
+
+    def _format_pydantic_chunk(chunk: ChatCompletionChunk) -> str:
+        """B-M2: Propagate and reset pending_chunk_tokens uniformly across ALL emitted chunks."""
+        if sse_formatter.include_chunk_tokens:
+            payload = chunk.model_dump(exclude_none=True)
+            ct = int(sse_formatter._pending_chunk_tokens)
+            sse_formatter._pending_chunk_tokens = 0
+            sse_formatter._total_emitted_chunk_tokens += ct
+            payload["x_omlx_tokens"] = ct
+            return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+
+    stop_list = normalize_stop_strings(req_stop)
+    stop_skips_reasoning = bool(kwargs.get("stop_skips_reasoning", True))
+    # Unified UP7-P2 stop_mode: 0=kSkipLeadingThink, 1=kRawBeforeThink (no has_tools split-brain).
+    use_raw_egress = bool(stop_list and not stop_skips_reasoning)
+    egress_tracker = DesignAEgressTextTracker(
+        stop_strings=stop_list,
+        record_token_ids=False,
+    )
+    reasoning_utf8_tracker = DesignAEgressTextTracker(record_token_ids=False)
+    parity_filter = SseContentParityFilter(hold_tool_separator_newlines=has_tools)
+    egress_stopped = False
+
+    # UP7-P2 live native C++20 ServingFsmEngine wiring (used on token-ID streams
+    # when _omlx_serving_fsm is built and a cached ByteLevel FlatVocabTable exists).
+    # S-0069 #1: Exclude Harmony / non-<think> reasoning parsers since the native
+    # FSM only models <think>...</think> channels.
+    _reasoning_parser_name = (
+        kwargs.get("reasoning_parser")
+        or getattr(engine, "reasoning_parser", None)
+        or ("harmony" if getattr(engine, "model_type", None) == "gpt_oss" else None)
+    )
+    _is_harmony_or_non_v41_parser = bool(
+        getattr(engine, "model_type", None) == "gpt_oss"
+        or (
+            isinstance(_reasoning_parser_name, str)
+            and _reasoning_parser_name.strip().lower()
+            in ("harmony", "inkling2", "minimax_m3")
+        )
+        or (
+            getattr(getattr(engine, "tokenizer", None), "think_start", None)
+            not in (None, "<think>")
+        )
+    )
+    _native_fsm_eligible = bool(
+        _native_fsm_mod is not None
+        and _native_vocab is not None
+        and not has_tools
+        and not request.logprobs
+        and not _is_harmony_or_non_v41_parser
+    )
+    _native_fsm_pair = (
+        create_native_serving_fsm_engine(_native_tok_src, max_slots=1)
+        if _native_fsm_eligible
+        else None
+    )
+    _native_fsm_eng = _native_fsm_pair[0] if _native_fsm_pair is not None else None
+    _native_fsm_active = False
+    _native_fsm_decided = False
+    if _native_fsm_eng is not None and _native_fsm_mod is not None:
+        _ncfg = _native_fsm_mod.SlotConfig()
+        _ncfg.protocol = _native_fsm_mod.PROTO_OPENAI_CHAT
+        _ncfg.stop_mode = (
+            _native_fsm_mod.STOP_MODE_RAW_BEFORE_THINK
+            if use_raw_egress
+            else _native_fsm_mod.STOP_MODE_SKIP_LEADING_THINK
+        )
+        _ncfg.trim_opening_space = True
+        _ncfg.include_chunk_tokens = bool(include_chunk_tokens)
+        _ncfg.start_in_thinking = bool(start_in_thinking)
+        _ncfg.leading_only = bool(leading_only)
+        _ncfg.has_tools = False
+        _ncfg.use_dsml = True
+        _ncfg.chunked_http = False
+        _ncfg.record_token_ids = False
+        _native_fsm_eng.init_slot(
+            0,
+            response_id,
+            request.model,
+            int(time.time()),
+            _ncfg,
+            list(stop_list or ()),
+            False,
+        )
+
     # First chunk with role
     first_chunk = ChatCompletionChunk(
         id=response_id,
-        model=request.model,
+        model=req_model,
         choices=[
             ChatCompletionChunkChoice(
                 delta=ChatCompletionChunkDelta(role="assistant"),
@@ -6869,10 +7260,13 @@ async def stream_chat_completion(
         else:
             stream_content = False
     progress_request_id = None
-    if request.return_progress:
+    if req_return_progress:
         # The engine keys the prefill tracker by this id.
         progress_request_id = kwargs.setdefault("_request_id", str(uuid.uuid4()))
     engine_stream = engine.stream_chat(messages=messages, **kwargs)
+    # UP7-P1: Drop large request / messages / _prepared_prompt references once engine stream is constructed.
+    del request, messages
+    kwargs.pop("_prepared_prompt", None)
     if progress_request_id is not None:
         engine_stream = _with_prompt_progress(engine_stream, progress_request_id)
     try:
@@ -6880,7 +7274,7 @@ async def stream_chat_completion(
             if isinstance(output, _PromptProgress):
                 progress_chunk = ChatCompletionChunk(
                     id=response_id,
-                    model=request.model,
+                    model=req_model,
                     choices=[
                         ChatCompletionChunkChoice(
                             delta=ChatCompletionChunkDelta(
@@ -6903,7 +7297,11 @@ async def stream_chat_completion(
                     # exact API-observation time. Never substitute end-of-turn.
                     first_token_time = time.perf_counter()
             last_output = output
-            if request.logprobs and output.logprobs:
+            cur_comp_toks = int(getattr(output, "completion_tokens", 0) or 0)
+            if cur_comp_toks > prev_completion_tokens:
+                sse_formatter.add_pending_tokens(cur_comp_toks - prev_completion_tokens)
+                prev_completion_tokens = cur_comp_toks
+            if req_logprobs and output.logprobs:
                 pending_logprobs.extend(output.logprobs)
             if output.tool_calls:
                 # A structured producer is authoritative. Correct engines keep
@@ -6911,11 +7309,48 @@ async def stream_chat_completion(
                 # same-output raw envelope from racing its structured result.
                 stream_completed_qwen_tools = False
                 stream_tool_sequence_safe = False
-            if output.new_text:
-                accumulated_text += output.new_text
+            step_new_text = output.new_text or ""
+            step_cum_text = output.text or None
+            new_ids = getattr(output, "new_token_ids", None)
+            tok_id = int(new_ids[-1]) if new_ids else int(cur_comp_toks)
+            if step_new_text:
+                accumulated_text += step_new_text
+            if not _native_fsm_decided and _native_fsm_eng is not None:
+                if new_ids:
+                    _native_fsm_active = True
+                    _native_fsm_decided = True
+                elif step_new_text:
+                    _native_fsm_decided = True
+            if _native_fsm_active and _native_fsm_eng is not None:
+                if new_ids:
+                    wire_parts = []
+                    for _nid in new_ids:
+                        _chunk_b = _native_fsm_eng.process_token(0, int(_nid))
+                        if _chunk_b:
+                            wire_parts.append(_chunk_b.decode("utf-8"))
+                    if wire_parts:
+                        mark_visible_delta()
+                        for _wp in wire_parts:
+                            yield _wp
+                    if _native_fsm_eng.slot_stopped(0):
+                        egress_stopped = True
+                        break
+                    continue
+                elif step_new_text:
+                    # S-0042 #2: Never silently drop non-empty step_new_text when
+                    # new_ids is empty; fall through to the Python egress path.
+                    pass
+                else:
+                    continue
+            if use_raw_egress and (step_new_text or egress_tracker.has_pending_utf8):
+                step_new_text, egress_stopped = egress_tracker.advance_delta(
+                    tok_id, step_new_text, cumulative_text=step_cum_text
+                )
 
-            if stream_content and output.new_text:
-                thinking_delta, content_delta = thinking_parser.feed(output.new_text)
+            if stream_content and (
+                step_new_text or (not use_raw_egress and egress_tracker.has_pending_utf8)
+            ):
+                thinking_delta, content_delta = thinking_parser.feed(step_new_text)
 
                 # Emit reasoning_content delta
                 if thinking_delta:
@@ -6925,32 +7360,62 @@ async def stream_chat_completion(
                         # content-channel calls take precedence, so they cannot
                         # be streamed safely before the turn finishes.
                         thinking_filter.take_completed_envelopes()
-                    chunk = ChatCompletionChunk(
-                        id=response_id,
-                        model=request.model,
-                        choices=[
-                            ChatCompletionChunkChoice(
-                                delta=ChatCompletionChunkDelta(
-                                    reasoning_content=thinking_delta
-                                ),
-                                finish_reason=None,
-                            )
-                        ],
-                    )
+                    if thinking_delta:
+                        thinking_delta, _ = reasoning_utf8_tracker.advance_delta(
+                            tok_id, thinking_delta
+                        )
                     if thinking_delta:
                         accumulated_reasoning += thinking_delta
-                        chunk.choices[0].logprobs = take_logprobs()
-                        event = (
-                            f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                        )
+                        lp_r_json = take_logprobs_json()
+                        if lp_r_json is not None:
+                            event = sse_formatter.format_delta_with_logprobs_json(
+                                reasoning_content=thinking_delta,
+                                logprobs_json=lp_r_json,
+                            )
+                        else:
+                            lp_r = take_logprobs()
+                            if lp_r is None:
+                                event = sse_formatter.format_delta(
+                                    reasoning_content=thinking_delta
+                                )
+                            else:
+                                chunk = ChatCompletionChunk(
+                                    id=response_id,
+                                    model=req_model,
+                                    choices=[
+                                        ChatCompletionChunkChoice(
+                                            delta=ChatCompletionChunkDelta(
+                                                reasoning_content=thinking_delta
+                                            ),
+                                            logprobs=lp_r,
+                                            finish_reason=None,
+                                        )
+                                    ],
+                                )
+                                event = _format_pydantic_chunk(chunk)
                         mark_visible_delta()
                         yield event
 
+                if getattr(thinking_parser, "_close_seen", False):
+                    parity_filter.on_thinking_closed()
+                    if not getattr(thinking_parser, "_in_thinking", False):
+                        flushed_r_close = reasoning_utf8_tracker.flush()
+                        if flushed_r_close:
+                            accumulated_reasoning += flushed_r_close
+                            mark_visible_delta()
+                            yield sse_formatter.format_delta(
+                                reasoning_content=flushed_r_close
+                            )
+
+                content_delta = parity_filter.trim_post_think(content_delta)
+
                 # Emit content delta — filter out tool-call markup when
                 # tools are present so clients see clean streamed text.
-                if content_delta:
+                if content_delta or (
+                    not use_raw_egress and egress_tracker.has_pending_utf8
+                ):
                     ordered_segments: list[ToolCallStreamSegment] = []
-                    if tool_filter:
+                    if tool_filter and content_delta:
                         content_delta = tool_filter.feed(content_delta)
                         if stream_completed_qwen_tools:
                             ordered_segments = tool_filter.take_ordered_segments()
@@ -6974,32 +7439,73 @@ async def stream_chat_completion(
                         else:
                             tool_filter.take_ordered_segments()
                             tool_filter.take_completed_envelopes()
-                    if not ordered_segments and content_delta:
+                    if not ordered_segments and (
+                        content_delta
+                        or (not use_raw_egress and egress_tracker.has_pending_utf8)
+                    ):
                         ordered_segments = [
                             ToolCallStreamSegment("content", content_delta)
                         ]
 
                     for segment in ordered_segments:
                         if segment.kind == "content":
-                            chunk = ChatCompletionChunk(
-                                id=response_id,
-                                model=request.model,
-                                choices=[
-                                    ChatCompletionChunkChoice(
-                                        delta=ChatCompletionChunkDelta(
-                                            content=segment.text
-                                        ),
-                                        logprobs=take_logprobs(),
-                                        finish_reason=None,
+                            emit_text = segment.text
+                            if not use_raw_egress:
+                                cum_for_content = (
+                                    step_cum_text
+                                    if (
+                                        not has_tools
+                                        and not accumulated_reasoning
+                                        and not getattr(
+                                            thinking_parser, "_close_seen", False
+                                        )
+                                        and not getattr(
+                                            thinking_parser, "_in_thinking", False
+                                        )
+                                        and not getattr(thinking_parser, "_buffer", "")
                                     )
-                                ],
-                            )
-                            event = (
-                                f"data: {chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
-                            mark_visible_delta()
-                            yield event
+                                    else None
+                                )
+                                emit_text, egress_stopped = (
+                                    egress_tracker.advance_delta(
+                                        tok_id,
+                                        emit_text,
+                                        cumulative_text=cum_for_content,
+                                    )
+                                )
+                            emit_text = parity_filter.filter_content(emit_text)
+                            if emit_text:
+                                lp_c_json = take_logprobs_json()
+                                if lp_c_json is not None:
+                                    event = sse_formatter.format_delta_with_logprobs_json(
+                                        content=emit_text,
+                                        logprobs_json=lp_c_json,
+                                    )
+                                else:
+                                    lp_c = take_logprobs()
+                                    if lp_c is None:
+                                        event = sse_formatter.format_delta(
+                                            content=emit_text
+                                        )
+                                    else:
+                                        chunk = ChatCompletionChunk(
+                                            id=response_id,
+                                            model=req_model,
+                                            choices=[
+                                                ChatCompletionChunkChoice(
+                                                    delta=ChatCompletionChunkDelta(
+                                                        content=emit_text
+                                                    ),
+                                                    logprobs=lp_c,
+                                                    finish_reason=None,
+                                                )
+                                            ],
+                                        )
+                                        event = _format_pydantic_chunk(chunk)
+                                mark_visible_delta()
+                                yield event
+                            if egress_stopped:
+                                break
                             continue
 
                         if segment.kind != "envelope":
@@ -7023,12 +7529,13 @@ async def stream_chat_completion(
                             continue
                         if not stream_tool_sequence_safe:
                             continue
+                        parity_filter.discard_held_newlines()
                         for tc in completed_calls:
                             index = len(streamed_tool_calls)
                             streamed_tool_calls.append(tc)
                             tc_chunk = ChatCompletionChunk(
                                 id=response_id,
-                                model=request.model,
+                                model=req_model,
                                 choices=[
                                     ChatCompletionChunkChoice(
                                         delta=ChatCompletionChunkDelta(
@@ -7050,12 +7557,11 @@ async def stream_chat_completion(
                                     )
                                 ],
                             )
-                            event = (
-                                f"data: {tc_chunk.model_dump_json(exclude_none=True)}"
-                                "\n\n"
-                            )
+                            event = _format_pydantic_chunk(tc_chunk)
                             mark_visible_delta()
                             yield event
+            if egress_stopped:
+                break
     except Exception as e:
         error_data = _streaming_error_payload(e, "chat streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
@@ -7066,7 +7572,35 @@ async def stream_chat_completion(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining buffered content from thinking/tool-call parsers
-    if stream_content:
+    if stream_content and not egress_stopped:
+        if use_raw_egress:
+            flushed_raw = egress_tracker.flush()
+            if flushed_raw:
+                t_fl, c_fl = thinking_parser.feed(flushed_raw)
+                if t_fl:
+                    t_fl, _ = reasoning_utf8_tracker.advance_delta(
+                        prev_completion_tokens, t_fl
+                    )
+                if t_fl:
+                    accumulated_reasoning += t_fl
+                    mark_visible_delta()
+                    yield sse_formatter.format_delta(reasoning_content=t_fl)
+                if getattr(thinking_parser, "_close_seen", False):
+                    parity_filter.on_thinking_closed()
+                    if not getattr(thinking_parser, "_in_thinking", False):
+                        flushed_r_raw = reasoning_utf8_tracker.flush()
+                        if flushed_r_raw:
+                            accumulated_reasoning += flushed_r_raw
+                            mark_visible_delta()
+                            yield sse_formatter.format_delta(
+                                reasoning_content=flushed_r_raw
+                            )
+                c_fl = parity_filter.filter_content(
+                    parity_filter.trim_post_think(c_fl)
+                )
+                if c_fl:
+                    mark_visible_delta()
+                    yield sse_formatter.format_delta(content=c_fl)
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls),
@@ -7075,87 +7609,94 @@ async def stream_chat_completion(
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)
             if thinking_delta:
-                accumulated_reasoning += thinking_delta
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(
-                                reasoning_content=thinking_delta
-                            ),
-                            finish_reason=None,
-                        )
-                    ],
+                thinking_delta, _ = reasoning_utf8_tracker.advance_delta(
+                    prev_completion_tokens, thinking_delta
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            if thinking_delta:
+                accumulated_reasoning += thinking_delta
+                event = sse_formatter.format_delta(reasoning_content=thinking_delta)
                 mark_visible_delta()
                 yield event
         if thinking_filter:
             remaining_thinking = thinking_filter.finish()
             if remaining_thinking:
+                remaining_thinking, _ = reasoning_utf8_tracker.advance_delta(
+                    prev_completion_tokens, remaining_thinking
+                )
+            if remaining_thinking:
                 accumulated_reasoning += remaining_thinking
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(
-                                reasoning_content=remaining_thinking
-                            ),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = sse_formatter.format_delta(reasoning_content=remaining_thinking)
                 mark_visible_delta()
                 yield event
+        flushed_reasoning = reasoning_utf8_tracker.flush()
+        if flushed_reasoning:
+            accumulated_reasoning += flushed_reasoning
+            event = sse_formatter.format_delta(reasoning_content=flushed_reasoning)
+            mark_visible_delta()
+            yield event
         if content_delta:
-            if tool_filter:
+            content_delta = parity_filter.trim_post_think(content_delta)
+            if tool_filter and content_delta:
                 content_delta = tool_filter.feed(content_delta)
+            if content_delta and not use_raw_egress:
+                content_delta, egress_stopped = egress_tracker.advance_delta(
+                    prev_completion_tokens, content_delta
+                )
+            content_delta = parity_filter.filter_content(content_delta)
             if content_delta:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=content_delta),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = sse_formatter.format_delta(content=content_delta)
                 mark_visible_delta()
                 yield event
-
-        if tool_filter:
+        if tool_filter and not egress_stopped:
             remaining = tool_filter.finish()
-            if remaining:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=remaining),
-                            finish_reason=None,
-                        )
-                    ],
+            if remaining and not use_raw_egress:
+                remaining, egress_stopped = egress_tracker.advance_delta(
+                    prev_completion_tokens, remaining
                 )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            remaining = parity_filter.filter_content(remaining)
+            if remaining:
+                event = sse_formatter.format_delta(content=remaining)
                 mark_visible_delta()
                 yield event
+        if not use_raw_egress and not egress_stopped:
+            flushed_content = parity_filter.filter_content(egress_tracker.flush())
+            if flushed_content:
+                event = sse_formatter.format_delta(content=flushed_content)
+                mark_visible_delta()
+                yield event
+    elif stream_content and use_raw_egress and egress_stopped:
+        t_stop, c_stop = thinking_parser.finish(truncated=True, has_tool_calls=True)
+        if t_stop:
+            t_stop, _ = reasoning_utf8_tracker.advance_delta(
+                prev_completion_tokens, t_stop
+            )
+            if t_stop:
+                accumulated_reasoning += t_stop
+                mark_visible_delta()
+                yield sse_formatter.format_delta(reasoning_content=t_stop)
+        flushed_r_stop = reasoning_utf8_tracker.flush()
+        if flushed_r_stop:
+            accumulated_reasoning += flushed_r_stop
+            mark_visible_delta()
+            yield sse_formatter.format_delta(reasoning_content=flushed_r_stop)
+        c_stop = parity_filter.filter_content(parity_filter.trim_post_think(c_stop))
+        if c_stop:
+            mark_visible_delta()
+            yield sse_formatter.format_delta(content=c_stop)
 
     # Parse tool calls from accumulated text
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
     cleaned_text = accumulated_text
-    terminal_tool_calls_authoritative = bool(last_output and last_output.tool_calls)
-    if last_output and last_output.tool_calls:
+    terminal_tool_calls_authoritative = (
+        not egress_stopped and bool(last_output and last_output.tool_calls)
+    )
+    if not egress_stopped and last_output and last_output.tool_calls:
         # Protocol parser already extracted structured tool calls.
         tool_calls = _convert_parser_tool_calls(last_output.tool_calls)
         cleaned_text = ""
-    elif has_tools:
+    elif not egress_stopped and has_tools:
         # Separate thinking from content, then parse tool calls from content
         # (falls back to thinking content for small models)
         thinking_content, regular_content = extract_thinking(
@@ -7179,9 +7720,9 @@ async def stream_chat_completion(
         )
         cleaned_thinking = extraction.cleaned_thinking
         # Process response_format if specified
-        if request.response_format and not tool_calls:
+        if req_response_format and not tool_calls:
             cleaned_text, _, is_valid, error = parse_json_output(
-                cleaned_text, request.response_format
+                cleaned_text, req_response_format
             )
             if not is_valid:
                 logger.warning(f"JSON validation failed: {error}")
@@ -7189,78 +7730,47 @@ async def stream_chat_completion(
         # Buffered mode: emit thinking and cleaned content now
         if not stream_content:
             if cleaned_thinking:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(
-                                reasoning_content=cleaned_thinking
-                            ),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = sse_formatter.format_delta(reasoning_content=cleaned_thinking)
                 mark_visible_delta()
                 yield event
             if cleaned_text:
-                chunk = ChatCompletionChunk(
-                    id=response_id,
-                    model=request.model,
-                    choices=[
-                        ChatCompletionChunkChoice(
-                            delta=ChatCompletionChunkDelta(content=cleaned_text),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-                event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+                event = sse_formatter.format_delta(content=cleaned_text)
                 mark_visible_delta()
                 yield event
 
     # Surface an unterminated paired envelope only when final parsing could not
     # recover a structured tool call. The candidate begins at the opening marker,
     # so prose already streamed before it is never duplicated.
-    recovered_thinking, recovered_content, tool_failure = _finalize_withheld_recovery(
-        tool_filter,
-        thinking_filter,
-        tool_calls,
-        parse_errors,
-        tool_failure,
-        streamed_tool_calls,
-        finish_reason=last_output.finish_reason if last_output else "stop",
+    if egress_stopped:
+        recovered_thinking, recovered_content = "", ""
+    else:
+        recovered_thinking, recovered_content, tool_failure = (
+            _finalize_withheld_recovery(
+                tool_filter,
+                thinking_filter,
+                tool_calls,
+                parse_errors,
+                tool_failure,
+                streamed_tool_calls,
+                finish_reason=last_output.finish_reason if last_output else "stop",
+            )
+        )
+    trailing_content = parity_filter.finish(
+        has_tool_calls=bool(tool_calls or streamed_tool_calls)
     )
+    if trailing_content:
+        event = sse_formatter.format_delta(content=trailing_content)
+        mark_visible_delta()
+        yield event
+
     if not tool_calls and not tool_failure:
         if recovered_thinking:
             accumulated_reasoning += recovered_thinking
-            chunk = ChatCompletionChunk(
-                id=response_id,
-                model=request.model,
-                choices=[
-                    ChatCompletionChunkChoice(
-                        delta=ChatCompletionChunkDelta(
-                            reasoning_content=recovered_thinking
-                        ),
-                        finish_reason=None,
-                    )
-                ],
-            )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = sse_formatter.format_delta(reasoning_content=recovered_thinking)
             mark_visible_delta()
             yield event
         if recovered_content:
-            chunk = ChatCompletionChunk(
-                id=response_id,
-                model=request.model,
-                choices=[
-                    ChatCompletionChunkChoice(
-                        delta=ChatCompletionChunkDelta(content=recovered_content),
-                        finish_reason=None,
-                    )
-                ],
-            )
-            event = f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = sse_formatter.format_delta(content=recovered_content)
             mark_visible_delta()
             yield event
 
@@ -7296,14 +7806,14 @@ async def stream_chat_completion(
             streamed_tool_call_ids.add(streamed.id)
 
     # Reverse Gemma 4 parameter renaming for streaming path
-    if tool_calls and "gemma" in (resolved_model or request.model or "").lower():
+    if tool_calls and "gemma" in (resolved_model or req_model or "").lower():
         for tc in tool_calls:
             if tc.function and tc.function.arguments:
                 try:
-                    args = json.loads(tc.function.arguments)
+                    args = _parse_json_body_strict(tc.function.arguments)
                     args = restore_gemma4_param_names(args)
                     tc.function.arguments = json.dumps(args, ensure_ascii=False)
-                except (json.JSONDecodeError, AttributeError):
+                except (ValueError, TypeError, AttributeError):
                     pass
 
     # Emit tool call chunks if found
@@ -7313,7 +7823,7 @@ async def stream_chat_completion(
                 continue
             tc_chunk = ChatCompletionChunk(
                 id=response_id,
-                model=request.model,
+                model=req_model,
                 choices=[
                     ChatCompletionChunkChoice(
                         delta=ChatCompletionChunkDelta(
@@ -7332,7 +7842,7 @@ async def stream_chat_completion(
                     )
                 ],
             )
-            event = f"data: {tc_chunk.model_dump_json(exclude_none=True)}\n\n"
+            event = _format_pydantic_chunk(tc_chunk)
             mark_visible_delta()
             yield event
 
@@ -7341,27 +7851,68 @@ async def stream_chat_completion(
         yield "data: [DONE]\n\n"
         return
 
-    # Final chunk with finish_reason
-    output_finish = last_output.finish_reason if last_output else "stop"
+    # Final chunk with finish_reason (egress_tracker already flushed inside stream_content block!)
+    # B-M1: When egress_stopped fired mid-stream, force output_finish="stop" AND still emit
+    # server metrics + stream_options.include_usage cleanly!
+    output_finish = (
+        "stop"
+        if egress_stopped
+        else (last_output.finish_reason if last_output else "stop")
+    )
     # A length stop can cut a later call, so it wins over tool_calls.
     finish_reason = (
         "tool_calls" if tool_calls and output_finish != "length" else output_finish
     )
-    final_chunk = ChatCompletionChunk(
-        id=response_id,
-        model=request.model,
-        choices=[
-            ChatCompletionChunkChoice(
-                delta=ChatCompletionChunkDelta(),
-                logprobs=take_logprobs(),
+    if _native_fsm_active and _native_fsm_eng is not None:
+        _fin_b = _native_fsm_eng.finish_slot(
+            0,
+            finish_reason,
+            int(getattr(last_output, "prompt_tokens", 0) or 0) if last_output else 0,
+            int(getattr(last_output, "completion_tokens", 0) or 0) if last_output else 0,
+            False,
+            int(getattr(last_output, "cached_tokens", 0) or 0) if last_output else 0,
+        )
+        _fin_s = _fin_b.decode("utf-8")
+        if _fin_s.endswith("data: [DONE]\n\n"):
+            _fin_s = _fin_s[: -len("data: [DONE]\n\n")]
+        if _fin_s:
+            yield _fin_s
+        if _native_fsm_mod is not None:
+            _nflags = int(_native_fsm_eng.slot_flags(0))
+            if _nflags & _native_fsm_mod.DESC_FINISH_STOP or _native_fsm_eng.slot_stopped(0):
+                egress_stopped = True
+                finish_reason = "stop"
+            elif _nflags & _native_fsm_mod.DESC_FINISH_TOOL_CALLS:
+                finish_reason = "tool_calls"
+            elif _nflags & _native_fsm_mod.DESC_FINISH_LENGTH:
+                finish_reason = "length"
+    else:
+        lp_fin_json = take_logprobs_json()
+        if lp_fin_json is not None:
+            yield sse_formatter.format_delta_with_logprobs_json(
+                logprobs_json=lp_fin_json,
                 finish_reason=finish_reason,
             )
-        ],
-    )
-    yield f"data: {final_chunk.model_dump_json(exclude_none=True)}\n\n"
+        else:
+            lp_fin = take_logprobs()
+            if lp_fin is None:
+                yield sse_formatter.format_delta(finish_reason=finish_reason)
+            else:
+                final_chunk = ChatCompletionChunk(
+                    id=response_id,
+                    model=req_model,
+                    choices=[
+                        ChatCompletionChunkChoice(
+                            delta=ChatCompletionChunkDelta(),
+                            logprobs=lp_fin,
+                            finish_reason=finish_reason,
+                        )
+                    ],
+                )
+                yield _format_pydantic_chunk(final_chunk)
 
     # Record metrics and emit usage chunk
-    if last_output and last_output.finished:
+    if last_output and (last_output.finished or egress_stopped):
         end_time = time.perf_counter()
         total_duration = end_time - start_time
         model_ttft = (
@@ -7401,7 +7952,7 @@ async def stream_chat_completion(
             cached_tokens=last_output.cached_tokens,
             prefill_duration=metric_prefill_duration,
             generation_duration=metric_gen_duration,
-            model_id=resolved_model or request.model,
+            model_id=resolved_model or req_model,
             request_duration=total_duration,
         )
         speed_duration = total_duration if is_diffusion else gen_duration
@@ -7420,27 +7971,31 @@ async def stream_chat_completion(
             f"{visible_ttft:.2f}s" if visible_ttft is not None else "unavailable"
         )
         logger.info(
-            f"Chat completion: model={resolved_model or request.model}, "
+            f"Chat completion: model={resolved_model or req_model}, "
             f"{last_output.completion_tokens} tokens in "
             f"{total_duration:.2f}s ({speed_text}), "
             f"prompt: {last_output.prompt_tokens}, finish_reason={finish_reason}, "
             f"max_tokens={kwargs.get('max_tokens')}, "
-            f"request_max_tokens={request.max_tokens}, "
+            f"request_max_tokens={req_max_tokens}, "
             f"stream_model_ttft={model_ttft_text}, "
             f"stream_visible_ttft={visible_ttft_text}"
         )
 
         # Emit usage chunk if requested
-        if request.stream_options and request.stream_options.include_usage:
+        if req_include_usage:
             total_time = end_time - start_time
             pt = last_output.prompt_tokens
             ct = last_output.completion_tokens
-            reasoning_token_count = _estimate_reasoning_tokens(
-                engine.tokenizer, accumulated_reasoning, ct
+            reasoning_token_count = (
+                min(int(_native_fsm_eng.slot_reasoning_tokens(0)), ct)
+                if (_native_fsm_active and _native_fsm_eng is not None)
+                else _estimate_reasoning_tokens(
+                    engine.tokenizer, accumulated_reasoning, ct
+                )
             )
             usage_chunk = ChatCompletionChunk(
                 id=response_id,
-                model=request.model,
+                model=req_model,
                 choices=[],
                 usage=Usage(
                     prompt_tokens=pt,
@@ -7849,10 +8404,10 @@ async def stream_anthropic_messages(
         for tc in tool_calls:
             if tc.function and tc.function.arguments:
                 try:
-                    args = json.loads(tc.function.arguments)
+                    args = _parse_json_body_strict(tc.function.arguments)
                     args = restore_gemma4_param_names(args)
                     tc.function.arguments = json.dumps(args, ensure_ascii=False)
-                except (json.JSONDecodeError, AttributeError):
+                except (ValueError, TypeError, AttributeError):
                     pass
 
     # Emit tool_use blocks if present
@@ -8126,7 +8681,9 @@ async def _prepare_anthropic_prompt(
 
 
 def _count_anthropic_prompt(
-    engine: BaseEngine, prompt: _AnthropicPrompt
+    engine: BaseEngine,
+    prompt: _AnthropicPrompt,
+    ingress_digests: Any = None,
 ) -> tuple[int, tuple[str, list[int]] | None]:
     try:
         return _prepare_chat_prompt_for_request(
@@ -8135,6 +8692,7 @@ def _count_anthropic_prompt(
             prompt.tools,
             chat_template_kwargs=prompt.chat_template_kwargs or None,
             is_partial=prompt.is_partial,
+            ingress_digests=ingress_digests,
         )
     except Exception as e:
         if _is_chat_template_error(e):
@@ -8167,7 +8725,7 @@ async def create_anthropic_message(
 
     Streaming is supported with `stream: true`.
     """
-    _reject_lone_surrogates(request)
+    _reject_lone_surrogates(request, http_request)
     logger.debug(
         f"Anthropic Messages request: model={request.model}, "
         f"messages={len(request.messages)}, stream={request.stream}, "
@@ -8269,19 +8827,30 @@ async def create_anthropic_message(
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Validate context window before sending to model
+        # Anthropic messages/tools are normalized post-ingress; do not reuse raw wire digests.
         num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
-            engine, _count_anthropic_prompt, prompt
+            engine,
+            _count_anthropic_prompt,
+            prompt,
+            ingress_digests=None,
         )
         validate_context_window(num_prompt_tokens, request.model)
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
+            _attach_prepared_prompt_fp(
+                engine,
+                chat_kwargs,
+                tools=chat_kwargs.get("tools"),
+                chat_template_kwargs=chat_kwargs.get("chat_template_kwargs"),
+                is_partial=chat_kwargs.get("is_partial"),
+            )
 
         # Add stop sequences. Thinking comes back as its own block, so they
         # skip it (#3943).
         if request.stop_sequences:
             chat_kwargs["stop"] = request.stop_sequences
-            chat_kwargs["stop_skips_reasoning"] = True
+            chat_kwargs.setdefault("stop_skips_reasoning", True)
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
@@ -8296,7 +8865,8 @@ async def create_anthropic_message(
         chat_kwargs["_request_id"] = inference_request_id
 
         if request.stream:
-            return StreamingResponse(
+            anthropic_keepalive = _resolve_keepalive("anthropic")
+            return FastSseStreamResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -8308,7 +8878,7 @@ async def create_anthropic_message(
                                 **chat_kwargs,
                             ),
                             http_request=http_request,
-                            keepalive_chunk=_resolve_keepalive("anthropic"),
+                            keepalive_chunk=anthropic_keepalive,
                         ),
                         http_request,
                         engine,
@@ -8322,6 +8892,9 @@ async def create_anthropic_message(
                     "Cache-Control": "no-cache",
                     _REQUEST_ID_HEADER: inference_request_id,
                 },
+                engine=engine,
+                request_id=inference_request_id,
+                keepalive_chunk=anthropic_keepalive,
             )
 
         # Non-streaming response with keepalive during prefill
@@ -8409,10 +8982,10 @@ async def create_anthropic_message(
                 for tc in tool_calls:
                     if tc.function and tc.function.arguments:
                         try:
-                            args = json.loads(tc.function.arguments)
+                            args = _parse_json_body_strict(tc.function.arguments)
                             args = restore_gemma4_param_names(args)
                             tc.function.arguments = json.dumps(args, ensure_ascii=False)
-                        except (json.JSONDecodeError, AttributeError):
+                        except (ValueError, TypeError, AttributeError):
                             pass
 
             response = convert_internal_to_anthropic_response(
@@ -8798,7 +9371,7 @@ async def create_response(
     _: bool = Depends(verify_inference_api_key),
 ):
     """Create a response (OpenAI Responses API)."""
-    _reject_lone_surrogates(request)
+    _reject_lone_surrogates(request, http_request)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -8996,6 +9569,7 @@ async def create_response(
         )
 
         # Validate context window
+        # Responses input/tools/text.format are converted post-ingress; do not reuse raw wire digests.
         try:
             num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
                 engine,
@@ -9003,6 +9577,7 @@ async def create_response(
                 messages,
                 tools_for_template,
                 chat_template_kwargs=merged_ct_kwargs or None,
+                ingress_digests=None,
             )
         except Exception as e:
             err_name = type(e).__name__.lower()
@@ -9065,9 +9640,6 @@ async def create_response(
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
 
-        if prepared_prompt is not None:
-            chat_kwargs["_prepared_prompt"] = prepared_prompt
-
         # Add compiled grammar for logit-level structured output.
         if compiled_grammar is not None:
             chat_kwargs["compiled_grammar"] = compiled_grammar
@@ -9083,6 +9655,15 @@ async def create_response(
             chat_kwargs["tools"] = tools_for_template
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
+        if prepared_prompt is not None:
+            chat_kwargs["_prepared_prompt"] = prepared_prompt
+            _attach_prepared_prompt_fp(
+                engine,
+                chat_kwargs,
+                tools=chat_kwargs.get("tools"),
+                chat_template_kwargs=chat_kwargs.get("chat_template_kwargs"),
+                is_partial=chat_kwargs.get("is_partial"),
+            )
 
         chat_kwargs["preserve_reasoning"] = cache_reasoning_output(
             ms,
@@ -9120,7 +9701,10 @@ async def create_response(
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             stream_state = _ResponsesStreamState()
-            return StreamingResponse(
+            responses_keepalive = _resolve_keepalive(
+                "openai_responses", responses_state=stream_state
+            )
+            return FastSseStreamResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -9138,9 +9722,7 @@ async def create_response(
                                 **chat_kwargs,
                             ),
                             http_request=http_request,
-                            keepalive_chunk=_resolve_keepalive(
-                                "openai_responses", responses_state=stream_state
-                            ),
+                            keepalive_chunk=responses_keepalive,
                         ),
                         http_request,
                         engine,
@@ -9150,6 +9732,9 @@ async def create_response(
                 ),
                 media_type="text/event-stream",
                 headers=sse_headers,
+                engine=engine,
+                request_id=inference_request_id,
+                keepalive_chunk=responses_keepalive,
             )
 
         # Engines that enforce response_format themselves get it with the
@@ -9242,10 +9827,10 @@ async def create_response(
                     fn = getattr(tc, "function", None)
                     if fn and fn.arguments:
                         try:
-                            args = json.loads(fn.arguments)
+                            args = _parse_json_body_strict(fn.arguments)
                             args = restore_gemma4_param_names(args)
                             fn.arguments = json.dumps(args, ensure_ascii=False)
-                        except (json.JSONDecodeError, AttributeError):
+                        except (ValueError, TypeError, AttributeError):
                             pass
 
             # Process response_format if specified
@@ -9860,10 +10445,10 @@ async def stream_responses_api(
             fn = getattr(tc, "function", None)
             if fn and fn.arguments:
                 try:
-                    args = json.loads(fn.arguments)
+                    args = _parse_json_body_strict(fn.arguments)
                     args = restore_gemma4_param_names(args)
                     fn.arguments = json.dumps(args, ensure_ascii=False)
-                except (json.JSONDecodeError, AttributeError):
+                except (ValueError, TypeError, AttributeError):
                     pass
 
     # Final message content must preserve the bytes already emitted to clients.
@@ -10302,15 +10887,25 @@ model and sampling defaults are managed via the admin page.
         global_settings=settings,
     )
 
-    # Start server
+    # Start server with proto=0 listener TCP_NODELAY=1 inheritance (matching omlx/cli.py).
     import uvicorn
 
-    uvicorn.run(
+    from .http_protocol import enable_listener_tcp_nodelay
+
+    uvicorn_config = uvicorn.Config(
         app,
         host=settings.server.host,
         port=args.port,
+        access_log=False,
+        http=OmLxH11Protocol,
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
+    serve_sock = uvicorn_config.bind_socket()
+    try:
+        enable_listener_tcp_nodelay(serve_sock)
+        uvicorn.Server(uvicorn_config).run(sockets=[serve_sock])
+    finally:
+        serve_sock.close()
 
 
 if __name__ == "__main__":

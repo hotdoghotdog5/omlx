@@ -1630,7 +1630,7 @@ def _is_deepseek_v41_loadable_config(config) -> bool:
         return False
     spec = config.get("omlx_deepseek_v41")
     if isinstance(spec, dict):
-        return spec.get("version") == 1
+        return spec.get("version") in (1, 2)
     if spec is not None:
         return False
     quantization = config.get("quantization")

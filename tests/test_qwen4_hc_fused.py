@@ -16,6 +16,8 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
+pytestmark = pytest.mark.gpu
+
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
 

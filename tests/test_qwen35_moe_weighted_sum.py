@@ -12,6 +12,8 @@ import pytest
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
+pytestmark = pytest.mark.gpu
+
 
 class _Switch:
     up_proj = object()

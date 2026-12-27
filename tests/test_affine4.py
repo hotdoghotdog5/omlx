@@ -22,6 +22,8 @@ from omlx.affine4 import (
 from omlx.patches import turboquant_attention
 from omlx.scheduler import Scheduler
 
+pytestmark = pytest.mark.gpu
+
 
 def random(shape, dtype=mx.float16, seed=0):
     return mx.random.normal(shape, key=mx.random.key(seed)).astype(dtype)

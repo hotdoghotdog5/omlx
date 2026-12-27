@@ -1225,7 +1225,7 @@ class TestPrefixIndexOperations:
         block_ids = [1, 2]
 
         # Manually add to prefix index
-        block_hash = compute_block_hash(b"", tokens, model_name=paged_cache.model_name)
+        block_hash = compute_block_hash(None, tokens, model_name=paged_cache.model_name)
         prefix_cache._prefix_index[block_hash] = (4, block_ids, 1)
 
         result = prefix_cache._find_best_prefix_match(tokens)
@@ -2090,7 +2090,11 @@ class TestArraysCacheLastBlockOnly:
         tail = paged_cache.allocated_blocks[result.block_ids[-1]]
         assert tail.token_count == 3
         assert tail.block_hash == compute_block_hash(
-            full.block_hash, [4, 5, 6], model_name="test-model"
+            full.block_hash,
+            [4, 5, 6],
+            model_name="test-model",
+            block_size=4,
+            is_tail=True,
         )
 
         assert mock_ssd.save_block.call_count == 2
@@ -2162,7 +2166,11 @@ class TestArraysCacheLastBlockOnly:
             blocks[0].block_hash, [4, 5, 6, 7], model_name="test-model"
         )
         assert blocks[2].block_hash == compute_block_hash(
-            blocks[1].block_hash, [8, 9, 10], model_name="test-model"
+            blocks[1].block_hash,
+            [8, 9, 10],
+            model_name="test-model",
+            block_size=4,
+            is_tail=True,
         )
         old_tail = paged_cache.cached_block_hash_to_block.get_block(old_tail_hash)
         assert old_tail is not None and old_tail.ref_count == 0

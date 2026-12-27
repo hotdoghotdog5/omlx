@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "description": "Maps critical subsystem path patterns to required formal proof, verifier, and fail-closed unit test coverage.",
+  "obligations": [
+    {
+      "id": "statepool_and_p2",
+      "description": "StatePool bounds and P2 decode attention shaders",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/statepool/**",
+        "omlx/native/deepseek_v41_metal41/shaders/p2_*.metal"
+      ],
+      "required_existing_files": [
+        "formal/lean/V41Formal/StatePoolBounds.lean",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/lean/V41Formal/StatePoolBounds.lean",
+        "formal/audit_real_code.py",
+        "formal/silicon/*.py"
+      ]
+    },
+    {
+      "id": "codecs_and_p7",
+      "description": "Codecs (ECF4/SplitZip12/head-embed-engram) and P7 shaders",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/codecs/**",
+        "omlx/native/deepseek_v41_metal41/shaders/p7_*.metal"
+      ],
+      "required_existing_files": [
+        "formal/lean/V41Formal/CodecAndMaskSoundness.lean",
+        "formal/z3/02_tgbf16_scale_domain.smt2",
+        "formal/z3/03_fp8_fp4_negzero_and_nan.smt2",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/lean/V41Formal/CodecAndMaskSoundness.lean",
+        "formal/z3/02_*.smt2",
+        "formal/z3/03_*.smt2",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "runtime_and_abi",
+      "description": "Runtime residency/dispatcher/arena and v41_metal41_abi.h",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/runtime/**",
+        "omlx/native/deepseek_v41_metal41/include/v41_metal41_abi.h"
+      ],
+      "required_existing_files": [
+        "formal/lean/V41Formal/ResidencyAndMemoryBudget.lean",
+        "formal/tla/V41EngineSafety.tla",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/lean/V41Formal/ResidencyAndMemoryBudget.lean",
+        "formal/tla/V41EngineSafety.tla",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p1_barriers_and_ocp_mx",
+      "description": "P1 barriers common shader and OCP MX shared header",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/shaders/p1_*.metal",
+        "omlx/native/deepseek_v41_metal41/include/v41_ocp_mx_common.h"
+      ],
+      "required_existing_files": [
+        "formal/z3/04_blit_and_scratch_bounds.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p3_moe_shaders_and_dispatch",
+      "description": "P3 MoE NAX shaders and host dispatch",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/shaders/p3_*.metal",
+        "omlx/native/deepseek_v41_metal41/moe/**"
+      ],
+      "required_existing_files": [
+        "formal/z3/01_tensor_strides_64bit.smt2",
+        "formal/z3/04_blit_and_scratch_bounds.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p4_dense_shaders_and_dispatch",
+      "description": "P4 Dense MXFP8 NAX shaders and host dispatch",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/shaders/p4_*.metal",
+        "omlx/native/deepseek_v41_metal41/dense/**"
+      ],
+      "required_existing_files": [
+        "formal/z3/05_p4_scale_low_and_act_clamp.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p5_indexer_shaders_and_dispatch",
+      "description": "P5 Indexer shaders and host dispatch",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/shaders/p5_*.metal",
+        "omlx/native/deepseek_v41_metal41/indexer/**"
+      ],
+      "required_existing_files": [
+        "formal/z3/01_tensor_strides_64bit.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p6_csa2_shaders_and_dispatch",
+      "description": "P6 CSA2 shaders and host dispatch",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/shaders/p6_*.metal",
+        "omlx/native/deepseek_v41_metal41/csa2/**"
+      ],
+      "required_existing_files": [
+        "formal/z3/01_tensor_strides_64bit.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p8_mhc_shaders_and_dispatch",
+      "description": "P8 MHC gate shaders and host dispatch",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/shaders/p8_*.metal",
+        "omlx/native/deepseek_v41_metal41/mhc/**"
+      ],
+      "required_existing_files": [
+        "formal/z3/01_tensor_strides_64bit.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "p9_dspark_q4_mtp_and_spec",
+      "description": "P9 DSpark Q4 MTP shaders, host dispatch, and O3B speculative host",
+      "patterns": [
+        "omlx/native/deepseek_v41_metal41/dspark/**",
+        "omlx/native/deepseek_v41_metal41/shaders/p9_dspark_q4_mtp.metal",
+        "omlx/native/deepseek_v41_metal41/shaders/p9_up5_dfly2_q4_draft.metal",
+        "omlx/native/deepseek_v41_metal41/spec/**"
+      ],
+      "required_existing_files": [
+        "formal/z3/01_tensor_strides_64bit.smt2",
+        "formal/tla/V41EngineSafety.tla",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/*.smt2",
+        "formal/tla/V41EngineSafety.tla",
+        "formal/silicon/check_applegpu_nt.py",
+        "formal/audit_real_code.py"
+      ]
+    },
+    {
+      "id": "serving_fsm_and_egress",
+      "description": "UP7-P2 native StopAC256/Utf8StreamFsm serving egress FSM and SSE formatter parity",
+      "patterns": [
+        "omlx/native/serving_fsm/**",
+        "omlx/sse_egress.py"
+      ],
+      "required_existing_files": [
+        "formal/z3/06_stopac_earliest_match.smt2",
+        "tests/test_up7_p02_serving_fsm.py"
+      ],
+      "accepted_update_patterns": [
+        "formal/z3/06_stopac_earliest_match.smt2",
+        "tests/test_up7_p02_serving_fsm.py"
+      ]
+    },
+    {
+      "id": "ci_security_and_gates",
+      "description": "CI security/gate scripts and policy manifests require dedicated fail-closed unit tests in tests/test_ci_*.py",
+      "patterns": [
+        ".gitlab-ci.yml",
+        "ci/gate*.py",
+        "ci/verify_proof_mutations.py",
+        "ci/generate_merge_report.py",
+        "ci/agent_mr_review.py",
+        "ci/run_distributed_proofs.py",
+        "ci/run_gate2_mac_studio_bench.py",
+        "ci/gitleaks.toml",
+        "ci/sast_allowlist.json",
+        "ci/semgrep/*.yml",
+        "ci/kld_thresholds.json",
+        "ci/kld_attribution_ledger.json",
+        "ci/baseline_metrics.json",
+        "ci/cpu_unit_tests.json",
+        "ci/apple_cpu_unit_tests.json",
+        "ci/fleet_config.json",
+        "ci/bootstrap_runner_*.sh",
+        "ci/provision_gitlab_project_and_runners.sh",
+        "ci/proof_obligation_map.json",
+        "ci/proof_waivers.json",
+        "ci/coverage_thresholds.json",
+        "ci/requirements-ci-lock.txt"
+      ],
+      "required_existing_files": [],
+      "required_existing_globs": [
+        "tests/test_ci_*.py"
+      ],
+      "accepted_update_patterns": [
+        "tests/test_ci_*.py"
+      ]
+    }
+  ]
+}

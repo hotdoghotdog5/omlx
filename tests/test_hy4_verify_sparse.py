@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.gpu
+
 mx = pytest.importorskip("mlx.core")
 
 from omlx.patches.hy_v4 import verify_dispatch, verify_sparse  # noqa: E402

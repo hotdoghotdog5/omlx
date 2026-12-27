@@ -8,6 +8,8 @@ import json
 import re
 from typing import Any, List
 
+import pydantic_core
+
 from .openai_models import Message
 from .thinking import extract_thinking
 
@@ -39,20 +41,51 @@ _NATIVE_REASONING_MODEL_TYPES = {
 _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
+def loads_json_strict(raw: bytes | bytearray | memoryview | str) -> Any:
+    """Parse JSON via zero-dep Rust `pydantic_core.from_json` (`jiter`).
+
+    Rejects unpaired UTF-16 surrogates (including dict keys and backslash-escape
+    edge cases) in a single Rust pass without importing banned `orjson`
+    (Dec 2026 CVEs CVE-2026-120505/120506/111186/111182).
+    """
+    return pydantic_core.from_json(raw)
+
+
+
+def _escape_surrogate_key(key: Any) -> str:
+    text = key if isinstance(key, str) else str(key)
+    if text.isascii():
+        return text
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def find_lone_surrogate(value: Any, path: str = "") -> str | None:
-    """Return the path of the first string with an unpaired UTF-16 surrogate."""
-    if isinstance(value, str):
-        return (path or "body") if _LONE_SURROGATE_RE.search(value) else None
-    if isinstance(value, dict):
-        for key, item in value.items():
-            found = find_lone_surrogate(item, f"{path}.{key}" if path else str(key))
-            if found:
-                return found
-    elif isinstance(value, (list, tuple)):
-        for i, item in enumerate(value):
-            found = find_lone_surrogate(item, f"{path}[{i}]")
-            if found:
-                return found
+    """Iteratively return the path of the first string (key or value) with an unpaired UTF-16 surrogate."""
+    stack: list[tuple[Any, str]] = [(value, path)]
+    while stack:
+        cur, cur_path = stack.pop()
+        if isinstance(cur, str):
+            if not cur.isascii() and _LONE_SURROGATE_RE.search(cur):
+                return cur_path or "body"
+        elif isinstance(cur, dict):
+            # Push in reverse order so the first offending entry is reported first.
+            items = list(cur.items())
+            for key, item in reversed(items):
+                safe_key = _escape_surrogate_key(key)
+                next_path = f"{cur_path}.{safe_key}" if cur_path else safe_key
+                stack.append((item, next_path))
+                if isinstance(key, str):
+                    stack.append((key, next_path))
+        elif isinstance(cur, (list, tuple)):
+            for i in range(len(cur) - 1, -1, -1):
+                stack.append((cur[i], f"{cur_path}[{i}]"))
     return None
 
 

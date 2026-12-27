@@ -11,7 +11,9 @@ import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 EXPERTS = 32
 

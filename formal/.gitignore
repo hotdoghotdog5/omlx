@@ -1,0 +1,5 @@
+# Formal verification build caches (never commit compiled Lean/TLC/Python artifacts)
+.lake/
+__pycache__/
+*.pyc
+states/

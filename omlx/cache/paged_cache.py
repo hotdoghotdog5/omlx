@@ -24,17 +24,35 @@ Reference: vLLM v1 - vllm/v1/core/block_pool.py, vllm/v1/core/kv_cache_utils.py
 
 from __future__ import annotations
 
+import array
 import hashlib
 import logging
+import struct
+import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NewType, Optional, Tuple
 
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+from .hash_v2 import (
+    DOMAIN_BLK_V2,
+    HASH_FLAG_COMMITTED_ONLY,
+    HASH_FLAG_HAS_IMAGE_MASK,
+    HASH_VERSION_V2,
+    HashV2Context,
+    PrefixRadixIndex,
+    compute_hash_v2,
+)
 from .interface import CacheManager
 from .stats import BaseCacheStats, PagedCacheStats
+from .token_span import TokenSpan
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +60,70 @@ logger = logging.getLogger(__name__)
 BlockHash = NewType("BlockHash", bytes)
 
 
+def _unpack_extra_key_range(
+    entry: Tuple[Any, ...],
+) -> Tuple[int, Optional[int], Any]:
+    """Unpack either legacy ``(start, keys)`` or full ``(start, end, keys)`` range tuples."""
+    if len(entry) == 2:
+        start, keys = entry
+        return int(start), None, keys
+    if len(entry) == 3:
+        start, end, keys = entry
+        return int(start), (None if end is None else int(end)), keys
+    raise ValueError(
+        f"extra_key_ranges entries must be (start, keys) or (start, end, keys), got len={len(entry)}"
+    )
+
+
+def resolve_block_extra_key_ranges(
+    block_start: int,
+    block_end: int,
+    extra_keys: Optional[Tuple[Any, ...]] = None,
+    extra_key_token_start: Optional[int] = None,
+    extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
+) -> List[Tuple[int, Optional[int], int, int, Any]]:
+    """Return ALL overlapping extra-key ranges in ``[block_start, block_end)``.
+
+    Each entry preserves the FULL ``(range_start_abs, range_end_abs)`` alongside
+    clipped ``(rel_start, rel_end)`` and ``keys``, preventing both:
+      - multi-range silent drops when a single block (e.g. bs=8192) spans >1 range, and
+      - clip_ambiguity between e.g. (2, 6, "img") and (2, 4, "img") clipped to [0, 4).
+    """
+    b_start = int(block_start)
+    b_end = int(block_end)
+    if extra_key_ranges:
+        unpacked = [_unpack_extra_key_range(e) for e in extra_key_ranges]
+        assert all(
+            unpacked[i][0] <= unpacked[i + 1][0] for i in range(len(unpacked) - 1)
+        ), "extra_key_ranges must be sorted ascending by start position"
+        overlaps: List[Tuple[int, Optional[int], int, int, Any]] = []
+        for s_abs, e_abs, keys in unpacked:
+            eff_end = b_end if e_abs is None else e_abs
+            if b_end <= s_abs:
+                break
+            if eff_end <= b_start:
+                continue
+            rel_s = max(s_abs, b_start) - b_start
+            rel_e = min(eff_end, b_end) - b_start
+            overlaps.append((s_abs, e_abs, rel_s, rel_e, keys))
+        overlaps.sort(
+            key=lambda item: (item[0], item[1] if item[1] is not None else (1 << 62))
+        )
+        return overlaps
+    if extra_keys is not None and (
+        extra_key_token_start is None or b_end > extra_key_token_start
+    ):
+        s_abs = int(extra_key_token_start) if extra_key_token_start is not None else 0
+        rel_s = max(s_abs, b_start) - b_start
+        return [(s_abs, None, rel_s, max(0, b_end - b_start), extra_keys)]
+    return []
+
+
 def resolve_block_extra_keys(
     block_end: int,
     extra_keys: Optional[Tuple[Any, ...]] = None,
     extra_key_token_start: Optional[int] = None,
-    extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+    extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
 ) -> Optional[Tuple[Any, ...]]:
     """Resolve which cache key salt applies to a block ending at ``block_end``.
 
@@ -58,12 +135,12 @@ def resolve_block_extra_keys(
     input will produce incorrect results.
     """
     if extra_key_ranges:
+        unpacked = [_unpack_extra_key_range(e) for e in extra_key_ranges]
         assert all(
-            extra_key_ranges[i][0] <= extra_key_ranges[i + 1][0]
-            for i in range(len(extra_key_ranges) - 1)
+            unpacked[i][0] <= unpacked[i + 1][0] for i in range(len(unpacked) - 1)
         ), "extra_key_ranges must be sorted ascending by start position"
         selected = None
-        for start, keys in extra_key_ranges:
+        for start, _end, keys in unpacked:
             if block_end > start:
                 selected = keys
             else:
@@ -76,53 +153,380 @@ def resolve_block_extra_keys(
     return None
 
 
+def _encode_canonical_value(val: Any, out: bytearray) -> None:
+    """Recursive type-tagged length-prefixed binary encoding (collision-free)."""
+    if val is None:
+        out.append(0x00)
+    elif isinstance(val, bool):
+        out.append(0x01)
+        out.append(1 if val else 0)
+    elif isinstance(val, int):
+        byte_len = max(1, (val.bit_length() + 8) // 8)
+        raw = val.to_bytes(byte_len, "big", signed=True)
+        out.append(0x02)
+        out.extend(struct.pack(">I", len(raw)))
+        out.extend(raw)
+    elif isinstance(val, float):
+        out.append(0x03)
+        out.extend(struct.pack(">d", val))
+    elif isinstance(val, str):
+        raw = val.encode("utf-8")
+        out.append(0x04)
+        out.extend(struct.pack(">I", len(raw)))
+        out.extend(raw)
+    elif isinstance(val, (bytes, bytearray, memoryview)):
+        raw = bytes(val)
+        out.append(0x05)
+        out.extend(struct.pack(">I", len(raw)))
+        out.extend(raw)
+    elif isinstance(val, TokenSpan):
+        raw = val.tobytes()
+        out.append(0x09)
+        out.extend(struct.pack(">I", len(raw)))
+        out.extend(raw)
+    elif isinstance(val, tuple):
+        out.append(0x06)
+        out.extend(struct.pack(">I", len(val)))
+        for item in val:
+            _encode_canonical_value(item, out)
+    elif isinstance(val, list):
+        out.append(0x07)
+        out.extend(struct.pack(">I", len(val)))
+        for item in val:
+            _encode_canonical_value(item, out)
+    elif isinstance(val, dict):
+        items = []
+        for k, v in val.items():
+            kb = bytearray()
+            _encode_canonical_value(k, kb)
+            vb = bytearray()
+            _encode_canonical_value(v, vb)
+            items.append((bytes(kb), bytes(vb)))
+        items.sort(key=lambda pair: (pair[0], pair[1]))
+        out.append(0x08)
+        out.extend(struct.pack(">I", len(items)))
+        for kb, vb in items:
+            out.extend(kb)
+            out.extend(vb)
+    else:
+        raw = repr(val).encode("utf-8")
+        out.append(0x0F)
+        out.extend(struct.pack(">I", len(raw)))
+        out.extend(raw)
+
+
+def _encode_extra_key_ranges_v6(
+    ranges: List[Tuple[int, Optional[int], int, int, Any]],
+) -> bytes:
+    """Encode resolved overlapping extra-key ranges with full (start, end) + clipped (rel_s, rel_e)."""
+    buf = bytearray()
+    buf.extend(struct.pack(">I", len(ranges)))
+    for s_abs, e_abs, rel_s, rel_e, keys in ranges:
+        buf.extend(
+            struct.pack(
+                ">qBqqq",
+                int(s_abs),
+                1 if e_abs is not None else 0,
+                int(e_abs) if e_abs is not None else 0,
+                int(rel_s),
+                int(rel_e),
+            )
+        )
+        _encode_canonical_value(keys, buf)
+    return bytes(buf)
+
+
+def _tokens_to_i4_buffer(token_ids: Sequence[int]) -> Tuple[Any, int]:
+    """Return ``(buffer_or_memoryview_of_le_i4, n_tokens)`` without ``str(tuple)``."""
+    if isinstance(token_ids, TokenSpan):
+        mv = token_ids.as_memoryview()
+        return mv, len(token_ids)
+    if np is not None and isinstance(token_ids, np.ndarray):
+        if token_ids.ndim != 1:
+            raise ValueError(f"token_ids array must be 1D, got shape {token_ids.shape}")
+        if token_ids.dtype == np.dtype("<i4") and token_ids.flags.c_contiguous:
+            return memoryview(token_ids).cast("B"), int(token_ids.size)
+        arr = np.ascontiguousarray(token_ids, dtype="<i4")
+        return memoryview(arr).cast("B"), int(arr.size)
+    if isinstance(token_ids, array.array) and token_ids.typecode == "i" and token_ids.itemsize == 4:
+        if sys.byteorder == "little":
+            return memoryview(token_ids).cast("B"), len(token_ids)
+    if np is not None:
+        arr = np.asarray(token_ids, dtype="<i4")
+        if arr.ndim != 1:
+            raise ValueError(f"token_ids must be 1D sequence, got shape {arr.shape}")
+        if not arr.flags.c_contiguous:
+            arr = np.ascontiguousarray(arr)
+        return memoryview(arr).cast("B"), int(arr.size)
+    arr_std = array.array("i", token_ids)
+    if sys.byteorder != "little":
+        arr_std.byteswap()
+    return memoryview(arr_std).cast("B"), len(arr_std)
+
+
 # Tail index bounds. Entries are advisory and verified on every lookup.
-_TAIL_INDEX_PER_PARENT = 32
+_TAIL_INDEX_PER_PARENT = 48
 _TAIL_INDEX_MAX_PARENTS = 4096
+
+# Canonical HashVersion=2 export for callers inspecting active scheme.
+BLOCK_HASH_VERSION = HASH_VERSION_V2
+
+# Canonical block-hash framing version (UP3-P1 / F-PRE-4).
+BLOCK_HASH_SCHEMA = "omlx-blk-v2"
+_BLK_HASH_PREFIX_V2 = b"omlx-blk-v2\x00"
+_BLK_HASH_ROOT_V2 = b"omlx-root"
+_PACK_U32_LE = struct.Struct("<I").pack
+_PACK_BI_LE = struct.Struct("<BI").pack
+_IS_LITTLE_ENDIAN = sys.byteorder == "little"
+
+
+def _update_token_ids_v2(hasher: hashlib._Hash, token_ids: Any) -> None:
+    """Feed token_ids using length-prefixed little-endian <i4 (or <q fallback).
+
+    Fast path: zero-copy memoryview slice for contiguous <i4 / int32 buffers
+    (113.9x faster than str(tuple(token_ids))). Fallback: stdlib array('i')
+    with automatic <q promotion if any token exceeds int32 bounds.
+    """
+    if isinstance(token_ids, memoryview):
+        mv = token_ids
+        if mv.format in ("i", "<i") and mv.c_contiguous and mv.ndim == 1 and _IS_LITTLE_ENDIAN:
+            hasher.update(_PACK_BI_LE(4, len(mv)))
+            hasher.update(mv.cast("B"))
+            return
+        if mv.format in ("q", "<q") and mv.c_contiguous and mv.ndim == 1 and _IS_LITTLE_ENDIAN:
+            if len(mv) == 0 or (min(mv) >= -2147483648 and max(mv) <= 2147483647):
+                arr = array.array("i", mv)
+                hasher.update(_PACK_BI_LE(4, len(mv)))
+                hasher.update(memoryview(arr).cast("B"))
+                return
+            hasher.update(_PACK_BI_LE(8, len(mv)))
+            hasher.update(mv.cast("B"))
+            return
+    elif hasattr(token_ids, "dtype") and hasattr(token_ids, "tobytes"):
+        # Duck-typed numpy ndarray fast path (zero numpy import!)
+        dt_str = str(token_ids.dtype)
+        flags = getattr(token_ids, "flags", None)
+        if dt_str == "int32" and _IS_LITTLE_ENDIAN and (flags is None or getattr(flags, "c_contiguous", False)):
+            raw = memoryview(token_ids).cast("B")
+            hasher.update(_PACK_BI_LE(4, len(token_ids)))
+            hasher.update(raw)
+            return
+        if dt_str == "int64" and _IS_LITTLE_ENDIAN and (flags is None or getattr(flags, "c_contiguous", False)):
+            if len(token_ids) == 0 or (
+                hasattr(token_ids, "min")
+                and int(token_ids.min()) >= -2147483648
+                and int(token_ids.max()) <= 2147483647
+            ):
+                arr32 = token_ids.astype("<i4", copy=False)
+                hasher.update(_PACK_BI_LE(4, len(arr32)))
+                hasher.update(memoryview(arr32).cast("B"))
+                return
+            raw = memoryview(token_ids).cast("B")
+            hasher.update(_PACK_BI_LE(8, len(token_ids)))
+            hasher.update(raw)
+            return
+
+    n = len(token_ids)
+    try:
+        arr = array.array("i", token_ids)
+        if not _IS_LITTLE_ENDIAN:
+            arr.byteswap()
+        hasher.update(_PACK_BI_LE(4, n))
+        hasher.update(memoryview(arr).cast("B"))
+    except OverflowError:
+        arr64 = array.array("q", token_ids)
+        if not _IS_LITTLE_ENDIAN:
+            arr64.byteswap()
+        hasher.update(_PACK_BI_LE(8, n))
+        hasher.update(memoryview(arr64).cast("B"))
+
+
+def _update_extra_keys_v2(hasher: hashlib._Hash, extra_keys: tuple[Any, ...] | None) -> None:
+    """Length-prefixed framing distinguishing None vs () vs tuple contents."""
+    if extra_keys is None:
+        hasher.update(b"\x00")
+        return
+    hasher.update(b"\x01")
+    hasher.update(_PACK_U32_LE(len(extra_keys)))
+    for ek in extra_keys:
+        ek_bytes = ek if isinstance(ek, (bytes, bytearray, memoryview)) else repr(ek).encode("utf-8")
+        hasher.update(_PACK_U32_LE(len(ek_bytes)))
+        hasher.update(ek_bytes)
+
+
+def _extract_tokens_for_hash(token_ids: Any) -> Tuple[List[int], bytes]:
+    """Normalize any token sequence/buffer/duck-ndarray into (int_list, overflow64_bytes)."""
+    if isinstance(token_ids, TokenSpan):
+        vals = list(token_ids)
+    elif isinstance(token_ids, memoryview):
+        vals = list(token_ids)
+    elif hasattr(token_ids, "dtype") and hasattr(token_ids, "tobytes"):
+        dt_str = str(token_ids.dtype)
+        try:
+            mv = memoryview(token_ids)
+            if dt_str == "int32":
+                vals = list(mv.cast("i"))
+            elif dt_str == "int64":
+                vals = list(mv.cast("q"))
+            else:
+                vals = [int(x) for x in token_ids]
+        except (TypeError, ValueError):
+            vals = [int(x) for x in token_ids]
+    else:
+        vals = [int(x) for x in token_ids]
+
+    has_i64_overflow = any(t < -2147483648 or t > 2147483647 for t in vals)
+    if has_i64_overflow:
+        arr64 = array.array("q", vals)
+        if not _IS_LITTLE_ENDIAN:
+            arr64.byteswap()
+        return vals, arr64.tobytes()
+    return vals, b""
 
 
 def compute_block_hash(
     parent_hash: Optional[BlockHash],
-    token_ids: List[int],
+    token_ids: Any,
     extra_keys: Optional[Tuple[Any, ...]] = None,
     model_name: Optional[str] = None,
+    *,
+    domain_sep: str = DOMAIN_BLK_V2,
+    flags: int = HASH_FLAG_COMMITTED_ONLY,
+    tenant_id: str = "",
+    cache_salt: str = "",
+    model_revision: str = "",
+    weight_fingerprint: bytes = b"",
+    tokenizer_sha256: bytes = b"",
+    tokenizer_fp: str = "",
+    kv_quant_format: str = "",
+    quant_cfg: str = "",
+    numerics: str = "",
+    numerics_rev: str = "",
+    lora_sig: str = "",
+    ced_mode: str = "",
+    cache_layout_id: str = "",
+    payload_layout: str = "",
+    rope_theta: float = 10000.0,
+    compress_rope_theta: float = 10000.0,
+    original_seq_len: int = 0,
+    rope_factor: float = 1.0,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+    max_seq_len: int = 0,
+    swa_window_size: int = 128,
+    block_size: int | None = None,
+    is_tail: bool = False,
+    block_start: int = 0,
+    extra_key_token_start: int | None = None,
+    has_image_mask: bool = False,
+    vision_feature_hash: bytes = b"",
+    image_mask_digest: bytes = b"",
+    quant_mode: str = "",
+    extra_key_ranges: list[tuple[Any, ...]] | None = None,
 ) -> BlockHash:
+    """Compute canonical length-framed binary ``<i4`` SHA-256 block hash (HashVersion=2 / Format ``"6"``).
+
+    Unifies UP7-P6 ascending-tag TLV HashVersion=2 with UP4-P7 RT2-D5-09 header fields,
+    full overlapping extra-key range provenance (zero clip_ambiguity), and UP3-P1
+    memoryview / duck-ndarray / int64-overflow parity.
     """
-    Compute hash for a block based on its content and parent block.
+    vals, overflow64 = _extract_tokens_for_hash(token_ids)
+    n_tokens = len(vals)
 
-    This enables prefix caching by creating a chain of hashes where
-    each block's hash depends on all previous blocks (similar to vLLM).
+    effective_flags = int(flags)
+    if has_image_mask:
+        effective_flags |= HASH_FLAG_HAS_IMAGE_MASK
+    # Distinguish parent_hash=None vs parent_hash=b"" (UP4-P7 zero-collision invariant).
+    if parent_hash is not None and len(parent_hash) == 0:
+        effective_flags |= 0x100
+    # Distinguish extra_keys=None vs extra_keys=() (UP3-P1 framing invariant).
+    if extra_keys is not None and len(extra_keys) == 0 and extra_key_ranges is None:
+        effective_flags |= 0x200
 
-    Args:
-        parent_hash: Hash of the previous block, or None for first block
-        token_ids: Token IDs in this block
-        extra_keys: Additional keys (e.g., LoRA, multimodal)
-        model_name: Model name for cache isolation between different models
-
-    Returns:
-        Content-based hash for this block
-    """
-    hasher = hashlib.sha256()
-
-    # Include model name first to isolate caches between different models
-    if model_name:
-        hasher.update(model_name.encode("utf-8"))
-
-    # Include parent hash for chain
-    if parent_hash:
-        hasher.update(parent_hash)
+    if block_size is None:
+        eff_block_size = n_tokens
+    elif is_tail:
+        eff_block_size = n_tokens
+        if int(block_size) == n_tokens:
+            effective_flags |= 0x400
     else:
-        # Use fixed seed for reproducibility
-        hasher.update(b"omlx-root")
+        eff_block_size = int(block_size)
 
-    # Include token content
-    hasher.update(bytes(str(tuple(token_ids)), "utf-8"))
+    eff_tenant = tenant_id
+    if cache_salt:
+        eff_tenant = f"{eff_tenant}|salt={cache_salt}" if eff_tenant else f"salt={cache_salt}"
+    eff_tok_sha = tokenizer_sha256
+    if tokenizer_fp and not eff_tok_sha:
+        eff_tok_sha = hashlib.sha256(f"tok_fp:{tokenizer_fp}".encode("utf-8")).digest()
+    elif tokenizer_fp:
+        eff_tok_sha = hashlib.sha256(eff_tok_sha + f"|tok_fp:{tokenizer_fp}".encode("utf-8")).digest()
+    eff_kv_quant = kv_quant_format
+    if quant_cfg:
+        eff_kv_quant = f"{eff_kv_quant}|qcfg={quant_cfg}" if eff_kv_quant else f"qcfg={quant_cfg}"
+    eff_numerics = numerics
+    if numerics_rev:
+        eff_numerics = f"{eff_numerics}|nrev={numerics_rev}" if eff_numerics else f"nrev={numerics_rev}"
+    eff_layout = cache_layout_id
+    if payload_layout:
+        eff_layout = f"{eff_layout}|playout={payload_layout}" if eff_layout else f"playout={payload_layout}"
+    eff_lora = lora_sig
+    if ced_mode:
+        eff_lora = f"{eff_lora}|ced={ced_mode}" if eff_lora else f"ced={ced_mode}"
 
-    # Include extra keys if present
-    if extra_keys:
-        hasher.update(bytes(str(extra_keys), "utf-8"))
+    v2_ranges: list[tuple[int, bytes | tuple[Any, ...]]] | None = None
+    if extra_key_ranges is not None or extra_key_token_start is not None:
+        resolved = resolve_block_extra_key_ranges(
+            block_start,
+            block_start + n_tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
+        if resolved:
+            v2_ranges = [(0, _encode_extra_key_ranges_v6(resolved))]
+    elif extra_keys:
+        ek_buf = bytearray()
+        _encode_canonical_value(extra_keys, ek_buf)
+        v2_ranges = [(0, bytes(ek_buf))]
 
-    return BlockHash(hasher.digest())
+    if overflow64:
+        overflow_entry = (max(0, n_tokens), b"i64:" + overflow64)
+        v2_ranges = list(v2_ranges) + [overflow_entry] if v2_ranges else [overflow_entry]
+
+    ctx = HashV2Context(
+        domain_sep=domain_sep,
+        flags=effective_flags,
+        tenant_id=eff_tenant,
+        model_name=model_name or "",
+        model_revision=model_revision,
+        weight_fingerprint=weight_fingerprint,
+        tokenizer_sha256=eff_tok_sha,
+        kv_quant_format=eff_kv_quant,
+        numerics=eff_numerics,
+        lora_sig=eff_lora,
+        cache_layout_id=eff_layout,
+        rope_theta=rope_theta,
+        compress_rope_theta=compress_rope_theta,
+        original_seq_len=original_seq_len,
+        rope_factor=rope_factor,
+        beta_fast=beta_fast,
+        beta_slow=beta_slow,
+        max_seq_len=max_seq_len,
+        swa_window_size=swa_window_size,
+        block_size=eff_block_size,
+        has_image_mask=has_image_mask,
+        vision_feature_hash=vision_feature_hash,
+        image_mask_digest=image_mask_digest,
+        quant_mode=quant_mode,
+    )
+    digest = compute_hash_v2(
+        ctx,
+        bytes(parent_hash) if parent_hash is not None else None,
+        vals,
+        extra_keys=None,
+        extra_key_ranges=v2_ranges,
+    )
+    return BlockHash(digest)
 
 
 # =============================================================================
@@ -166,6 +570,9 @@ class CacheBlock:
     # Metadata
     token_count: int = 0
     last_access: float = field(default_factory=time.time)
+    # UP6-P8: Single-owner GPU-resident sealed paired-page pin count (managed ONLY
+    # by BlockAwarePrefixCache._v41_pin_lock; 0 for non-V4.1 or unpinned blocks).
+    v41_gpu_pin_refcount: int = 0
 
     def is_full(self, block_size: int) -> bool:
         """Check if block is at capacity."""
@@ -390,58 +797,151 @@ class BlockHashToBlockMap:
     """
 
     def __init__(self) -> None:
-        self._cache: Dict[BlockHash, CacheBlock | Dict[int, CacheBlock]] = {}
+        self._radix_index = PrefixRadixIndex()
+        # Authoritative storage keyed strictly by radix node handle (no duplicate hash dict).
+        self._nodes: dict[int, CacheBlock | dict[int, CacheBlock]] = {}
+        self._node_hashes: dict[int, BlockHash] = {}
+        # O(1) reverse map from normalized 32 B radix key -> node handle.
+        self._key_to_handle: dict[bytes, int] = {}
+
+    @staticmethod
+    def _to_index_key(block_hash: BlockHash) -> bytes:
+        raw = bytes(block_hash)
+        if len(raw) == 32:
+            return raw
+        return hashlib.sha256(raw).digest()
 
     def get_block(self, block_hash: BlockHash) -> Optional[CacheBlock]:
-        """Get any block with the given hash."""
-        blocks = self._cache.get(block_hash)
+        """Look up block authoritatively via slab-indexed PrefixRadixIndex."""
+        res = self._radix_index.lookup(self._to_index_key(block_hash))
+        if res is None:
+            return None
+        handle = int(res["handle"])
+        blocks = self._nodes.get(handle)
         if blocks is None:
             return None
         if isinstance(blocks, CacheBlock):
             return blocks
         if isinstance(blocks, dict):
-            return next(iter(blocks.values()))
+            return next(iter(blocks.values()), None)
         return None
 
-    def insert(self, block_hash: BlockHash, block: CacheBlock) -> None:
-        """Insert a block into the cache."""
-        existing = self._cache.get(block_hash)
+    def insert(
+        self,
+        block_hash: BlockHash,
+        block: CacheBlock,
+        *,
+        parent_handle: int = 0,
+        prefix_len: int = 0,
+        byte_size: int = 1,
+    ) -> int:
+        """Insert a block into authoritative PrefixRadixIndex + handle map."""
+        idx_key = self._to_index_key(block_hash)
+        handle = int(
+            self._radix_index.insert(
+                idx_key,
+                parent_handle=parent_handle,
+                block_id=int(block.block_id),
+                token_count=int(block.token_count),
+                prefix_len=int(prefix_len or block.token_count),
+                byte_size=max(1, int(byte_size)),
+                now_ns=time.monotonic_ns(),
+            )
+        )
+        self._node_hashes[handle] = block_hash
+        self._key_to_handle[idx_key] = handle
+        existing = self._nodes.get(handle)
         if existing is None:
-            self._cache[block_hash] = block
+            self._nodes[handle] = block
         elif isinstance(existing, CacheBlock):
-            self._cache[block_hash] = {
-                existing.block_id: existing,
-                block.block_id: block,
-            }
+            if existing.block_id == block.block_id:
+                self._nodes[handle] = block
+            else:
+                self._nodes[handle] = {
+                    existing.block_id: existing,
+                    block.block_id: block,
+                }
         elif isinstance(existing, dict):
             existing[block.block_id] = block
+        self._radix_index.set_ref_count(idx_key, max(0, int(block.ref_count)))
+        self._radix_index.set_pinned(idx_key, block.ref_count > 0)
+        return handle
 
     def pop(self, block_hash: BlockHash, block_id: int) -> Optional[CacheBlock]:
-        """Remove and return a specific block from the cache."""
-        blocks = self._cache.pop(block_hash, None)
+        """Remove and return a specific block from authoritative radix index."""
+        idx_key = self._to_index_key(block_hash)
+        res = self._radix_index.lookup(idx_key)
+        if res is None:
+            return None
+        handle = int(res["handle"])
+        blocks = self._nodes.get(handle)
         if blocks is None:
             return None
 
         if isinstance(blocks, CacheBlock):
             if blocks.block_id == block_id:
+                self._nodes.pop(handle, None)
+                self._node_hashes.pop(handle, None)
+                self._key_to_handle.pop(idx_key, None)
+                self._radix_index.remove_force(idx_key)
                 return blocks
-            # Wrong block ID, put it back
-            self._cache[block_hash] = blocks
             return None
 
         if isinstance(blocks, dict):
             block = blocks.pop(block_id, None)
-            if blocks:  # Still has other blocks
-                self._cache[block_hash] = blocks
+            if not blocks:
+                self._nodes.pop(handle, None)
+                self._node_hashes.pop(handle, None)
+                self._key_to_handle.pop(idx_key, None)
+                self._radix_index.remove_force(idx_key)
             return block
 
         return None
 
+    def remove_hash(self, block_hash: BlockHash | bytes) -> bool:
+        """Hash-only removal cleaning radix node, handle map, and reverse index."""
+        idx_key = self._to_index_key(BlockHash(bytes(block_hash)))
+        handle = self._key_to_handle.pop(idx_key, None)
+        if handle is not None:
+            self._nodes.pop(handle, None)
+            self._node_hashes.pop(handle, None)
+        removed = bool(self._radix_index.remove_force(idx_key))
+        return removed or (handle is not None)
+
+    def set_ref_count(self, block_hash: BlockHash, ref_count: int) -> bool:
+        """Mirror block reference count into leaf-first eviction tracker."""
+        return self._radix_index.set_ref_count(self._to_index_key(block_hash), ref_count)
+
+    def set_pinned(self, block_hash: BlockHash, pinned: bool) -> bool:
+        """Pin/unpin a block hash against leaf-first eviction."""
+        return self._radix_index.set_pinned(self._to_index_key(block_hash), pinned)
+
+    def pop_leaf_eviction_candidate(
+        self,
+    ) -> tuple[BlockHash, CacheBlock | dict[int, CacheBlock] | None] | None:
+        """Pop one O(1) leaf-first eviction candidate and drop its handle mapping."""
+        idx_key = self._radix_index.pop_leaf_eviction_candidate()
+        if idx_key is None:
+            return None
+        handle = self._key_to_handle.pop(idx_key, None)
+        if handle is not None:
+            bh = self._node_hashes.pop(handle, BlockHash(idx_key))
+            entry = self._nodes.pop(handle, None)
+            return bh, entry
+        return BlockHash(idx_key), None
+
+    def radix_stats(self) -> dict[str, Any]:
+        """Return radix index / Hazard Pointer statistics."""
+        return self._radix_index.stats()
+
     def __len__(self) -> int:
-        return len(self._cache)
+        return len(self._nodes)
 
     def clear(self) -> None:
-        self._cache.clear()
+        self._nodes.clear()
+        self._node_hashes.clear()
+        self._key_to_handle.clear()
+        self._radix_index.clear()
 
 
 # =============================================================================
@@ -465,11 +965,39 @@ class BlockTable:
     request_id: str
     block_ids: List[int] = field(default_factory=list)
     num_tokens: int = 0
+    block_hashes: list[BlockHash] = field(default_factory=list)
 
-    def add_block(self, block_id: int, num_tokens: int) -> None:
+    def add_block(
+        self,
+        block_id: int,
+        num_tokens: int,
+        block_hash: BlockHash | None = None,
+    ) -> None:
         """Add a block to the table."""
         self.block_ids.append(block_id)
         self.num_tokens += num_tokens
+        if block_hash is not None:
+            self.block_hashes.append(block_hash)
+
+    def truncate_to_tokens(self, kept_tokens: int, block_size: int) -> None:
+        """vllm#61160: truncate block_hashes/block_ids strictly on rewind/abort/peel."""
+        kept = max(0, int(kept_tokens))
+        bs = max(1, int(block_size))
+        keep_full = kept // bs
+        if len(self.block_hashes) > keep_full:
+            del self.block_hashes[keep_full:]
+        if len(self.block_ids) > keep_full:
+            del self.block_ids[keep_full:]
+        self.num_tokens = min(self.num_tokens, kept)
+
+    def publish_committed_hashes(
+        self, committed_slot_pos: int, block_size: int
+    ) -> list[BlockHash]:
+        """vllm#53912: expose block hashes strictly up to committed slot_pos."""
+        if committed_slot_pos < 0 or block_size <= 0:
+            return []
+        committed_blocks = (int(committed_slot_pos) + 1) // int(block_size)
+        return self.block_hashes[:committed_blocks]
 
     def __len__(self) -> int:
         return len(self.block_ids)
@@ -480,6 +1008,7 @@ class BlockTable:
             request_id=new_request_id,
             block_ids=self.block_ids.copy(),
             num_tokens=self.num_tokens,
+            block_hashes=self.block_hashes.copy(),
         )
 
 
@@ -581,6 +1110,8 @@ class PagedCacheManager(CacheManager):
         self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
         # Tails shared across conversations, capped apart from ordinary tails.
         self._shared_tails: set[BlockHash] = set()
+        # Single shared source of live HashVersion=2 kwargs (no split-brain hashing).
+        self._hash_v2_kwargs_provider: Callable[[], dict[str, Any]] | None = None
 
         logger.info(
             f"PagedCacheManager initialized: block_size={block_size}, "
@@ -778,6 +1309,13 @@ class PagedCacheManager(CacheManager):
                 return False  # Never free null block
 
             block.ref_count -= 1
+            if block.block_hash is not None:
+                self.cached_block_hash_to_block.set_ref_count(
+                    block.block_hash, max(0, block.ref_count)
+                )
+                self.cached_block_hash_to_block.set_pinned(
+                    block.block_hash, block.ref_count > 0
+                )
 
             if block.ref_count <= 0:
                 # Remove from hash cache
@@ -803,6 +1341,39 @@ class PagedCacheManager(CacheManager):
 
             return False
 
+    def set_hash_v2_kwargs_provider(
+        self, provider: Callable[[], dict[str, Any]] | None
+    ) -> None:
+        """Register the single live HashVersion=2 context kwargs provider."""
+        self._hash_v2_kwargs_provider = provider
+
+    def _compute_chain_block_hash(
+        self,
+        parent_hash: BlockHash | None,
+        token_ids: Sequence[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        *,
+        block_start: int = 0,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[Any, ...]] | None = None,
+    ) -> BlockHash:
+        extra_kw: dict[str, Any] = {}
+        if self._hash_v2_kwargs_provider is not None:
+            extra_kw = dict(self._hash_v2_kwargs_provider())
+        # Always bind block_size to the actual token slice length so partial/tail
+        # blocks never inherit self.block_size and split-brain against prefix_cache.
+        extra_kw["block_size"] = len(token_ids)
+        return compute_block_hash(
+            parent_hash,
+            token_ids,
+            extra_keys=extra_keys,
+            model_name=self.model_name,
+            block_start=block_start,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+            **extra_kw,
+        )
+
     def touch(self, blocks: Iterable[CacheBlock]) -> None:
         """
         Touch blocks to prevent eviction (cache hit, vLLM style).
@@ -826,10 +1397,42 @@ class PagedCacheManager(CacheManager):
 
                 block.ref_count += 1
                 block.touch()
+                if block.block_hash is not None:
+                    self.cached_block_hash_to_block.set_ref_count(
+                        block.block_hash, block.ref_count
+                    )
+                    self.cached_block_hash_to_block.set_pinned(block.block_hash, True)
 
     # =========================================================================
     # Reference Counting
     # =========================================================================
+
+    def evict_leaf_candidate(self) -> BlockHash | None:
+        """Evict one unreferenced leaf block via O(1) radix leaf-first eviction."""
+        with self._lock:
+            popped = self.cached_block_hash_to_block.pop_leaf_eviction_candidate()
+            if popped is None:
+                return None
+            bh, entry = popped
+            blks: list[CacheBlock] = []
+            if isinstance(entry, CacheBlock):
+                blks = [entry]
+            elif isinstance(entry, dict):
+                blks = list(entry.values())
+            for blk in blks:
+                blk.reset_hash()
+                if blk.ref_count <= 0 and blk.block_id in self.allocated_blocks:
+                    self.stats.total_tokens_cached = max(
+                        0, self.stats.total_tokens_cached - blk.token_count
+                    )
+                    blk.token_count = 0
+                    del self.allocated_blocks[blk.block_id]
+                    self.free_block_queue.append(blk)
+                    self.stats.allocated_blocks -= 1
+                    self.stats.free_blocks += 1
+            self.stats.evictions += 1
+            self._notify_hash_dropped(bh)
+            return bh
 
     def increment_ref(self, block_id: int) -> bool:
         """Increment reference count for a block."""
@@ -840,6 +1443,11 @@ class PagedCacheManager(CacheManager):
             block = self.allocated_blocks[block_id]
             block.ref_count += 1
             block.touch()
+            if block.block_hash is not None:
+                self.cached_block_hash_to_block.set_ref_count(
+                    block.block_hash, block.ref_count
+                )
+                self.cached_block_hash_to_block.set_pinned(block.block_hash, True)
 
             if block.ref_count == 2:
                 self.stats.shared_blocks += 1
@@ -873,6 +1481,10 @@ class PagedCacheManager(CacheManager):
                 return None
             block.ref_count += 1
             block.touch()
+            self.cached_block_hash_to_block.set_ref_count(
+                expected_hash, block.ref_count
+            )
+            self.cached_block_hash_to_block.set_pinned(expected_hash, True)
             if block.ref_count == 2:
                 self.stats.shared_blocks += 1
             return block
@@ -904,6 +1516,13 @@ class PagedCacheManager(CacheManager):
                 if block.ref_count > 0:
                     block.ref_count -= 1
                     released += 1
+                    if block.block_hash is not None:
+                        self.cached_block_hash_to_block.set_ref_count(
+                            block.block_hash, block.ref_count
+                        )
+                        self.cached_block_hash_to_block.set_pinned(
+                            block.block_hash, block.ref_count > 0
+                        )
 
                     if block.ref_count == 1:
                         self.stats.shared_blocks = max(0, self.stats.shared_blocks - 1)
@@ -938,10 +1557,12 @@ class PagedCacheManager(CacheManager):
     def cache_full_blocks(
         self,
         blocks: List[CacheBlock],
-        token_ids: List[int],
+        token_ids: Sequence[int],
         num_cached_blocks: int,
         num_full_blocks: int,
         extra_keys: Optional[Tuple[Any, ...]] = None,
+        extra_key_token_start: Optional[int] = None,
+        extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
     ) -> None:
         """
         Cache full blocks for prefix caching (vLLM style).
@@ -954,6 +1575,8 @@ class PagedCacheManager(CacheManager):
             num_cached_blocks: Number of blocks already cached
             num_full_blocks: Number of full blocks to cache
             extra_keys: Additional keys for hash (e.g., VLM image hash)
+            extra_key_token_start: Optional start offset for ``extra_keys``
+            extra_key_ranges: Optional sorted ranges covering multimodal segments
         """
         if not self.enable_caching:
             return
@@ -978,25 +1601,29 @@ class PagedCacheManager(CacheManager):
                 end = start + self.block_size
                 block_tokens = token_ids[start:end]
 
-                # Compute chain hash
-                block_hash = compute_block_hash(
-                    parent_hash, block_tokens,
-                    extra_keys=extra_keys, model_name=self.model_name,
+                # Compute chain hash via single shared HashVersion=2 context.
+                block_hash = self._compute_chain_block_hash(
+                    parent_hash,
+                    block_tokens,
+                    extra_keys=extra_keys,
+                    block_start=start,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
                 )
                 block.block_hash = block_hash
                 block.token_count = len(block_tokens)
 
-                # Add to cache
+                # Add to cache (insert syncs ref_count/pinned to radix index)
                 self.cached_block_hash_to_block.insert(block_hash, block)
 
                 parent_hash = block_hash
 
     def get_computed_blocks(
         self,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
-        extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
     ) -> Tuple[List[CacheBlock], int]:
         """
         Find cached blocks for a token prefix (vLLM style).
@@ -1022,17 +1649,16 @@ class PagedCacheManager(CacheManager):
                 start = i * self.block_size
                 end = start + self.block_size
                 block_tokens = token_ids[start:end]
-                block_extra_keys = resolve_block_extra_keys(
-                    end,
+
+                # Compute expected hash via single shared HashVersion=2 context
+                # with full overlapping range provenance.
+                block_hash = self._compute_chain_block_hash(
+                    parent_hash,
+                    block_tokens,
                     extra_keys=extra_keys,
+                    block_start=start,
                     extra_key_token_start=extra_key_token_start,
                     extra_key_ranges=extra_key_ranges,
-                )
-
-                # Compute expected hash
-                block_hash = compute_block_hash(
-                    parent_hash, block_tokens,
-                    extra_keys=block_extra_keys, model_name=self.model_name,
                 )
 
                 # Look up in cache
@@ -1057,7 +1683,8 @@ class PagedCacheManager(CacheManager):
 
                 if cached_block is None:
                     self.stats.misses += 1
-                    break  # Cache miss, stop here
+                    # Block-0 (or interior) miss breaks chained hash walk immediately.
+                    break
 
                 cached_blocks.append(cached_block)
                 parent_hash = block_hash
@@ -1088,9 +1715,13 @@ class PagedCacheManager(CacheManager):
 
     def find_cached_block(
         self,
-        tokens: List[int],
+        tokens: Sequence[int],
         parent_hash: Optional[BlockHash] = None,
         extra_keys: Optional[Tuple[Any, ...]] = None,
+        *,
+        block_start: int = 0,
+        extra_key_token_start: Optional[int] = None,
+        extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
     ) -> Optional[CacheBlock]:
         """
         Find a cached block matching the given tokens using chain hash.
@@ -1099,6 +1730,9 @@ class PagedCacheManager(CacheManager):
             tokens: Token IDs to look up
             parent_hash: Hash of the parent block (for chain), or None for first block
             extra_keys: Additional keys for hash (e.g., VLM image hash)
+            block_start: Absolute token start index for range provenance
+            extra_key_token_start: Optional start offset for ``extra_keys``
+            extra_key_ranges: Optional sorted ranges covering multimodal segments
 
         Returns:
             Cached block if found, None otherwise
@@ -1107,9 +1741,13 @@ class PagedCacheManager(CacheManager):
             return None
 
         with self._lock:
-            block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
-                model_name=self.model_name,
+            block_hash = self._compute_chain_block_hash(
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
+                block_start=block_start,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
             )
             block = self.cached_block_hash_to_block.get_block(block_hash)
             if block:
@@ -1123,9 +1761,13 @@ class PagedCacheManager(CacheManager):
     def register_block_hash(
         self,
         block: CacheBlock,
-        tokens: List[int],
+        tokens: Sequence[int],
         parent_hash: Optional[BlockHash] = None,
         extra_keys: Optional[Tuple[Any, ...]] = None,
+        *,
+        block_start: int = 0,
+        extra_key_token_start: Optional[int] = None,
+        extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
     ) -> None:
         """
         Register a block's hash for deduplication using chain hash.
@@ -1135,14 +1777,21 @@ class PagedCacheManager(CacheManager):
             tokens: Token IDs in this block
             parent_hash: Hash of the parent block (for chain), or None for first block
             extra_keys: Additional keys for hash (e.g., VLM image hash)
+            block_start: Absolute token start index for range provenance
+            extra_key_token_start: Optional start offset for ``extra_keys``
+            extra_key_ranges: Optional sorted ranges covering multimodal segments
         """
         if not self.enable_caching:
             return
 
         with self._lock:
-            block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
-                model_name=self.model_name,
+            block_hash = self._compute_chain_block_hash(
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
+                block_start=block_start,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
             )
             block.block_hash = block_hash
             self.cached_block_hash_to_block.insert(block_hash, block)
@@ -1199,12 +1848,12 @@ class PagedCacheManager(CacheManager):
 
     def _match_tail_block(
         self,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         parent_hash: Optional[BlockHash],
         start: int,
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
-        extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        extra_key_ranges: Optional[List[Tuple[Any, ...]]] = None,
     ) -> Optional[CacheBlock]:
         """Find the longest tail block that prefixes ``token_ids[start:]``.
 
@@ -1218,16 +1867,13 @@ class PagedCacheManager(CacheManager):
             if length > remaining:
                 continue
             end = start + length
-            expected = compute_block_hash(
+            expected = self._compute_chain_block_hash(
                 parent_hash,
                 token_ids[start:end],
-                extra_keys=resolve_block_extra_keys(
-                    end,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                ),
-                model_name=self.model_name,
+                extra_keys=extra_keys,
+                block_start=start,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
             )
             if expected != tail_hash:
                 continue
@@ -1296,6 +1942,8 @@ class PagedCacheManager(CacheManager):
         """Add a block to a block table."""
         with self._lock:
             table.block_ids.append(block.block_id)
+            if block.block_hash is not None:
+                table.block_hashes.append(block.block_hash)
             block.token_count = tokens_in_block
             table.num_tokens += tokens_in_block
             self.stats.total_tokens_cached += tokens_in_block
@@ -1407,6 +2055,13 @@ class PagedCacheManager(CacheManager):
         new_block.block_hash = source_block.block_hash
 
         source_block.ref_count -= 1
+        if source_block.block_hash is not None:
+            self.cached_block_hash_to_block.set_ref_count(
+                source_block.block_hash, max(0, source_block.ref_count)
+            )
+            self.cached_block_hash_to_block.set_pinned(
+                source_block.block_hash, source_block.ref_count > 0
+            )
         if source_block.ref_count == 1:
             self.stats.shared_blocks -= 1
 

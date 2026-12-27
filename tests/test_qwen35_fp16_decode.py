@@ -15,7 +15,9 @@ from mlx_vlm.speculative.cache_state import start_speculative_cache
 
 from omlx.patches import qwen35_gdn_prework as prework
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 
 @pytest.fixture(autouse=True)

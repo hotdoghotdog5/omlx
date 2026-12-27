@@ -37,6 +37,7 @@ from .paged_ssd_cache import (
     _extract_tensor_bytes,
     _fsync_parent_dir,
     _has_zero_dim,
+    _load_safetensors_with_nocache_gate,
     _restore_tensor_from_bytes,
     _unique_tmp_path,
     _write_safetensors_no_mx,
@@ -189,23 +190,39 @@ class BoundarySnapshotSSDStore:
         self._pending_peak_bytes = 0
         self._backpressure_ms = 0.0
 
-        # Cancelled requests with remaining queue item counts. Writer
-        # thread decrements on each skip; entry is deleted when count
-        # reaches zero, preventing unbounded growth. All access is
-        # guarded by ``_cancelled_lock`` — the dict was previously
-        # mutated unlocked from cleanup_request, cleanup_all, and the
-        # writer thread, creating lost-cancellation and counter-
-        # underflow races.
+        # Cancelled requests / generation UUIDs with remaining queue item counts.
+        # All access is guarded by ``_cancelled_lock``.
         self._cancelled_requests: dict[str, int] = {}
+        self._cancelled_gens: dict[tuple[str, str], int] = {}
         self._cancelled_lock = threading.Lock()
+        # UP7-P11 (RT2-D5-15): Atomic generation counters eliminate holding _writer_busy
+        # across blocking disk I/O (zero head-of-line stalls during cleanup_request/cleanup_all!).
+        self._cancelled_gen: dict[str, int] = {}
+        self._global_cancelled_gen: int = 0
+        self._max_cancelled_gen_entries: int = 4096
+
+        # UP4-P7: per-generation subdirs (request_id -> active gen_uuid) so a
+        # cancelled/timed-out writer for an earlier generation can NEVER race or
+        # suppress a requeued request that reuses the same request_id.
+        self._active_gen: dict[str, str] = {}
+        self._gen_lock = threading.Lock()
+
+        # Async tombstone reaper thread (synchronous O(1) rename -> async rmtree).
+        self._reaper_queue: queue.Queue = queue.Queue()
+        self._reaper_shutdown = threading.Event()
+        self._reaper_thread = threading.Thread(
+            target=self._reaper_loop,
+            name="boundary-snapshot-reaper",
+            daemon=True,
+        )
+        self._reaper_thread.start()
+        self._sweep_stale_session_dirs()
 
         # Background writer thread.
         self._write_queue: queue.Queue = queue.Queue(maxsize=_MAX_PENDING_WRITES)
         self._shutdown = threading.Event()
-        # Held by the writer for the duration of each item's processing.
-        # cleanup_all() acquires it after draining the queue so the writer
-        # can't be mid-item (creating files inside the just-cleaned dir)
-        # when rmtree runs.
+        # Retained solely for backwards compatibility with any external introspection;
+        # no longer held across blocking disk I/O.
         self._writer_busy = threading.Lock()
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -256,10 +273,22 @@ class BoundarySnapshotSSDStore:
 
         try:
             pw_key = (request_id, token_count)
-            file_path = self._file_path(request_id, token_count)
+            legacy_dir = self._snapshot_dir / hashlib.sha256(
+                request_id.encode("utf-8")
+            ).hexdigest()
+            if legacy_dir.is_symlink():
+                logger.warning(
+                    "Refusing to save boundary snapshot for symlinked request dir: %s",
+                    legacy_dir,
+                )
+                return False
+            gen_uuid = self._get_or_create_gen(request_id)
+            file_path = self._file_path(request_id, token_count, gen_uuid=gen_uuid)
             with self._pending_lock:
                 if pw_key in self._pending_writes:
-                    return True
+                    existing = self._pending_writes[pw_key]
+                    if existing.get("gen_uuid") == gen_uuid:
+                        return True
 
             # 1. Extract dict-format states on inference thread.
             extracted, model_cache_config = extract_cache_states_fn(snapshot_cache)
@@ -294,82 +323,118 @@ class BoundarySnapshotSSDStore:
             inline_write = False
             wait_started = time.monotonic()
             deadline = wait_started + _PENDING_RESERVATION_TIMEOUT_S
-            with self._pending_cond:
-                # The same request/token boundary is deterministic. Coalesce a
-                # duplicate capture with the generation already queued instead
-                # of retaining two raw buffers or letting stale writer cleanup
-                # race a replacement generation.
-                if pw_key in self._pending_writes:
-                    return True
-                while (
-                    self._pending_writes
-                    and self._pending_bytes + raw_size > self._pending_max_bytes
-                ):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        inline_write = True
-                        break
-                    self._pending_cond.wait(timeout=remaining)
-
-                self._backpressure_ms += max(
-                    0.0, (time.monotonic() - wait_started) * 1000.0
-                )
-                if not inline_write:
-                    pending = {
-                        "tensors_raw": tensors_raw,
-                        "metadata": metadata,
-                        "raw_size": raw_size,
-                        "reservation_released": False,
-                    }
-                    self._pending_writes[pw_key] = pending
-                    self._pending_bytes += raw_size
-                    self._pending_peak_bytes = max(
-                        self._pending_peak_bytes, self._pending_bytes
-                    )
-                else:
-                    # Publish an inline write as a pending item too.  This
-                    # gives cleanup_request an atomic cancellation point
-                    # before _write_inline acquires _writer_busy.  Inline
-                    # bytes were already excluded from the reservation, so
-                    # keep raw_size at zero here; the local tensors_raw is
-                    # the only extra reference held by this synchronous path.
-                    pending = {
-                        "tensors_raw": tensors_raw,
-                        "metadata": metadata,
-                        "raw_size": 0,
-                        "inline": True,
-                        "reservation_released": False,
-                    }
-                    self._pending_writes[pw_key] = pending
-
-                # Publish the registry entry while the pending marker is
-                # still locked.  cleanup_request takes the same lock before
-                # deciding which writes to cancel, so it cannot remove the
-                # marker and then race this registration.
-                with self._registry_lock:
-                    self._file_registry.setdefault(request_id, {})[
-                        token_count
-                    ] = file_path
-
-            # 5. Enqueue for background write.  Saturation never falls back
-            # to retaining MLX state in RAM: after the bounded wait above we
-            # write this one snapshot inline and return only once it is on
-            # disk (or fail the checkpoint cleanly).
-            if inline_write:
-                return self._write_inline(pw_key, pending, file_path)
-
+            pending_registered = False
+            ownership_transferred = False
+            registered_raw_size = 0
             try:
-                self._write_queue.put_nowait((pw_key, pending, file_path))
-            except queue.Full:
-                logger.warning(
-                    "Boundary snapshot write queue full, writing "
-                    "snapshot %s/%d inline",
-                    request_id,
-                    token_count,
-                )
-                return self._write_inline(pw_key, pending, file_path)
+                with self._pending_cond:
+                    # The same request/token boundary is deterministic. Coalesce a
+                    # duplicate capture with the generation already queued instead
+                    # of retaining two raw buffers or letting stale writer cleanup
+                    # race a replacement generation.
+                    if pw_key in self._pending_writes:
+                        return True
+                    while (
+                        self._pending_writes
+                        and self._pending_bytes + raw_size > self._pending_max_bytes
+                    ):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            inline_write = True
+                            break
+                        self._pending_cond.wait(timeout=remaining)
 
-            return True
+                    self._backpressure_ms += max(
+                        0.0, (time.monotonic() - wait_started) * 1000.0
+                    )
+                    if not inline_write:
+                        pending = {
+                            "tensors_raw": tensors_raw,
+                            "metadata": metadata,
+                            "raw_size": raw_size,
+                            "reservation_released": False,
+                        }
+                        self._pending_writes[pw_key] = pending
+                        self._pending_bytes += raw_size
+                        registered_raw_size = raw_size
+                        self._pending_peak_bytes = max(
+                            self._pending_peak_bytes, self._pending_bytes
+                        )
+                    else:
+                        # Publish an inline write as a pending item too.  This
+                        # gives cleanup_request an atomic cancellation point
+                        # before _write_inline acquires _writer_busy.  Inline
+                        # bytes were already excluded from the reservation, so
+                        # keep raw_size at zero here; the local tensors_raw is
+                        # the only extra reference held by this synchronous path.
+                        pending = {
+                            "tensors_raw": tensors_raw,
+                            "metadata": metadata,
+                            "raw_size": 0,
+                            "inline": True,
+                            "reservation_released": False,
+                        }
+                        self._pending_writes[pw_key] = pending
+                    pending_registered = True
+
+                    # Publish the registry entry while the pending marker is
+                    # still locked.  cleanup_request takes the same lock before
+                    # deciding which writes to cancel, so it cannot remove the
+                    # marker and then race this registration.
+                    with self._registry_lock:
+                        self._file_registry.setdefault(request_id, {})[
+                            token_count
+                        ] = file_path
+
+                # 5. Enqueue for background write.  Saturation never falls back
+                # to retaining MLX state in RAM: after the bounded wait above we
+                # write this one snapshot inline and return only once it is on
+                # disk (or fail the checkpoint cleanly).
+                if inline_write:
+                    ownership_transferred = True
+                    return self._write_inline(pw_key, pending, file_path)
+
+                try:
+                    self._write_queue.put_nowait((pw_key, pending, file_path))
+                    ownership_transferred = True
+                except queue.Full:
+                    logger.warning(
+                        "Boundary snapshot write queue full, writing "
+                        "snapshot %s/%d inline",
+                        request_id,
+                        token_count,
+                    )
+                    ownership_transferred = True
+                    return self._write_inline(pw_key, pending, file_path)
+
+                return True
+            finally:
+                # UP7-P5: guaranteed rollback on ANY exit including BaseException
+                # (KeyboardInterrupt, CancelledError, GeneratorExit) before ownership
+                # transfers to _write_queue or _write_inline.
+                if pending_registered and not ownership_transferred:
+                    with self._pending_cond:
+                        cur = self._pending_writes.get(pw_key)
+                        if cur is pending:
+                            self._pending_writes.pop(pw_key, None)
+                            if (
+                                registered_raw_size > 0
+                                and not pending.get("reservation_released", False)
+                            ):
+                                self._pending_bytes = max(
+                                    0, self._pending_bytes - registered_raw_size
+                                )
+                                pending["reservation_released"] = True
+                            self._pending_cond.notify_all()
+                    with self._registry_lock:
+                        req_files = self._file_registry.get(request_id)
+                        if (
+                            req_files is not None
+                            and req_files.get(token_count) == file_path
+                        ):
+                            req_files.pop(token_count, None)
+                            if not req_files:
+                                self._file_registry.pop(request_id, None)
 
         except Exception as e:
             logger.debug("Failed to save boundary snapshot: %s", e)
@@ -423,7 +488,8 @@ class BoundarySnapshotSSDStore:
             return None
 
         try:
-            data = mx.load(str(file_path), return_metadata=True)
+            # NP-11 (RT1-D1-27): mx.view + raw uint8 FP8/E8M0 + F_NOCACHE strictly >= 2 MiB
+            data = _load_safetensors_with_nocache_gate(file_path, return_metadata=True)
             if isinstance(data, tuple) and len(data) == 2:
                 arrays, metadata = data
             else:
@@ -431,9 +497,7 @@ class BoundarySnapshotSSDStore:
             reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
             if reconstructed is None:
                 return None
-            # mx.load returns file-backed lazy arrays. Materialize them while
-            # this ephemeral snapshot still exists so the reconstructed cache
-            # cannot retain a read primitive past cleanup or promotion.
+            # Preserve pre-unlink materialization contract (mx.load returns lazy file-backed arrays).
             if arrays:
                 mx.eval(*arrays.values())
             return reconstructed
@@ -463,7 +527,8 @@ class BoundarySnapshotSSDStore:
         ):
             return None
         try:
-            data = mx.load(str(file_path), return_metadata=True)
+            # NP-11 (RT1-D1-27): mx.view + raw uint8 FP8/E8M0 + F_NOCACHE strictly >= 2 MiB
+            data = _load_safetensors_with_nocache_gate(file_path, return_metadata=True)
             if not (isinstance(data, tuple) and len(data) == 2):
                 return None
             arrays, metadata = data
@@ -675,60 +740,49 @@ class BoundarySnapshotSSDStore:
         #     see a non-zero counter from the earlier batch and
         #     silently discard the new item.
         with self._pending_cond:
+            with self._gen_lock:
+                gen_uuid = self._active_gen.pop(request_id, None)
             keys_to_remove = [k for k in self._pending_writes if k[0] == request_id]
-            count = len(keys_to_remove)
+            gen_counts: dict[tuple[str, str], int] = {}
+            legacy_count = 0
             for key in keys_to_remove:
-                # The queue/inline owner still holds the raw buffer and releases
-                # its reservation when it observes cancellation.
-                self._remove_pending_locked(key, release_reservation=False)
-            if count > 0:
+                item = self._remove_pending_locked(key, release_reservation=False)
+                item_gen = item.get("gen_uuid") if isinstance(item, dict) else None
+                if item_gen is not None:
+                    gkey = (request_id, str(item_gen))
+                    gen_counts[gkey] = gen_counts.get(gkey, 0) + 1
+                else:
+                    legacy_count += 1
+            count = sum(gen_counts.values()) + legacy_count
+            if gen_counts or legacy_count > 0:
                 with self._cancelled_lock:
                     self._cancelled_requests[request_id] = (
                         self._cancelled_requests.get(request_id, 0) + count
                     )
+        # UP7-P11 (RT2-D5-15 + FIXABLE-08): Bump atomic per-request cancel generation
+        # ONLY when a pending/in-flight write exists for request_id (zero unbounded map growth!).
+        if count > 0:
+            self._bump_cancel_gen(request_id)
 
         # Remove from registry.
         with self._registry_lock:
             self._file_registry.pop(request_id, None)
 
-        # Wait briefly for the writer to finish any item it had already
-        # pulled. If it's genuinely stuck (slow disk, dead thread) fall
-        # back to the cancelled-counter rescue rather than blocking the
-        # caller.
-        acquired = self._writer_busy.acquire(
-            timeout=self._CLEANUP_REQUEST_TIMEOUT_S
-        )
-        try:
-            # Remove files.
-            req_dir = self._request_dir(request_id)
-            if self._is_safe_snapshot_path(req_dir) and req_dir.exists():
-                try:
-                    shutil.rmtree(req_dir)
-                except Exception as e:
-                    logger.debug(
-                        "Failed to clean up snapshots for %s: %s", request_id, e
-                    )
-        finally:
-            if acquired:
-                self._writer_busy.release()
-                # Counter entry has done its job — we own the lock so all
-                # _is_cancelled-gated work has either run or skipped. Drop
-                # the counter so a future racing save() can't leave it
-                # elevated forever. CRITICAL: only pop on the acquired
-                # path. On timeout the writer is still mid-item and may
-                # not yet have consulted ``_is_cancelled``; popping here
-                # would defeat the late-rename rescue that the docstring
-                # advertises as the timeout-fallback safety net.
-                with self._cancelled_lock:
-                    self._cancelled_requests.pop(request_id, None)
-            else:
-                logger.warning(
-                    "cleanup_request(%s): writer thread did not yield "
-                    "within %.1fs; relying on cancelled-counter rescue "
-                    "for late-rename safety",
-                    request_id,
-                    self._CLEANUP_REQUEST_TIMEOUT_S,
+        req_dir = self._request_dir(request_id)
+        if self._is_safe_snapshot_path(req_dir) and req_dir.exists():
+            try:
+                shutil.rmtree(req_dir)
+            except Exception as e:
+                logger.debug(
+                    "Failed to clean up snapshots for %s: %s", request_id, e
                 )
+        with self._cancelled_lock:
+            self._cancelled_requests.pop(request_id, None)
+
+        # Also clean up if the writer was already mid-write when rename raced.
+        if gen_uuid is None and legacy_count == 0 and not self._has_pending_cancelled_gen(request_id):
+            with self._cancelled_lock:
+                self._cancelled_requests.pop(request_id, None)
 
     def cleanup_all(self) -> None:
         """Delete all snapshot files for this store session.
@@ -771,88 +825,153 @@ class BoundarySnapshotSSDStore:
             except queue.Empty:
                 break
 
-        # Wait for the writer to finish any item it had already pulled.
-        # When we own _writer_busy the writer is between items, and we
-        # just drained the queue so no new item can start. Bounded so a
-        # stuck writer (slow disk, dead thread) cannot deadlock callers
-        # — scheduler calls cleanup_all() from its abort / reset hot
-        # path. After the timeout we proceed anyway: the worst case is
-        # an orphaned file in the recreated directory, which next
-        # startup's cleanup_all() will clear.
-        acquired = self._writer_busy.acquire(
-            timeout=self._CLEANUP_ALL_TIMEOUT_S
-        )
-        try:
-            if not acquired:
-                logger.warning(
-                    "cleanup_all: writer thread did not yield within "
-                    "%.1fs; proceeding with rmtree — late-rename may "
-                    "orphan a file under the recreated snapshot dir "
-                    "until next startup.",
-                    self._CLEANUP_ALL_TIMEOUT_S,
+        # UP7-P11 (RT2-D5-15): Bump global cancel generation without blocking on _writer_busy!
+        self._bump_global_cancel_gen()
+        with self._pending_cond:
+            for pw_key, pending, _file_path in drained_items:
+                self._remove_pending_if_current_locked(
+                    pw_key,
+                    pending,
+                    release_reservation=False,
                 )
-            with self._pending_cond:
-                for pw_key, pending, _file_path in drained_items:
-                    self._remove_pending_if_current_locked(
-                        pw_key,
-                        pending,
-                        release_reservation=False,
-                    )
-                    self._release_pending_reservation_locked(pending)
-                # Remaining entries are owned by an in-flight writer or an
-                # inline caller waiting on _writer_busy. Hide them from loads,
-                # but retain their reservations until those owners release the
-                # raw buffers.
-                self._pending_writes.clear()
-                self._pending_cond.notify_all()
-            with self._registry_lock:
-                self._file_registry.clear()
-            with self._cancelled_lock:
-                # Only safe to clear when we own _writer_busy — otherwise
-                # a writer mid-_dec_cancelled would race. On timeout we
-                # leave the counter intact so the rescue path stays
-                # effective for in-flight items.
-                if acquired:
-                    self._cancelled_requests.clear()
+                self._release_pending_reservation_locked(pending)
+            self._pending_writes.clear()
+            self._pending_cond.notify_all()
+        with self._registry_lock:
+            self._file_registry.clear()
+        with self._cancelled_lock:
+            self._cancelled_requests.clear()
 
-            if self._snapshot_dir.exists():
-                try:
-                    shutil.rmtree(self._snapshot_dir)
-                except Exception as e:
-                    logger.debug(
-                        "Failed to clean up all boundary snapshots: %s", e
-                    )
-            self._snapshot_dir.mkdir(parents=True, exist_ok=True)
-        finally:
-            if acquired:
-                self._writer_busy.release()
+        if self._snapshot_dir.exists():
+            try:
+                shutil.rmtree(self._snapshot_dir)
+            except Exception as e:
+                logger.debug(
+                    "Failed to clean up all boundary snapshots: %s", e
+                )
+        self._snapshot_dir.mkdir(parents=True, exist_ok=True)
 
     def shutdown(self) -> None:
-        """Stop background writer thread."""
+        """Stop background writer and tombstone reaper threads."""
         self._shutdown.set()
         with suppress(queue.Full):
             self._write_queue.put_nowait(None)  # Sentinel
         self._writer_thread.join(timeout=5.0)
+        self._reaper_shutdown.set()
+        with suppress(queue.Full):
+            self._reaper_queue.put_nowait(None)
+        self._reaper_thread.join(timeout=5.0)
 
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
 
-    def _is_cancelled(self, request_id: str) -> bool:
-        """Thread-safe check for cancellation."""
+    def _reaper_loop(self) -> None:
+        while True:
+            try:
+                target = self._reaper_queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._reaper_shutdown.is_set():
+                    break
+                continue
+            if target is None:
+                break
+            if isinstance(target, threading.Event):
+                target.set()
+                continue
+            try:
+                path = Path(target)
+                if (
+                    self._is_safe_snapshot_path(path)
+                    and not path.is_symlink()
+                    and path.exists()
+                ):
+                    shutil.rmtree(path, ignore_errors=True)
+            except Exception as e:
+                logger.debug("Tombstone reaper failed on %s: %s", target, e)
+
+    def _drain_reaper(self, timeout_s: float = 5.0) -> None:
+        if not self._reaper_thread.is_alive():
+            return
+        done = threading.Event()
+        self._reaper_queue.put_nowait(done)
+        done.wait(timeout=timeout_s)
+
+    def _sweep_stale_session_dirs(self) -> None:
+        """Remove dead-PID session directories and leftover ``.trash.*`` tombstones on startup."""
+        if not self._snapshot_root.exists() or self._snapshot_root.is_symlink():
+            return
+        my_pid = os.getpid()
+        try:
+            entries = list(self._snapshot_root.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry == self._snapshot_dir or entry.is_symlink():
+                continue
+            name = entry.name
+            if name.startswith(".trash."):
+                shutil.rmtree(entry, ignore_errors=True)
+                continue
+            pid_part = name.split("-", 1)[0]
+            if not pid_part.isdigit():
+                continue
+            pid = int(pid_part)
+            if pid <= 0 or pid == my_pid:
+                continue
+            alive = True
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            except OSError:
+                alive = True
+            if not alive:
+                shutil.rmtree(entry, ignore_errors=True)
+
+    def _get_or_create_gen(self, request_id: str) -> str:
+        with self._gen_lock:
+            gen_uuid = self._active_gen.get(request_id)
+            if gen_uuid is None:
+                gen_uuid = uuid.uuid4().hex
+                self._active_gen[request_id] = gen_uuid
+            return gen_uuid
+
+    def _get_active_gen(self, request_id: str) -> str | None:
+        with self._gen_lock:
+            return self._active_gen.get(request_id)
+
+    def _has_pending_cancelled_gen(self, request_id: str) -> bool:
         with self._cancelled_lock:
+            return any(rid == request_id for rid, _gen in self._cancelled_gens)
+
+    def _is_cancelled(self, request_id: str, gen_uuid: str | None = None) -> bool:
+        """Thread-safe check for cancellation (generation-scoped when gen_uuid is set)."""
+        with self._cancelled_lock:
+            if gen_uuid is not None:
+                return (request_id, gen_uuid) in self._cancelled_gens
             return request_id in self._cancelled_requests
 
-    def _dec_cancelled(self, request_id: str) -> None:
-        """Decrement cancelled counter under lock; remove entry when
-        exhausted. Atomic read-modify-write closes the underflow race
-        between two writer-thread iterations / cleanup_all clears."""
+    def _dec_cancelled(self, request_id: str, gen_uuid: str | None = None) -> None:
+        """Decrement cancelled counter under lock; remove entry when exhausted."""
         with self._cancelled_lock:
-            remaining = self._cancelled_requests.get(request_id, 0) - 1
-            if remaining <= 0:
-                self._cancelled_requests.pop(request_id, None)
-            else:
-                self._cancelled_requests[request_id] = remaining
+            if gen_uuid is not None:
+                gkey = (request_id, gen_uuid)
+                if gkey in self._cancelled_gens:
+                    remaining = self._cancelled_gens[gkey] - 1
+                    if remaining <= 0:
+                        self._cancelled_gens.pop(gkey, None)
+                    else:
+                        self._cancelled_gens[gkey] = remaining
+                return
+            if request_id in self._cancelled_requests:
+                remaining = self._cancelled_requests[request_id] - 1
+                if remaining <= 0:
+                    self._cancelled_requests.pop(request_id, None)
+                else:
+                    self._cancelled_requests[request_id] = remaining
 
     @staticmethod
     def _validate_token_count(token_count: int) -> int:
@@ -864,15 +983,20 @@ class BoundarySnapshotSSDStore:
             raise ValueError("token_count must be a non-negative integer")
         return token_count
 
-    def _request_dir(self, request_id: str) -> Path:
+    def _request_dir(self, request_id: str, *, gen_uuid: str | None = None) -> Path:
         if not isinstance(request_id, str):
             raise TypeError("request_id must be a string")
         request_digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+        eff_gen = gen_uuid if gen_uuid is not None else self._get_active_gen(request_id)
+        if eff_gen is not None:
+            return self._snapshot_dir / f"{request_digest}.{eff_gen}"
         return self._snapshot_dir / request_digest
 
-    def _file_path(self, request_id: str, token_count: int) -> Path:
+    def _file_path(
+        self, request_id: str, token_count: int, *, gen_uuid: str | None = None
+    ) -> Path:
         token_count = self._validate_token_count(token_count)
-        return self._request_dir(request_id) / f"{token_count}.safetensors"
+        return self._request_dir(request_id, gen_uuid=gen_uuid) / f"{token_count}.safetensors"
 
     def _is_safe_snapshot_path(self, path: Path) -> bool:
         """Return whether a store-owned path has no symlinked component."""
@@ -945,78 +1069,83 @@ class BoundarySnapshotSSDStore:
         """Write one staging file synchronously without retaining a fallback."""
         tensors_raw = pending["tensors_raw"]
         metadata = pending["metadata"]
+        gen_uuid = pending.get("gen_uuid")
         temp_path = _unique_tmp_path(file_path)
         owns_pending = False
         wrote_file = False
+        dec_done = False
+
+        def _dec_once() -> None:
+            nonlocal dec_done
+            if not dec_done and self._is_cancelled(pw_key[0], gen_uuid):
+                self._dec_cancelled(pw_key[0], gen_uuid)
+                dec_done = True
+
         try:
-            with self._writer_busy:
-                with self._pending_cond:
-                    candidate = self._pending_writes.get(pw_key)
-                    owns_pending = candidate is not None and candidate.get(
-                        "tensors_raw"
-                    ) is tensors_raw
-                if not owns_pending:
-                    # cleanup_request may have removed the inline marker and
-                    # consumed its cancellation counter before this writer
-                    # reached _writer_busy.  In that case this write must not
-                    # recreate the request directory after cleanup returns.
-                    if self._is_cancelled(pw_key[0]):
-                        self._dec_cancelled(pw_key[0])
-                    return False
+            start_gen = self._snapshot_cancel_gen(pw_key[0])
+            with self._pending_cond:
+                candidate = self._pending_writes.get(pw_key)
+                owns_pending = candidate is not None and candidate.get(
+                    "tensors_raw"
+                ) is tensors_raw
+            if not owns_pending:
                 if self._is_cancelled(pw_key[0]):
-                    return False
-                if (
-                    not self._is_safe_snapshot_path(file_path)
-                    or temp_path.is_symlink()
-                ):
-                    logger.warning(
-                        "Refusing to stage boundary snapshot through symlink: %s",
-                        file_path,
-                    )
-                    return False
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                if (
-                    not self._is_safe_snapshot_path(file_path)
-                    or temp_path.is_symlink()
-                ):
-                    logger.warning(
-                        "Refusing to stage boundary snapshot through symlink: %s",
-                        file_path,
-                    )
-                    return False
-                _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
-                if self._is_cancelled(pw_key[0]):
-                    with suppress(OSError):
-                        temp_path.unlink()
                     self._dec_cancelled(pw_key[0])
-                    return False
-                if (
-                    not self._is_safe_snapshot_path(file_path)
-                    or temp_path.is_symlink()
-                ):
-                    with suppress(OSError):
-                        temp_path.unlink()
-                    logger.warning(
-                        "Refusing to commit boundary snapshot through symlink: %s",
-                        file_path,
-                    )
-                    return False
-                os.replace(str(temp_path), str(file_path))
-                _fsync_parent_dir(file_path)
-                wrote_file = True
-                if self._is_cancelled(pw_key[0]):
-                    with suppress(OSError):
-                        file_path.unlink()
-                    self._dec_cancelled(pw_key[0])
-                    wrote_file = False
-                    return False
-                with self._pending_cond:
-                    current = self._pending_writes.get(pw_key)
-                    if current is pending:
-                        self._remove_pending_locked(pw_key)
-                return True
+                return False
+            if self._is_cancel_gen_stale(pw_key[0], start_gen):
+                return False
+            if (
+                not self._is_safe_snapshot_path(file_path)
+                or temp_path.is_symlink()
+            ):
+                logger.warning(
+                    "Refusing to stage boundary snapshot through symlink: %s",
+                    file_path,
+                )
+                return False
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                not self._is_safe_snapshot_path(file_path)
+                or temp_path.is_symlink()
+            ):
+                logger.warning(
+                    "Refusing to stage boundary snapshot through symlink: %s",
+                    file_path,
+                )
+                return False
+            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            if self._is_cancel_gen_stale(pw_key[0], start_gen):
+                with suppress(OSError):
+                    temp_path.unlink()
+                self._dec_cancelled(pw_key[0])
+                return False
+            if (
+                not self._is_safe_snapshot_path(file_path)
+                or temp_path.is_symlink()
+            ):
+                with suppress(OSError):
+                    temp_path.unlink()
+                logger.warning(
+                    "Refusing to commit boundary snapshot through symlink: %s",
+                    file_path,
+                )
+                return False
+            os.replace(str(temp_path), str(file_path))
+            _fsync_parent_dir(file_path)
+            wrote_file = True
+            if self._is_cancel_gen_stale(pw_key[0], start_gen):
+                with suppress(OSError):
+                    file_path.unlink()
+                self._dec_cancelled(pw_key[0])
+                wrote_file = False
+                return False
+            with self._pending_cond:
+                current = self._pending_writes.get(pw_key)
+                if current is pending:
+                    self._remove_pending_locked(pw_key)
+            return True
         except Exception as e:
-            logger.warning(
+            logger.debug(
                 "Inline boundary snapshot write failed for %s/%d: %s",
                 pw_key[0],
                 pw_key[1],
@@ -1028,8 +1157,12 @@ class BoundarySnapshotSSDStore:
                         path.unlink()
                 except Exception:
                     pass
+            _dec_once()
             return False
         finally:
+            if not wrote_file and self._is_safe_snapshot_path(file_path.parent):
+                with suppress(OSError):
+                    file_path.parent.rmdir()
             removed = False
             with self._pending_cond:
                 if not wrote_file:
@@ -1042,8 +1175,49 @@ class BoundarySnapshotSSDStore:
             if removed:
                 self._drop_registry_entry(pw_key[0], pw_key[1])
 
+    def _snapshot_cancel_gen(self, request_id: str) -> tuple[int, int]:
+        with self._cancelled_lock:
+            return (
+                self._global_cancelled_gen,
+                self._cancelled_gen.get(request_id, 0),
+            )
+
+    def _is_cancel_gen_stale(
+        self, request_id: str, start_gen: tuple[int, int]
+    ) -> bool:
+        with self._cancelled_lock:
+            return (
+                self._global_cancelled_gen != start_gen[0]
+                or self._cancelled_gen.get(request_id, 0) != start_gen[1]
+                or self._cancelled_requests.get(request_id, 0) > 0
+            )
+
+    def _bump_cancel_gen(self, request_id: str) -> None:
+        with self._cancelled_lock:
+            # UP7-P11 (FIXABLE-08): Bound _cancelled_gen by rolling over into _global_cancelled_gen.
+            if (
+                request_id not in self._cancelled_gen
+                and len(self._cancelled_gen) >= self._max_cancelled_gen_entries
+            ):
+                self._global_cancelled_gen += 1
+                self._cancelled_gen.clear()
+                return
+            self._cancelled_gen[request_id] = (
+                self._cancelled_gen.get(request_id, 0) + 1
+            )
+
+    def _bump_global_cancel_gen(self) -> None:
+        with self._cancelled_lock:
+            self._global_cancelled_gen += 1
+
     def _writer_loop(self) -> None:
-        """Background thread that writes safetensors files."""
+        """Background thread that writes safetensors files (Tier-2 QOS_CLASS_UTILITY)."""
+        try:
+            from ..utils.macos_qos import QosTier, apply_thread_qos_tier
+
+            apply_thread_qos_tier(QosTier.TIER2_PY_MAINTENANCE)
+        except Exception as exc:
+            logger.debug("boundary-snapshot-writer QoS setup skipped: %s", exc)
         while not self._shutdown.is_set():
             item = None
             try:
@@ -1054,19 +1228,11 @@ class BoundarySnapshotSSDStore:
             if item is None:  # Sentinel
                 break
 
-            # Hold _writer_busy for the entire item's lifetime so
-            # cleanup_all() can serialize with us — otherwise it can
-            # rmtree the snapshot directory while we're mid-write and
-            # we'd recreate ``req-X/`` underneath it, leaving an
-            # orphaned file after the cleanup returns.
+            # UP7-P11 (RT2-D5-15): Zero _writer_busy held across blocking disk I/O!
+            # Cancellation races are resolved cleanly by atomic _cancelled_gen checks.
             try:
-                with self._writer_busy:
-                    self._process_write_item(item)
+                self._process_write_item(item)
             finally:
-                # ``item`` contains ``tensors_raw``. If the thread waits for
-                # the next queue entry without clearing this local, the frame
-                # can pin a whole boundary snapshot after pending_writes was
-                # cleaned up.
                 item = None
 
     def _process_write_item(self, item) -> None:
@@ -1078,27 +1244,28 @@ class BoundarySnapshotSSDStore:
         pw_key, pending, file_path = item
         tensors_raw = pending["tensors_raw"]
         metadata = pending["metadata"]
+        gen_uuid = pending.get("gen_uuid")
+        dec_done = False
+
+        def _dec_once() -> None:
+            nonlocal dec_done
+            if not dec_done and self._is_cancelled(pw_key[0], gen_uuid):
+                self._dec_cancelled(pw_key[0], gen_uuid)
+                dec_done = True
 
         # If cleanup cleared this key, or a newer save superseded this queue
         # item, do not write or clear the latest generation.
         with self._pending_lock:
             owns_pending = self._pending_writes.get(pw_key) is pending
         if not owns_pending:
-            # If a timed-out cleanup_request bumped ``_cancelled_requests``
-            # before clearing pending_writes, this item is one of the N
-            # the counter is waiting on. Without this decrement the
-            # counter would never reach zero, leaving the rid pinned in
-            # ``_cancelled_requests`` for the process lifetime and
-            # causing every subsequent write under that rid (or any
-            # later reuse of the same string) to be silently discarded.
-            if self._is_cancelled(pw_key[0]):
-                self._dec_cancelled(pw_key[0])
+            _dec_once()
             with self._pending_cond:
                 self._release_pending_reservation_locked(pending)
             return
 
-        # Skip writes for cancelled/cleaned-up requests.
-        if self._is_cancelled(pw_key[0]):
+        # Skip writes for cancelled/cleaned-up requests (atomic cancel_gen snapshot).
+        start_gen = self._snapshot_cancel_gen(pw_key[0])
+        if self._is_cancel_gen_stale(pw_key[0], start_gen):
             with self._pending_cond:
                 self._remove_pending_if_current_locked(
                     pw_key, pending, release_reservation=False
@@ -1108,8 +1275,8 @@ class BoundarySnapshotSSDStore:
                 req_dir = file_path.parent
                 if req_dir.exists():
                     shutil.rmtree(req_dir)
-            except Exception:
-                pass
+            except OSError:
+                logger.debug("Skipped cancelled snapshot dir cleanup for %s", pw_key[0])
             self._dec_cancelled(pw_key[0])
             return
 
@@ -1120,6 +1287,7 @@ class BoundarySnapshotSSDStore:
                     "Refusing to stage boundary snapshot through symlink: %s",
                     file_path,
                 )
+                _dec_once()
                 return
             file_path.parent.mkdir(parents=True, exist_ok=True)
             temp_path = _unique_tmp_path(file_path)
@@ -1131,21 +1299,22 @@ class BoundarySnapshotSSDStore:
                     "Refusing to stage boundary snapshot through symlink: %s",
                     file_path,
                 )
+                _dec_once()
                 return
             _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
 
             # Request may have been cleaned up while serializing.
-            if self._is_cancelled(pw_key[0]):
+            if self._is_cancel_gen_stale(pw_key[0], start_gen):
                 try:
                     if temp_path.exists():
                         temp_path.unlink()
-                except Exception:
-                    pass
+                except OSError:
+                    logger.debug("Skipped cancelled temp unlink for %s", temp_path)
                 with self._pending_cond:
                     self._remove_pending_if_current_locked(
                         pw_key, pending, release_reservation=False
                     )
-                self._dec_cancelled(pw_key[0])
+                _dec_once()
                 return
 
             if not self._is_safe_snapshot_path(file_path) or temp_path.is_symlink():
@@ -1155,23 +1324,24 @@ class BoundarySnapshotSSDStore:
                     "Refusing to commit boundary snapshot through symlink: %s",
                     file_path,
                 )
+                _dec_once()
                 return
             os.rename(str(temp_path), str(file_path))
             _fsync_parent_dir(file_path)
 
             # Cleanup may race with a queued write; remove any late file.
-            if self._is_cancelled(pw_key[0]):
+            if self._is_cancel_gen_stale(pw_key[0], start_gen):
                 try:
                     if file_path.exists():
                         file_path.unlink()
-                except Exception:
-                    pass
+                except OSError:
+                    logger.debug("Skipped cancelled late unlink for %s", file_path)
                 req_dir = file_path.parent
                 try:
                     if req_dir.exists():
                         shutil.rmtree(req_dir)
-                except Exception:
-                    pass
+                except OSError:
+                    logger.debug("Skipped cancelled late rmtree for %s", req_dir)
                 self._dec_cancelled(pw_key[0])
         except Exception as e:
             logger.debug("Background snapshot write failed: %s", e)
@@ -1181,15 +1351,7 @@ class BoundarySnapshotSSDStore:
                         p.unlink()
                 except Exception:
                     pass
-            # Same bookkeeping invariant as the early-return path: if
-            # cleanup_request bumped the counter and the failure was a
-            # side-effect of that cleanup (e.g. its rmtree pulled the
-            # parent dir out from under our temp write), we still owe
-            # one decrement. The _is_cancelled rescue blocks above all
-            # return before this except clause runs, so we cannot
-            # double-decrement.
-            if self._is_cancelled(pw_key[0]):
-                self._dec_cancelled(pw_key[0])
+            _dec_once()
         finally:
             # Raw bytes are only an in-flight read-back buffer.  Once the
             # write attempt finishes they must be released even on failure;

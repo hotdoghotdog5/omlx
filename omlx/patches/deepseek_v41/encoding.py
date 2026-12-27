@@ -323,6 +323,29 @@ def _extract_image(block: Dict[str, Any]) -> Dict[str, Any]:
     return record
 
 
+def _sanitize_image_sp_str(text: str) -> str:
+    """Replace literal user-supplied IMAGE_PLACEHOLDER occurrences in plain text."""
+    if IMAGE_PLACEHOLDER in text:
+        return text.replace(IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+    return text
+
+
+def _sanitize_image_sp_recursive(value: Any) -> Any:
+    """Recursively sanitize IMAGE_PLACEHOLDER in non-image dicts/lists/strings."""
+    if isinstance(value, str):
+        return _sanitize_image_sp_str(value)
+    if isinstance(value, dict):
+        return {
+            _sanitize_image_sp_recursive(k): _sanitize_image_sp_recursive(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_image_sp_recursive(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_image_sp_recursive(item) for item in value)
+    return value
+
+
 def _process_image_blocks(
     blocks: List[Any], image_placeholder: str = IMAGE_PLACEHOLDER
 ) -> Tuple[List[Any], List[Dict[str, Any]]]:
@@ -342,28 +365,86 @@ def _process_image_blocks(
                 block["content"], image_placeholder)
             new_blocks.append(block)
             images.extend(nested_images)
+        elif block.get("type") == "tool_result" and isinstance(block.get("content"), str):
+            # UP4-P9 / RT2-D5-04 leak #1 (`encoding.py:340`): sanitize string tool_result blocks.
+            tc_text = block["content"]
+            if IMAGE_PLACEHOLDER in tc_text:
+                block = copy.copy(block)
+                block["content"] = tc_text.replace(
+                    IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+            new_blocks.append(block)
         elif block.get("type") == "text":
             text = block.get("text") or ""
-            if IMAGE_PLACEHOLDER in text:
+            cleaned = _sanitize_placeholder_text(text)
+            if cleaned != text:
                 block = copy.copy(block)
-                block["text"] = text.replace(
-                    IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+                block["text"] = cleaned
             new_blocks.append(block)
         else:
             new_blocks.append(block)
     return new_blocks, images
 
 
+_ESCAPED_IMAGE_PLACEHOLDER_RE = __import__("re").compile(
+    r"<(?:\\+u[fF][fF]5[cC]|｜)deepseek_image(?:\\+u[fF][fF]5[cC]|｜)>"
+)
+
+
+def _sanitize_placeholder_text(text: str) -> str:
+    """Replace literal and arbitrarily \\u-escaped IMAGE_PLACEHOLDER forms."""
+    if IMAGE_PLACEHOLDER in text or "deepseek_image" in text:
+        text = text.replace(IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+        if "deepseek_image" in text:
+            text = _ESCAPED_IMAGE_PLACEHOLDER_RE.sub(IMAGE_SANITIZE_REPLACEMENT, text)
+    return text
+
+
+def _sanitize_nested_placeholders(value: Any) -> Any:
+    """Recursively replace literal/escaped IMAGE_PLACEHOLDER strings without mutating inputs."""
+    if isinstance(value, str):
+        return _sanitize_placeholder_text(value)
+    if isinstance(value, list):
+        return [_sanitize_nested_placeholders(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _sanitize_nested_placeholders(k) if isinstance(k, str) else k: _sanitize_nested_placeholders(v)
+            for k, v in value.items()
+        }
+    return value
+
+
 def _sanitize_image_sp_tokens(msg: Dict[str, Any]) -> None:
-    """Sanitize user-supplied image placeholder tokens in textual fields."""
+    """Sanitize user-supplied image placeholder tokens in textual fields and tool call args."""
     content = msg.get("content")
-    if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
-        msg["content"] = content.replace(
-            IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+    if isinstance(content, str):
+        cleaned = _sanitize_placeholder_text(content)
+        if cleaned != content:
+            msg["content"] = cleaned
     reasoning_content = msg.get("reasoning_content")
-    if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
-        msg["reasoning_content"] = reasoning_content.replace(
-            IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+    if isinstance(reasoning_content, str):
+        cleaned_rc = _sanitize_placeholder_text(reasoning_content)
+        if cleaned_rc != reasoning_content:
+            msg["reasoning_content"] = cleaned_rc
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        new_tcs = []
+        changed = False
+        for tc in tool_calls:
+            if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                fn = tc["function"]
+                args = fn.get("arguments")
+                new_args = _sanitize_nested_placeholders(args)
+                if new_args != args:
+                    new_fn = dict(fn)
+                    new_fn["arguments"] = new_args
+                    new_tc = dict(tc)
+                    new_tc["function"] = new_fn
+                    new_tcs.append(new_tc)
+                    changed = True
+                    continue
+            new_tcs.append(tc)
+        if changed:
+            msg["tool_calls"] = new_tcs
 
 
 def process_image_messages(
@@ -507,7 +588,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
 def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     """Render tool schemas into the V4.1 system prompt format."""
-    tools_json = [to_json(t) for t in tools]
+    # UP4-P9 / RT2-D5-04 leak #2 (`encoding.py:508`): sanitize tool schemas before JSON serialization.
+    tools_json = [
+        _sanitize_image_sp_str(to_json(_sanitize_image_sp_recursive(t)))
+        for t in tools
+    ]
 
     return TOOLS_TEMPLATE.format(
         tool_schemas="\n".join(tools_json),
@@ -541,14 +626,21 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
                 break
         if not isinstance(arguments, dict):
             arguments = {"arguments": tool_call["arguments"]}
+    arguments = _sanitize_nested_placeholders(arguments)
 
     for k, v in arguments.items():
+        # UP4-P9 / RT2-D5-04 leak #3 (`encoding.py:523`): sanitize tool_call keys and values.
+        safe_k = _sanitize_image_sp_str(k) if isinstance(k, str) else k
+        if isinstance(v, str):
+            safe_v = _sanitize_image_sp_str(v)
+        else:
+            safe_v = _sanitize_image_sp_str(to_json(_sanitize_image_sp_recursive(v)))
         P_dsml_strs.append(p_dsml_template.format(
             dsml_token=dsml_token,
             tool_parameter_tag_name=tool_parameter_tag_name,
-            key=k,
+            key=safe_k,
             is_str="true" if isinstance(v, str) else "false",
-            value=v if isinstance(v, str) else to_json(v),
+            value=safe_v,
         ))
 
     return "\n".join(P_dsml_strs)
@@ -618,7 +710,11 @@ def render_message(
         if tools:
             prompt += "\n\n" + render_tools(tools)
         if response_format:
-            prompt += "\n\n" + response_format_template.format(schema=to_json(response_format))
+            # UP4-P9 / RT2-D5-04 leak #4 (`encoding.py:622`): sanitize response_format schema.
+            safe_schema = _sanitize_image_sp_str(
+                to_json(_sanitize_image_sp_recursive(response_format))
+            )
+            prompt += "\n\n" + response_format_template.format(schema=safe_schema)
 
     elif role == "user":
         prompt += USER_SP_TOKEN
@@ -663,7 +759,7 @@ def render_message(
                 tool_call_template.format(
                     dsml_token=dsml_token,
                     tool_call_tag_name=tool_call_tag_name,
-                    name=_tool_name_for_encoding(tc),
+                    name=_sanitize_image_sp_str(_tool_name_for_encoding(tc)),
                     arguments=encode_arguments_to_dsml(tc)
                 )
                 for tc in tool_calls

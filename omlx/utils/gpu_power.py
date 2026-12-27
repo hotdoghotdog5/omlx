@@ -123,7 +123,8 @@ class AGXPowerCap:
                 return None
             return out.value
         finally:
-            self._cf.CFRelease(ref)
+            if ref:
+                self._cf.CFRelease(ref)
 
     def write_mw(self, milliwatts: int) -> bool:
         props = self._cf.CFDictionaryCreateMutable(
@@ -132,12 +133,16 @@ class AGXPowerCap:
         value = ctypes.c_int64(milliwatts)
         number = self._cf.CFNumberCreate(None, _K_CF_NUMBER_SINT64, ctypes.byref(value))
         try:
+            if not props or not number:
+                return False
             self._cf.CFDictionarySetValue(props, self._k_set, self._true)
             self._cf.CFDictionarySetValue(props, self._k_target, number)
             return self._iokit.IORegistryEntrySetCFProperties(self._service, props) == 0
         finally:
-            self._cf.CFRelease(number)
-            self._cf.CFRelease(props)
+            if number:
+                self._cf.CFRelease(number)
+            if props:
+                self._cf.CFRelease(props)
 
 
 _agx: AGXPowerCap | None = None

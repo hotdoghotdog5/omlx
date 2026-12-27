@@ -364,7 +364,7 @@ class SdpaDecodePrimitive : public Primitive {
         (mask && !(*mask).flags().row_contiguous &&
          !(q.shape(0) == 1 || q.shape(1) == 1 ||
            (*mask).strides(0) == (*mask).strides(1) * (*mask).shape(1))) ||
-        (sinks && (*sinks).strides(-1) != 1)) {
+        (sinks && (*sinks).ndim() > 0 && (*sinks).strides(-1) != 1)) {
       throw std::runtime_error(
           "[attention.sdpa_decode] realized input layout is not "
           "compatible with the vectorized decode kernels; use "

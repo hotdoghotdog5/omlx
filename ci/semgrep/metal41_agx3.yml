@@ -1,0 +1,147 @@
+rules:
+  - id: omlx-metal-unguarded-shift
+    languages: [generic]
+    severity: ERROR
+    options:
+      generic_comment_style: cpp
+      generic_ellipsis_max_span: 120
+    paths:
+      include:
+        - "*.metal"
+    message: >-
+      Possible unguarded shift by variable width in Metal 4.1 shader. Shifts
+      >= bit-width are undefined behavior on AGX3; guard with a range check,
+      ternary check, or bitmask (for example, (shift & 31u)).
+    patterns:
+      - pattern-either:
+          - pattern: "<< $SHIFT"
+          - pattern: ">> $SHIFT"
+          - pattern: "<<= $SHIFT"
+          - pattern: ">>= $SHIFT"
+          - pattern: "<< ($SHIFT)"
+          - pattern: ">> ($SHIFT)"
+          - pattern: "<< (... + $SHIFT)"
+          - pattern: ">> (... + $SHIFT)"
+          - pattern: "<< ($SHIFT + ...)"
+          - pattern: ">> ($SHIFT + ...)"
+          - pattern: "<< (... - $SHIFT)"
+          - pattern: ">> (... - $SHIFT)"
+          - pattern: "<< ($SHIFT - ...)"
+          - pattern: ">> ($SHIFT - ...)"
+      - metavariable-regex:
+          metavariable: $SHIFT
+          regex: "^(?!uint$|int$|ushort$|short$|uchar$|char$|ulong$|long$|float$|half$|bool$|bfloat$|bfloat16_t$|half2$|float2$|uint2$|uint4$|int2$|int4$|size_t$|int32_t$|uint32_t$|uint64_t$|int64_t$)[A-Za-z_][A-Za-z0-9_]*$"
+      - pattern-not-inside: "matmul2d<...>> $OP;"
+      - pattern-not-inside: "execution_simdgroups<...>> $OP;"
+      # Check-before-shift: const masked variable or immediately preceding masked assignment.
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 31; ... << $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 31u; ... << $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 31; ... >> $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 31u; ... >> $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 63; ... << $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 63u; ... << $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 63; ... >> $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 63u; ... >> $SHIFT"
+      - pattern-not-inside: "const $TYPE $SHIFT = ... & 7u; ... <<= $SHIFT"
+      - pattern-not-inside: "$SHIFT = ... & 31; $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31; $LHS[$IDX] = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31u; $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31u; $LHS[$IDX] = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31; $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31; $LHS[$IDX] = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31u; $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 31u; $LHS[$IDX] = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63; $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63; $LHS[$IDX] = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63u; $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63u; $LHS[$IDX] = $VAL << $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63; $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63; $LHS[$IDX] = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63u; $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 63u; $LHS[$IDX] = $VAL >> $SHIFT;"
+      - pattern-not-inside: "$SHIFT = ... & 7u; $LHS <<= $SHIFT;"
+      # Strict constant bound in if ($SHIFT < N) matching direct shifts only.
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS[$IDX] = $VAL << $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $TYPE $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS[$IDX] = $VAL >> $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $TYPE $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS <<= $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS >>= $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS = $VAL << ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS[$IDX] = $VAL << ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS = $VAL >> ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32u) { $LHS[$IDX] = $VAL >> ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS[$IDX] = $VAL << $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $TYPE $LHS = $VAL << $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS[$IDX] = $VAL >> $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $TYPE $LHS = $VAL >> $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS <<= $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS >>= $SHIFT;"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS = $VAL << ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS[$IDX] = $VAL << ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS = $VAL >> ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 32) { $LHS[$IDX] = $VAL >> ($SHIFT);"
+      - pattern-not-inside: "if ($SHIFT < 16u) { $BUF |= (uint($BS[$BP]) << (24u - $SHIFT)); $SHIFT += 8u; $BP++; $BUF |= (uint($BS[$BP]) << (24u - $SHIFT)); $SHIFT += 8u; $BP++; }"
+      - pattern-not-inside: "if ($SHIFT < 16) { $BUF |= (uint($BS[$BP]) << (24 - $SHIFT)); $SHIFT += 8; $BP++; $BUF |= (uint($BS[$BP]) << (24 - $SHIFT)); $SHIFT += 8; $BP++; }"
+      # Ternary guard: ellipsis-free true/false branches (zero '...' crossing ') : (').
+      - pattern-not-inside: "($SHIFT < 32u) ? ($VAL << $SHIFT)"
+      - pattern-not-inside: "($SHIFT < 32) ? ($VAL << $SHIFT)"
+      - pattern-not-inside: "($SHIFT < 32u) ? ($VAL >> $SHIFT)"
+      - pattern-not-inside: "($SHIFT < 32) ? ($VAL >> $SHIFT)"
+      - pattern-not-inside: "($SHIFT >= 63u) ? ~uint64_t(0) : ((uint64_t(1) << ($SHIFT + 1u)) - uint64_t(1))"
+      # Production slab_shift guards (validated < 32u / non-zero).
+      - pattern-not-inside: "($OBJ.$FIELD == 0u) ? 0u : ($VAL >> $OBJ.$FIELD)"
+      - pattern-not-inside: "($OBJ.$FIELD == 0u) ? 0u : (uint32_t($VAL) >> $OBJ.$FIELD)"
+      - pattern-not-inside: "($OBJ.$FIELD == 0u) ? 0u : (uint($VAL) >> $OBJ.$FIELD)"
+      - pattern-not-inside: "($OBJ.$FIELD > 0u) ? ($VAL >> $OBJ.$FIELD) : 0u"
+      - pattern-not-inside: "($OBJ.$FIELD > 0u) ? (uint32_t($VAL) >> $OBJ.$FIELD) : 0u"
+      - pattern-not-inside: "($OBJ.$FIELD > 0u) ? (uint($VAL) >> $OBJ.$FIELD) : 0u"
+      - pattern-not-inside: "($OBJ->$FIELD > 0u) ? ($VAL >> $OBJ->$FIELD) : 0u"
+      - pattern-not-inside: "($OBJ->$FIELD > 0u) ? (uint32_t($VAL) >> $OBJ->$FIELD) : 0u"
+      - pattern-not-inside: "($OBJ->$FIELD > 0u) ? (uint($VAL) >> $OBJ->$FIELD) : 0u"
+      # Production radix/Huffman/tree-mask bounded shifts.
+      - pattern-not-inside: "const uint $SHIFT = ($P == 0u) ? 8u : 0u; ... (... >> $SHIFT)"
+      - pattern-not-inside: "for (uint $R = 0u; $R < 4u; ++$R) { const uint $SHIFT = 24u - $R * 8u; ... ( ... << $SHIFT)"
+      - pattern-not-inside: "for (uint $R = 0u; $R < 4u; ++$R) { const uint $SHIFT = 24u - $R * 8u; ... ( ... >> $SHIFT)"
+      - pattern-not-inside: "for (uint $R = 0u; $R < 4u; ++$R) { const uint $SHIFT = 24u - $R * 8u; const uint $M = ($R == 0u) ? 0u : (0xFFFFFFFFu << ($SHIFT + 8u));"
+      - pattern-not-inside: "const uint $SHIFT = uint(hlut.len[$PEEK]); ... <<= $SHIFT"
+      - pattern-not-inside: "const uint r_lim = min($RB, kVerifyMaxTreeNodes); ... for (uint $SHIFT = 0u; $SHIFT < r_lim; ++$SHIFT) { ... ($ANC >> $SHIFT) & 1ULL"
+      - pattern-not-inside: "const uint R = ...; ... if (R == 0u || R > kVerifyMaxTreeNodes || ...) { ... return; } ... for (uint $SHIFT = 0u; $SHIFT < R; ++$SHIFT) { ... uint64_t(1) << $SHIFT"
+      - pattern-not-inside: "popcount(... << $SHIFT ...)"
+      - pattern-not-inside: "if (($MASK & (1u << $SHIFT)) != 0u)"
+      - pattern-not-inside: "(($MASK >> $SHIFT) & 1u) ?"
+    metadata:
+      category: correctness
+      target: metal41-agx3
+
+  - id: omlx-metal-unsafe-fast-math-pragma
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.metal"
+    message: >-
+      Unsafe fast-math pragma or attribute detected in Metal 4.1 shader.
+      Keep -fmetal-math-mode=safe semantics to preserve KLD and IEEE edge cases.
+    pattern-regex: (?im)^(?![ \t]*//)[^\n]*(?:#pragma[ \t]+(?:clang|metal)[ \t]+fp[ \t]+[^\n]*\bfast\b|-ffast-math\b|math_mode[ \t]*::[ \t]*fast\b|\[\[fast_math\]\]|\bcontract[ \t]*\([ \t]*fast[ \t]*\)|\breassociate[ \t]*\([ \t]*on[ \t]*\))
+    metadata:
+      category: correctness
+      target: metal41-agx3
+
+  - id: omlx-metal-unsafe-fast-namespace-math
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "*.metal"
+    message: >-
+      Use of metal::fast:: math functions bypasses safe math guarantees on AGX3.
+      Prefer standard metal:: math primitives unless formally verified.
+    pattern-regex: (?m)^(?![ \t]*//)[^\n]*\b(?:metal::)?fast::(?:exp|exp2|log|log2|pow|powr|rsqrt|sqrt|divide|recip|sin|cos|tan|tanh|fma)[ \t]*\(
+    metadata:
+      category: correctness
+      target: metal41-agx3

@@ -13,6 +13,8 @@ import pytest
 
 import omlx.patches.qwen35_fa256_attention as patch
 
+pytestmark = pytest.mark.gpu
+
 _needs_metal = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 # The real gate, kept before the fixture below replaces it on the module.
 _m1_gate = patch._m1_sdpa_enabled

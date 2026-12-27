@@ -230,16 +230,16 @@ def extract_thinking(
     if leading_only:
         return _extract_leading_thinking(text, truncated, start_in_thinking)
 
+    # Single-pass O(N) extraction of all <think>...</think> blocks.
     thinking_parts = []
-    remaining = text
-
-    # Extract all <think>...</think> blocks
-    while True:
-        match = _THINKING_PATTERN.search(remaining)
-        if not match:
-            break
+    remaining_parts = []
+    cursor = 0
+    for match in _THINKING_PATTERN.finditer(text):
+        remaining_parts.append(text[cursor : match.start()])
         thinking_parts.append(match.group(1))
-        remaining = remaining[:match.start()] + remaining[match.end():]
+        cursor = match.end()
+    remaining_parts.append(text[cursor:])
+    remaining = "".join(remaining_parts)
 
     if truncated and _OPEN_TAG in remaining:
         before, after = remaining.split(_OPEN_TAG, 1)
@@ -328,6 +328,15 @@ class ThinkingParser:
         self._close_seen: bool = False
         self._thinking_accumulated: List[str] = []
         self._content_emitted: bool = False
+        self._pending_block_sep: bool = False
+
+    def _emit_thinking(self, thinking_out: List[str], chunk: str) -> None:
+        if not chunk:
+            return
+        if self._pending_block_sep:
+            thinking_out.append("\n")
+            self._pending_block_sep = False
+        thinking_out.append(chunk)
 
     def feed(self, text: str) -> Tuple[str, str]:
         """Feed a text chunk, return (thinking_delta, content_delta).
@@ -349,10 +358,49 @@ class ThinkingParser:
         content_out = []
 
         i = 0
-        while i < len(text):
+        text_len = len(text)
+        while i < text_len:
             if self._tags_done:
                 content_out.append(text[i:])
                 break
+            next_lt = text.find('<', i)
+            if next_lt == -1:
+                run = text[i:]
+                if self._in_thinking:
+                    if not self._text_seen and run.strip():
+                        self._text_seen = True
+                    self._emit_thinking(thinking_out, run)
+                elif self._leading_only:
+                    if run.strip():
+                        self._text_seen = True
+                        self._tags_done = True
+                    content_out.append(run)
+                else:
+                    if not self._text_seen and run.strip():
+                        self._text_seen = True
+                    content_out.append(run)
+                break
+            if next_lt > i:
+                run = text[i:next_lt]
+                if self._in_thinking:
+                    if not self._text_seen and run.strip():
+                        self._text_seen = True
+                    self._emit_thinking(thinking_out, run)
+                    i = next_lt
+                elif self._leading_only:
+                    stripped_run = run.lstrip()
+                    if stripped_run:
+                        self._text_seen = True
+                        self._tags_done = True
+                        content_out.append(text[i:])
+                        break
+                    content_out.append(run)
+                    i = next_lt
+                else:
+                    if not self._text_seen and run.strip():
+                        self._text_seen = True
+                    content_out.append(run)
+                    i = next_lt
             if text[i] == '<':
                 # Check if this could be a tag start
                 remaining = text[i:]
@@ -362,11 +410,19 @@ class ThinkingParser:
                 can_open = not self._leading_only or not self._text_seen
                 # Try to match <think>
                 if can_open and remaining.startswith(_OPEN_TAG):
+                    if not self._in_thinking and (
+                        self._thinking_accumulated or thinking_out
+                    ):
+                        self._pending_block_sep = True
                     self._in_thinking = True
                     i += _OPEN_LEN
                     continue
 
                 if can_open and remaining.startswith(_HY3_OPEN_TAG):
+                    if not self._in_thinking and (
+                        self._thinking_accumulated or thinking_out
+                    ):
+                        self._pending_block_sep = True
                     self._in_thinking = True
                     i += len(_HY3_OPEN_TAG)
                     continue
@@ -391,7 +447,7 @@ class ThinkingParser:
                 # Not a tag, emit the '<' as regular content
                 self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append('<')
+                    self._emit_thinking(thinking_out, '<')
                 else:
                     content_out.append('<')
                     if self._leading_only:
@@ -401,7 +457,7 @@ class ThinkingParser:
                 if not text[i].isspace():
                     self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append(text[i])
+                    self._emit_thinking(thinking_out, text[i])
                 else:
                     content_out.append(text[i])
                     if self._leading_only and self._text_seen:
@@ -419,6 +475,7 @@ class ThinkingParser:
     def _close_thinking(self) -> None:
         self._in_thinking = False
         self._close_seen = True
+        self._pending_block_sep = False
         if self._leading_only:
             self._tags_done = True
 
@@ -463,8 +520,10 @@ class ThinkingParser:
 
         # Partial tag never completed — emit it as-is in the current mode.
         if self._in_thinking:
-            self._thinking_accumulated.append(partial)
-            return (partial, "")
+            out_partial = ("\n" + partial) if self._pending_block_sep else partial
+            self._pending_block_sep = False
+            self._thinking_accumulated.append(out_partial)
+            return (out_partial, "")
         else:
             self._content_emitted = True
             return ("", partial)

@@ -1,0 +1,104 @@
+{
+  "schema_version": 3,
+  "baseline_commit": "a54e26e8",
+  "baseline_commit_full": "a54e26e888013248caeb4a9dc9d79c11e9b1309e",
+  "status": "locked_mac_studio_exclusive_baseline",
+  "generated_utc": "2026-12-24T03:28:48Z",
+  "note": "Generated on mac-studio inside run_exclusive.sh by ci/run_gate2_mac_studio_bench.py.",
+  "hardware": "Mac17,15 (36 CPU, 512 GiB)",
+  "engine_backend": "native_metal41",
+  "ext_so_sha256": "9550e39bb7772da87aa757a6a2857175e8a1799f4cccafee8f5ee540a491f622",
+  "bos_token_id": 0,
+  "mean_gt_nll": 1.260385,
+  "gt_ppl": 3.526779,
+  "model_path": "/Users/omlx/models/mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp",
+  "engram_ssd_offload": false,
+  "decode_ms": {
+    "attention": 1.408125,
+    "moe": 7.412008,
+    "dense": 6.060374,
+    "indexer": 0.457319,
+    "mhc": 0.795959,
+    "lm_head": 1.090758,
+    "engram": 0.473617,
+    "host_overhead": 0.179424,
+    "total_step_ms": 17.877584
+  },
+  "prefill_tok_s": {
+    "m4096": 2548.8609,
+    "long_ctx": 2397.792
+  },
+  "kld": {
+    "tokens_evaluated": 2048,
+    "forward_kl_nats": {
+      "p50": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "p99_9": 0.0
+    },
+    "forward_kl_bits": {
+      "p50": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "p99_9": 0.0
+    },
+    "reverse_kl_nats": {
+      "p50": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "p99_9": 0.0
+    },
+    "reverse_kl_bits": {
+      "p50": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "p99_9": 0.0
+    },
+    "argmax_match_pct": 100.0
+  },
+  "golden_logits_meta": {
+    "npy_path": "/Users/omlx/.cache/omlx-ci/golden_logits_1214_val500_2048.npy",
+    "npy_sha256": "d20ff070e25e73464cf11c6df736e23761feb285a5bf306e0b1f4758d992ba59",
+    "prompts_sha256": "1fbe7a01236040d4538e592c04ba088cc36eceb406d382d89b22ea99f7152608",
+    "prefix_len": 64,
+    "cont_len": 128,
+    "bos_token_id": 0,
+    "engine_backend": "native_metal41",
+    "prompt_ids": [
+      "hendrycks_math_0b1cc33c96b00d9941546069721e425f",
+      "local_sessions_sess_047045c4fa36dcbd",
+      "opencodeinstruct_00734a2349f34d2510ad241a102dcf2d",
+      "sharegpt_1kE6haW_266",
+      "hendrycks_math_0baacd68b18e0bbea3b9cf231ea119fb",
+      "local_sessions_sess_06b46e446ba2f141",
+      "opencodeinstruct_0187c4503c896b081c023b609ba06899",
+      "sharegpt_6FzeIEj_0",
+      "hendrycks_math_180da1ce5dd041ffe286e65708a55620",
+      "local_sessions_sess_2cc98e2c1d154205",
+      "opencodeinstruct_0356790f6ff18d98c33b2e9f2ee36ae2",
+      "sharegpt_6QxDZdO_0",
+      "hendrycks_math_25bac0df6dc59dbf7385a806e9e8e6ea",
+      "local_sessions_sess_468b8944ff1f46a7",
+      "opencodeinstruct_0356887f258f49157f9ec68bbafdaa03",
+      "sharegpt_9npy6rE_0"
+    ],
+    "prompt_sources": [
+      "hendrycks_math",
+      "local_sessions",
+      "opencodeinstruct",
+      "sharegpt",
+      "hendrycks_math",
+      "local_sessions",
+      "opencodeinstruct",
+      "sharegpt",
+      "hendrycks_math",
+      "local_sessions",
+      "opencodeinstruct",
+      "sharegpt",
+      "hendrycks_math",
+      "local_sessions",
+      "opencodeinstruct",
+      "sharegpt"
+    ]
+  }
+}

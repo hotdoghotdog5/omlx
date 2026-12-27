@@ -156,17 +156,17 @@ class TestMacOSVMStats:
                 assert host == 123
                 assert flavor == psutil_compat._HOST_VM_INFO64
                 requested = count._obj.value
-                assert requested <= 40
-                # The kernel returns complete revisions, not partial fields.
-                count._obj.value = 38 if requested >= 38 else 24
+                assert requested == psutil_compat._HOST_INFO64_REV5_COUNT
+                # Simulate rev1/rev2 kernel returning 38 words cleanly.
+                count._obj.value = 38
                 stats[0] = 10
                 stats[1] = 20
                 stats[2] = 30
                 stats[3] = 40
-                stats[psutil_compat._VM_SPECULATIVE_INDEX] = 50
-                if count._obj.value >= 38:
-                    stats[psutil_compat._VM_COMPRESSOR_INDEX] = 60
-                    stats[psutil_compat._VM_EXTERNAL_INDEX] = 70
+                stats[psutil_compat._VM_PURGEABLE_INDEX] = 5
+                stats[psutil_compat._VM_SPECULATIVE_INDEX] = 2
+                stats[psutil_compat._VM_COMPRESSOR_INDEX] = 60
+                stats[psutil_compat._VM_EXTERNAL_INDEX] = 70
                 return 0
 
         with (
@@ -176,15 +176,17 @@ class TestMacOSVMStats:
         ):
             stats = pme.get_macos_vm_stats()
 
-        assert stats == {
-            "free": 10 * 4096,
-            "active": 20 * 4096,
-            "inactive": 30 * 4096,
-            "wired": 40 * 4096,
-            "speculative": 50 * 4096,
-            "compressed": 60 * 4096,
-            "external": 70 * 4096,
-        }
+        assert stats is not None
+        assert stats["free"] == 10 * 4096
+        assert stats["active"] == 20 * 4096
+        assert stats["inactive"] == 30 * 4096
+        assert stats["wired"] == 40 * 4096
+        assert stats["purgeable"] == 5 * 4096
+        assert stats["speculative"] == 2 * 4096
+        assert stats["compressed"] == 60 * 4096
+        assert stats["external"] == 70 * 4096
+        # (10 - 2) + 70 + 5 = 83 pages
+        assert stats["available_clean"] == 83 * 4096
 
     def test_short_host_info64_response_returns_none(self):
         class FakeLibc:
@@ -960,8 +962,14 @@ class TestDynamicCeilingReserve:
     GB = 1024**3
     STATS = {
         "free": 10 * 1024**3,
+        "speculative": 0,
+        "external": 4 * 1024**3,
+        "secluded": 0,
+        "purgeable_pageable": 0,
         "inactive": 4 * 1024**3,
+        "inactive_external": 4 * 1024**3,
         "active": 8 * 1024**3,
+        "active_internal": 8 * 1024**3,
         "wired": 2 * 1024**3,
     }
 
@@ -1267,8 +1275,14 @@ class TestHardLimitCalculation:
                 "omlx.process_memory_enforcer.get_macos_vm_stats",
                 return_value={
                     "free": 40 * 1024**3,
+                    "speculative": 0,
+                    "external": 10 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 10 * 1024**3,
+                    "inactive_external": 10 * 1024**3,
                     "active": 5 * 1024**3,
+                    "active_internal": 5 * 1024**3,
                     "wired": 1 * 1024**3,
                 },
             ),
@@ -1281,6 +1295,86 @@ class TestHardLimitCalculation:
             reserve = tier_reserve_bytes("balanced", 48 * 1024**3)
             # dynamic = 2 + 40 + 10 - reserve is above static = 48 - reserve.
             assert enforcer._get_hard_limit_bytes() == 48 * 1024**3 - reserve
+
+    def test_dynamic_ceiling_fallback_without_active_internal(self, mock_engine_pool):
+        """Legacy stats dicts lacking `active_internal` fall back to active - file_active."""
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool, memory_guard_tier="balanced"
+        )
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=2 * 1024**3),
+            patch("omlx.process_memory_enforcer.get_graphics_footprint", return_value=1 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_macos_vm_stats",
+                return_value={
+                    "free": 10 * 1024**3,
+                    "speculative": 1 * 1024**3,
+                    "external": 8 * 1024**3,
+                    "secluded": 1 * 1024**3,
+                    "purgeable_pageable": 1 * 1024**3,
+                    "inactive": 9 * 1024**3,
+                    "inactive_external": 3 * 1024**3,
+                    "active": 12 * 1024**3,
+                    "wired": 1 * 1024**3,
+                },
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=100 * 1024**3,
+            ),
+        ):
+            reserve = tier_reserve_bytes("balanced", 64 * 1024**3)
+            # omlx=2G, own_cpu=1G, free_only=9G, ext=7G, purge=1G, file_active=4G, anon=7G -> other=0.25*7G
+            expected_dynamic = (
+                2 * 1024**3
+                + 9 * 1024**3
+                + 7 * 1024**3
+                + 1 * 1024**3
+                + int(7 * 1024**3 * 0.25)
+                - reserve
+            )
+            assert expected_dynamic == 16_782_584_710
+            assert enforcer._get_hard_limit_bytes() == expected_dynamic
+
+    def test_dynamic_ceiling_matches_compute_available_clean_bytes_on_vm_stat_fallback(
+        self, mock_engine_pool
+    ):
+        """vm_stat fallback sets free_excludes_speculative=1; speculative must not be subtracted twice."""
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool, memory_guard_tier="safe"
+        )
+        stats = {
+            "free": 10 * 1024**3,
+            "free_excludes_speculative": 1,
+            "speculative": 3 * 1024**3,
+            "external": 8 * 1024**3,
+            "secluded": 1 * 1024**3,
+            "purgeable_pageable": 2 * 1024**3,
+            "inactive": 9 * 1024**3,
+            "inactive_external": 3 * 1024**3,
+            "active": 12 * 1024**3,
+            "active_internal": 7 * 1024**3,
+            "wired": 1 * 1024**3,
+        }
+        expected_avail = psutil_compat.compute_available_clean_bytes(stats)
+        assert expected_avail == 19 * 1024**3
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch("omlx.process_memory_enforcer.get_phys_footprint", return_value=2 * 1024**3),
+            patch("omlx.process_memory_enforcer.get_graphics_footprint", return_value=1 * 1024**3),
+            patch("omlx.process_memory_enforcer.get_macos_vm_stats", return_value=stats),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=100 * 1024**3,
+            ),
+        ):
+            terms = enforcer._dynamic_ceiling_terms()
+            reserve = tier_reserve_bytes("safe", 64 * 1024**3)
+            assert terms["free"] == 10 * 1024**3
+            assert terms["free"] + terms["inactive"] == expected_avail
+            assert terms["dynamic"] == 2 * 1024**3 + expected_avail - reserve
+            assert enforcer._get_hard_limit_bytes() == terms["dynamic"]
 
     def test_picks_dynamic_when_smaller(self, mock_engine_pool):
         enforcer = ProcessMemoryEnforcer(
@@ -1296,8 +1390,14 @@ class TestHardLimitCalculation:
                 "omlx.process_memory_enforcer.get_macos_vm_stats",
                 return_value={
                     "free": 5 * 1024**3,
+                    "speculative": 0,
+                    "external": 2 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 2 * 1024**3,
+                    "inactive_external": 2 * 1024**3,
                     "active": 4 * 1024**3,
+                    "active_internal": 4 * 1024**3,
                     "wired": 1 * 1024**3,
                 },
             ),
@@ -1334,8 +1434,14 @@ class TestHardLimitCalculation:
                 "omlx.process_memory_enforcer.get_macos_vm_stats",
                 return_value={
                     "free": 5 * 1024**3,
+                    "speculative": 0,
+                    "external": 2 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 2 * 1024**3,
+                    "inactive_external": 2 * 1024**3,
                     "active": 4 * 1024**3,
+                    "active_internal": 4 * 1024**3,
                     "wired": 3 * 1024**3,
                 },
             ),
@@ -1368,8 +1474,14 @@ class TestAbortLimitCalculation:
                 "omlx.process_memory_enforcer.get_macos_vm_stats",
                 return_value={  # dynamic would compute to ~10 GB (depressed)
                     "free": 5 * 1024**3,
+                    "speculative": 0,
+                    "external": 2 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 2 * 1024**3,
+                    "inactive_external": 2 * 1024**3,
                     "active": 4 * 1024**3,
+                    "active_internal": 4 * 1024**3,
                     "wired": 1 * 1024**3,
                 },
             ),
@@ -3086,8 +3198,14 @@ class TestPublicCeilingBreakdown:
                 "get_macos_vm_stats",
                 return_value={
                     "free": 3 * 1024**3,
+                    "speculative": 0,
+                    "external": 6 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 6 * 1024**3,
+                    "inactive_external": 6 * 1024**3,
                     "active": 7 * 1024**3,
+                    "active_internal": 7 * 1024**3,
                     "wired": 4 * 1024**3,
                 },
             ),
@@ -3116,8 +3234,14 @@ class TestPublicCeilingBreakdown:
                 "get_macos_vm_stats",
                 return_value={
                     "free": 1 * 1024**3,
+                    "speculative": 0,
+                    "external": 2 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 2 * 1024**3,
+                    "inactive_external": 2 * 1024**3,
                     "active": 9 * 1024**3,
+                    "active_internal": 9 * 1024**3,
                     "wired": 4 * 1024**3,
                 },
             ),
@@ -3139,8 +3263,14 @@ class TestPublicCeilingBreakdown:
                 "get_macos_vm_stats",
                 return_value={
                     "free": 20 * 1024**3,
+                    "speculative": 0,
+                    "external": 4 * 1024**3,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 4 * 1024**3,
+                    "inactive_external": 4 * 1024**3,
                     "active": 4 * 1024**3,
+                    "active_internal": 4 * 1024**3,
                     "wired": 36 * 1024**3,
                 },
             ),
@@ -3165,8 +3295,14 @@ class TestPublicCeilingBreakdown:
                 "get_macos_vm_stats",
                 return_value={
                     "free": 8 * gb,
+                    "speculative": 0,
+                    "external": 2 * gb,
+                    "secluded": 0,
+                    "purgeable_pageable": 0,
                     "inactive": 2 * gb,
+                    "inactive_external": 2 * gb,
                     "active": 2 * gb,
+                    "active_internal": 2 * gb,
                     "wired": 20 * gb,
                 },
             ),

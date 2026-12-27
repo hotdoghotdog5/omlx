@@ -18,7 +18,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -44,11 +44,14 @@ def module_entry(monkeypatch, tmp_path):
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     argv = ["omlx.server", "--model-dir", str(model_dir)]
+    fake_sock = MagicMock()
     with (
         patch.object(sys, "argv", argv),
         # Keep the process-wide allocator setting out of the test run.
         patch("mlx.core.set_cache_limit"),
-        patch("uvicorn.run") as uvicorn_run,
+        patch("omlx.http_protocol.enable_listener_tcp_nodelay") as nodelay_mock,
+        patch("uvicorn.Config.bind_socket", return_value=fake_sock),
+        patch("uvicorn.Server") as uvicorn_server_cls,
     ):
         server.main()
 
@@ -66,18 +69,23 @@ def module_entry(monkeypatch, tmp_path):
         lambda: server._server_state.global_settings,
     )
 
-    yield server, uvicorn_run
+    yield server, uvicorn_server_cls, nodelay_mock, fake_sock
     reset_settings()
 
 
 def test_main_reaches_uvicorn_with_model_dir(module_entry):
-    _, uvicorn_run = module_entry
-    uvicorn_run.assert_called_once()
+    _, uvicorn_server_cls, nodelay_mock, fake_sock = module_entry
+    uvicorn_server_cls.assert_called_once()
+    nodelay_mock.assert_called_once_with(fake_sock)
+    uvicorn_server_cls.return_value.run.assert_called_once_with(sockets=[fake_sock])
+    fake_sock.close.assert_called_once()
 
 
 def test_main_defaults_to_loopback(module_entry):
-    _, uvicorn_run = module_entry
-    assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+    _, uvicorn_server_cls, _, _ = module_entry
+    cfg = uvicorn_server_cls.call_args.args[0]
+    assert cfg.host == "127.0.0.1"
+    assert cfg.access_log is False
 
 
 def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys):
@@ -102,7 +110,7 @@ def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys
         with (
             patch.object(sys, "argv", argv),
             patch.object(server, "init_server") as init_server,
-            patch("uvicorn.run") as uvicorn_run,
+            patch("uvicorn.Server") as uvicorn_server_cls,
             pytest.raises(SystemExit) as exc_info,
         ):
             server.main()
@@ -110,7 +118,7 @@ def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys
         assert exc_info.value.code == 1
         assert "API key is required" in capsys.readouterr().out
         init_server.assert_not_called()
-        uvicorn_run.assert_not_called()
+        uvicorn_server_cls.assert_not_called()
     finally:
         reset_settings()
 
@@ -136,17 +144,23 @@ def test_main_accepts_network_bind_with_api_key(monkeypatch, tmp_path):
     ]
 
     try:
+        fake_sock = MagicMock()
         with (
             patch.object(sys, "argv", argv),
             patch.object(server, "init_server") as init_server,
             patch("mlx.core.set_cache_limit"),
-            patch("uvicorn.run") as uvicorn_run,
+            patch("omlx.http_protocol.enable_listener_tcp_nodelay") as nodelay_mock,
+            patch("uvicorn.Config.bind_socket", return_value=fake_sock),
+            patch("uvicorn.Server") as uvicorn_server_cls,
         ):
             server.main()
 
         init_server.assert_called_once()
         assert init_server.call_args.kwargs["api_key"] == "test-key"
-        assert uvicorn_run.call_args.kwargs["host"] == "0.0.0.0"
+        cfg = uvicorn_server_cls.call_args.args[0]
+        assert cfg.host == argv[argv.index("--host") + 1]
+        nodelay_mock.assert_called_once_with(fake_sock)
+        fake_sock.close.assert_called_once()
     finally:
         reset_settings()
 
@@ -169,7 +183,7 @@ def test_init_server_rejects_network_bind_without_api_key(tmp_path):
 def test_main_wires_global_settings(module_entry):
     # The admin routes resolve settings via _server_state.global_settings;
     # None here is what turned the API-key setup form into a 500 (#2282).
-    server, _ = module_entry
+    server, *_ = module_entry
     assert server._server_state.global_settings is not None
 
 
@@ -178,7 +192,7 @@ def test_admin_api_key_setup_succeeds(module_entry):
     # API-key setup form. Must not 500 on a missing GlobalSettings.
     from fastapi.testclient import TestClient
 
-    server, _ = module_entry
+    server, *_ = module_entry
     client = TestClient(server.app, client=("127.0.0.1", 50000))
     resp = client.post(
         "/admin/api/setup-api-key",
@@ -190,46 +204,53 @@ def test_admin_api_key_setup_succeeds(module_entry):
 
 
 MODULE_ENTRY_PROBE = textwrap.dedent("""
-    import inspect
     import json
     import runpy
-    import sys
+    from unittest.mock import MagicMock
 
+    import omlx.http_protocol as http_proto
     import uvicorn
     from fastapi.testclient import TestClient
 
     KEY = "e2e-key-1234"
-    run_signature = inspect.signature(uvicorn.run)
+    fake_sock = MagicMock()
+    http_proto.enable_listener_tcp_nodelay = lambda s: True
+    uvicorn.Config.bind_socket = lambda self: fake_sock
 
 
-    def probe(app, **kwargs):
-        run_signature.bind(app, **kwargs)
-        setup = TestClient(app, client=("127.0.0.1", 50000)).post(
-            "/admin/api/setup-api-key",
-            json={"api_key": KEY, "api_key_confirm": KEY},
-        )
-        client = TestClient(app, follow_redirects=False)
-        html = {"Accept": "text/html"}
-        status = {
-            "setup": [setup.status_code, setup.json().get("success")],
-            "login_page": client.get("/admin", headers=html).status_code,
-            "dashboard": client.get("/admin/dashboard", headers=html).status_code,
-            "static": client.get("/admin/static/favicon.svg").status_code,
-            "auto_login": client.get(
-                "/admin/auto-login", params={"key": KEY}
-            ).status_code,
-            "api_html_no_session": client.get(
-                "/admin/api/global-settings", headers=html
-            ).status_code,
-        }
-        client.post("/admin/api/login", json={"api_key": KEY})
-        status["api_with_session"] = client.get(
-            "/admin/api/global-settings"
-        ).status_code
-        print(json.dumps(status))
+    class _ProbeServer:
+        def __init__(self, config):
+            self.config = config
+
+        def run(self, sockets=None):
+            assert sockets == [fake_sock]
+            app = self.config.app
+            setup = TestClient(app, client=("127.0.0.1", 50000)).post(
+                "/admin/api/setup-api-key",
+                json={"api_key": KEY, "api_key_confirm": KEY},
+            )
+            client = TestClient(app, follow_redirects=False)
+            html = {"Accept": "text/html"}
+            status = {
+                "setup": [setup.status_code, setup.json().get("success")],
+                "login_page": client.get("/admin", headers=html).status_code,
+                "dashboard": client.get("/admin/dashboard", headers=html).status_code,
+                "static": client.get("/admin/static/favicon.svg").status_code,
+                "auto_login": client.get(
+                    "/admin/auto-login", params={"key": KEY}
+                ).status_code,
+                "api_html_no_session": client.get(
+                    "/admin/api/global-settings", headers=html
+                ).status_code,
+            }
+            client.post("/admin/api/login", json={"api_key": KEY})
+            status["api_with_session"] = client.get(
+                "/admin/api/global-settings"
+            ).status_code
+            print(json.dumps(status))
 
 
-    uvicorn.run = probe
+    uvicorn.Server = _ProbeServer
     runpy.run_module("omlx.server", run_name="__main__", alter_sys=True)
     """)
 
@@ -273,13 +294,16 @@ def wired_downloaders(monkeypatch, tmp_path):
     model_dir = tmp_path / "models"
     model_dir.mkdir()
     argv = ["omlx.server", "--model-dir", str(model_dir)]
+    fake_sock = MagicMock()
     with (
         patch.object(sys, "argv", argv),
         patch("mlx.core.set_cache_limit"),
         # The MS downloader is optional and its SDK is not installed here;
         # the wiring under test only needs the constructor to run.
         patch("omlx.admin.ms_downloader.MS_SDK_AVAILABLE", True),
-        patch("uvicorn.run"),
+        patch("omlx.http_protocol.enable_listener_tcp_nodelay"),
+        patch("uvicorn.Config.bind_socket", return_value=fake_sock),
+        patch("uvicorn.Server"),
     ):
         server.main()
 

@@ -25,6 +25,8 @@ from omlx.patches.moe_gate_up_fusion import (
     can_fuse,
 )
 
+pytestmark = pytest.mark.gpu
+
 requires_metal = pytest.mark.skipif(
     not mx.metal.is_available(), reason="gather_qmm global_scale runs on the GPU"
 )

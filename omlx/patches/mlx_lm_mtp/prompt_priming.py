@@ -280,14 +280,21 @@ def drop_ctx(model: Any) -> None:
                     pass
 
 
+def _host_has_native_mtp(host: Any) -> bool:
+    from omlx.patches.deepseek_v41 import host_has_native_m41_mtp
+
+    return host_has_native_m41_mtp(host)
+
+
 def _host_eligible(host: Any) -> bool:
     get_mtp = getattr(host, "get_mtp_module", None)
     mtp = get_mtp() if callable(get_mtp) else getattr(host, "mtp", None)
+    has_mtp = (mtp is not None) or _host_has_native_mtp(host)
     # An attached block drafter replaces the head, which then never drafts.
     return (
         getattr(host, "_omlx_mtp_decode_enabled", False) is True
         and getattr(host, "_omlx_mtp_chain", False) is True
-        and mtp is not None
+        and has_mtp
         and getattr(host, "_omlx_drafter", None) is None
     )
 
@@ -546,7 +553,7 @@ def prefill_scope(model, uids, tokens, cache):
         yield
         return
     host, state = _owned(model, create=bool(tokens))
-    if state is None or not tokens or len(uids) != len(tokens):
+    if state is None or tokens is None or len(tokens) == 0 or len(uids) != len(tokens):
         yield
         return
     offsets = _row_offsets(cache, len(uids))
@@ -587,6 +594,16 @@ def prepare_prefix_context(model, *, request_id, **kwargs):
     if state is None:
         return _prepare_prefix_context(model, request_id=request_id, **kwargs)
     if _dspark(host):
+        from .deepseek_v4_dspark import dspark_prime_persist_enabled, prepare_prefix_ring
+
+        if dspark_prime_persist_enabled():
+            ptoks = kwargs.get("prompt_tokens")
+            ctoks = int(kwargs.get("cached_tokens", 0) or 0)
+            if ptoks is not None and len(ptoks) > 0:
+                dctx = prepare_prefix_ring(host, ptoks, ctoks)
+                if dctx is not None:
+                    state.requests[request_id] = (dctx, None)
+                    return bool(ctoks > 0 and any(c.keys is not None for c in dctx.caches))
         # Register only; another request's context may still occupy the slot.
         state.requests.setdefault(request_id, (None, None))
         return False
@@ -874,13 +891,27 @@ def _capture_packed(host, inputs, normed, batch: PackedBatch) -> None:
         _restore_slot(host, previous)
 
 
+def _is_deepseek_v41_host(host: Any) -> bool:
+    """True when host belongs to DeepSeek V4.1 (bypasses omlx/prefill/packed.py)."""
+    mtype = str(
+        getattr(host, "model_type", "")
+        or getattr(getattr(host, "config", None), "model_type", "")
+        or getattr(getattr(host, "_config", None), "model_type", "")
+    ).lower()
+    if "deepseek_v41" in mtype:
+        return True
+    mod = str(getattr(type(host), "__module__", "")).lower()
+    return "deepseek_v41" in mod
+
+
 def maybe_capture(host, inputs, normed, cache):
     if _suppressed():
         return
-    batch = packed_batch_of(cache)
-    if batch is not None:
-        _capture_packed(host, inputs, normed, batch)
-        return
+    if not _is_deepseek_v41_host(host):
+        batch = packed_batch_of(cache)
+        if batch is not None:
+            _capture_packed(host, inputs, normed, batch)
+            return
     _, state = _owned(host)
     prefill = _PREFILL_SCOPE.get()
     prefill = prefill if prefill is not None and prefill["host"] is host else None
@@ -947,9 +978,18 @@ def maybe_capture(host, inputs, normed, cache):
 def retain_batch_head_history(batch, owner):
     """Keep committed head history at a drained handoff to ordinary decode."""
     host, registry = _owned(batch.model, create=True)
-    if registry is None or _dspark(host):
-        # Models with their own priming transport retain their existing path.
+    if _dspark(host):
+        from .deepseek_v4_dspark import dspark_prime_persist_enabled, retain_uid_cache
+
+        if dspark_prime_persist_enabled():
+            for uid in batch.uids:
+                st = owner.states.get(uid)
+                if st is not None and st.mtp_cache:
+                    retain_uid_cache(host, uid, st.mtp_cache, int(getattr(st, "hist_offset", 0)))
+            return
         logger.debug("MTP head history retention: model-owned priming transport")
+        return
+    if registry is None:
         return
     states = [owner.states.get(uid) for uid in batch.uids]
     if any(
@@ -1219,18 +1259,23 @@ def _capture_single(
 def take_primed(model, cache, main_tok, *, uid=None, cache_offset=None):
     host, state = _owned(model)
     if uid is None or state is None:
-        return _take_primed(model, cache, main_tok, cache_offset=cache_offset)
+        return _take_primed(model, cache, main_tok, uid=uid, cache_offset=cache_offset)
     record = state.uids.pop(uid, None)
     previous = _slot(host)
     if record is None:
         # Never consume another scheduler request's cursor at activation.
         ctx, plan = previous
         if plan is not None or getattr(ctx, "request_id", None) is not None:
+            if _dspark(host):
+                from .deepseek_v4_dspark import dspark_prime_persist_enabled
+
+                if dspark_prime_persist_enabled():
+                    return _take_primed(model, cache, main_tok, uid=uid, cache_offset=cache_offset)
             return None
-        return _take_primed(model, cache, main_tok, cache_offset=cache_offset)
+        return _take_primed(model, cache, main_tok, uid=uid, cache_offset=cache_offset)
     try:
         _restore_slot(host, record)
-        return _take_primed(model, cache, main_tok, cache_offset=cache_offset)
+        return _take_primed(model, cache, main_tok, uid=uid, cache_offset=cache_offset)
     finally:
         _restore_slot(host, previous)
 
@@ -1240,6 +1285,7 @@ def _take_primed(
     cache: Optional[List[Any]],
     main_tok: Any,
     *,
+    uid=None,
     cache_offset=None,
 ) -> Optional[tuple]:
     """Pop the priming context at MTP activation and finish the seam.
@@ -1257,7 +1303,10 @@ def _take_primed(
     for host in _host_candidates(model):
         hook = getattr(host, "mtp_take_primed", None)
         if callable(hook):
-            primed = hook(cache, main_tok)
+            try:
+                primed = hook(cache, main_tok, uid=uid, cache_offset=cache_offset)
+            except TypeError:
+                primed = hook(cache, main_tok)
             if primed is not None:
                 return primed
             # None means the hook declined ownership, not "no priming": the

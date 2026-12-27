@@ -29,7 +29,13 @@ from ...oq import (
     _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
-from .convert import iter_source_weights, source_engram_tables, strip_draft_config
+from .convert import (
+    expand_2d_mxfp8_scales_for_dequant,
+    is_mxfp8_2d_scale_tensor,
+    iter_source_weights,
+    source_engram_tables,
+    strip_draft_config,
+)
 from .oq_inventory import projection_inventory
 from .oqh import (
     expert_layer,
@@ -76,11 +82,24 @@ def requantize_projection(
             chunk = current[start:stop]
             if source_spec is not None:
 
-                def part(suffix, expert=expert, start=start, stop=stop):
+                def part(suffix, expert=expert, start=start, stop=stop, current=current):
                     value = values.get(name + suffix)
                     if value is None:
                         return None
                     value = value[expert] if weight.ndim == 3 else value
+                    if (
+                        suffix == ".scales"
+                        and source_spec.get("mode") == "mxfp8"
+                        and value.ndim == 2
+                        and is_mxfp8_2d_scale_tensor(value, int(current.shape[0]), int(width))
+                    ):
+                        blk_start = start // 32
+                        blk_stop = (stop + 31) // 32
+                        expanded = expand_2d_mxfp8_scales_for_dequant(
+                            value[blk_start:blk_stop], (blk_stop - blk_start) * 32
+                        )
+                        rel_start = start - blk_start * 32
+                        return expanded[rel_start : rel_start + (stop - start)]
                     return value[start:stop]
 
                 chunk = mx.dequantize(

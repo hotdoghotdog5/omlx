@@ -11,6 +11,8 @@ import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
+pytestmark = pytest.mark.gpu
+
 
 def _production_module(
     bits: int, group_size: int = 64, dtype=mx.bfloat16, hidden=2560, lowrank=320

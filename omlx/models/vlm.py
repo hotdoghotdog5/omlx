@@ -81,7 +81,8 @@ def restore_bonsai_quantized_modules(model: nn.Module) -> int:
 
 # Language models whose forward accepts ``skip_logits`` for cache-only prefill.
 _SKIP_LOGITS_MODEL_TYPES = (
-    frozenset({"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe"}) | QWEN4_EXP_MODEL_TYPES
+    frozenset({"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe", "deepseek_v41"})
+    | QWEN4_EXP_MODEL_TYPES
 )
 
 # M-RoPE language models whose layer caches are CacheLists (the position offset
@@ -128,6 +129,9 @@ class VLMModelAdapter(nn.Module):
         # The _patched_generation_batch_step builds _batch_rope_deltas
         # from this dict + current batch UIDs before each step.
         self._uid_rope_deltas: Dict[int, float] = {}
+        # UP7-P5: per-uid VLM mRoPE position state prevents one request from
+        # wiping another active VLM request's position_ids / rope_deltas mid-batch.
+        self._uid_position_states: dict[int, dict[str, Any]] = {}
         self._batch_rope_deltas: Optional[mx.array] = None
         # External/chunked text prefill owns a stronger position-shape proof
         # than the generic decode binder: the scheduler has already excluded
@@ -169,6 +173,7 @@ class VLMModelAdapter(nn.Module):
         self._pending_embeds = None
         self._pending_kwargs = {}
         self._uid_rope_deltas.clear()
+        self._uid_position_states.clear()
         self._uid_text_positions.clear()
         self._batch_rope_deltas = None
         self._qwen4_text_prefill_positions = False
@@ -178,12 +183,24 @@ class VLMModelAdapter(nn.Module):
 
     @property
     def mtp(self):
-        """Expose an attached Lightning MTP head, when the model provides one."""
+        """Expose an attached Lightning MTP head, when the model provides one.
+
+        Note (NP-11 RT1-D1-24): On native Metal 4.1 DSpark loads, the duplicate
+        7.5 GiB MLX ``self.mtp`` module is skipped (`None`), while native MTP
+        lives on `has_native_mtp` / `language_model._native_m41_loaded().dspark_has_native_mtp()`.
+        """
         language_model = self._language_model
         getter = getattr(language_model, "get_mtp_module", None)
         if callable(getter):
             return getter()
         return getattr(language_model, "mtp", None)
+
+    @property
+    def has_native_mtp(self) -> bool:
+        """Return True when the wrapped language model holds native Metal 4.1 DSpark MTP."""
+        from omlx.patches.deepseek_v41 import host_has_native_m41_mtp
+
+        return host_has_native_m41_mtp(self._language_model)
 
     def mtp_forward(
         self,
@@ -415,19 +432,62 @@ class VLMModelAdapter(nn.Module):
         children = getattr(cache, "caches", None)
         return children[0] if self._offsets_in_cache_lists and children else cache
 
-    def clear_vlm_position_state(self) -> None:
-        """Clear stale mRoPE position state from previous VLM requests.
+    def _ensure_uid_position_states(self) -> dict[int, dict[str, Any]]:
+        states = getattr(self, "_uid_position_states", None)
+        if states is None:
+            states = {}
+            self._uid_position_states = states
+        return states
 
-        Must be called before text-only request prefill to prevent
-        position contamination from prior VLM requests. The language model
-        stores ``_position_ids`` and ``_rope_deltas`` as instance variables
-        during ``get_input_embeddings()``; these persist across requests
-        and cause wrong position computation for text-only prompts.
+    def save_vlm_position_state(self, uid: int) -> None:
+        """Snapshot the active language-model mRoPE position state for ``uid``."""
+        states = self._ensure_uid_position_states()
+        states[uid] = {
+            "position_ids": getattr(self._language_model, "_position_ids", None),
+            "rope_deltas": getattr(self._language_model, "_rope_deltas", None),
+            "batch_rope_deltas": getattr(self, "_batch_rope_deltas", None),
+            "qwen4_text_prefill_positions": getattr(
+                self, "_qwen4_text_prefill_positions", False
+            ),
+            "qwen4_step_text_positions": getattr(
+                self, "_qwen4_step_text_positions", False
+            ),
+        }
 
-        Always sets both attributes unconditionally because they may not
-        exist yet (only created on first ``get_input_embeddings()`` call),
-        but the LanguageModel.__call__() accesses them without hasattr.
+    def restore_vlm_position_state(self, uid: int) -> bool:
+        """Restore per-``uid`` mRoPE position state if registered."""
+        state = self._ensure_uid_position_states().get(uid)
+        if state is None:
+            return False
+        self._language_model._position_ids = state["position_ids"]
+        self._language_model._rope_deltas = state["rope_deltas"]
+        self._batch_rope_deltas = state["batch_rope_deltas"]
+        self._qwen4_text_prefill_positions = bool(
+            state["qwen4_text_prefill_positions"]
+        )
+        self._qwen4_step_text_positions = bool(state["qwen4_step_text_positions"])
+        return True
+
+    def clear_vlm_position_state(self, uid: int | None = None) -> None:
+        """Clear stale mRoPE position state scoped to ``uid`` (UP7-P5).
+
+        When ``uid`` is provided, only that UID's saved position state is
+        dropped; shared language-model attributes are cleared only if no other
+        UID still holds live VLM position state. When ``uid`` is omitted,
+        shared attributes are cleared only if no per-UID VLM entries remain
+        active (preserving concurrent VLM requests in continuous batching).
         """
+        states = self._ensure_uid_position_states()
+        if uid is not None:
+            states.pop(uid, None)
+            self._uid_rope_deltas.pop(uid, None)
+            self._uid_text_positions.discard(uid)
+            if states:
+                return
+        elif states:
+            self._qwen4_text_prefill_positions = False
+            self._qwen4_step_text_positions = False
+            return
         self._language_model._position_ids = None
         self._language_model._rope_deltas = None
         self._batch_rope_deltas = None
@@ -441,6 +501,7 @@ class VLMModelAdapter(nn.Module):
     def unregister_rope_delta(self, uid: int) -> None:
         """Remove rope_delta for a finished/aborted UID."""
         self._uid_rope_deltas.pop(uid, None)
+        self._ensure_uid_position_states().pop(uid, None)
         self._uid_text_positions.discard(uid)
 
     def mark_text_positions(self, uid: int) -> None:

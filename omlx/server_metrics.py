@@ -73,6 +73,14 @@ class ServerMetrics:
 
         self._start_time = time.time()
         self._last_save_time = time.time()
+        # UP7-P11 (RT2-D5-15): Off-loop Tier-2 QOS_CLASS_UTILITY writer for periodic JSON saves.
+        self._save_event = threading.Event()
+        self._save_stop = threading.Event()
+        self._save_cond = threading.Condition(self._lock)
+        self._save_scheduled_gen: int = 0
+        self._save_completed_gen: int = 0
+        self._save_pending: Optional[dict[str, Any]] = None
+        self._save_thread: Optional[threading.Thread] = None
 
         # Load persisted all-time stats
         if stats_path:
@@ -136,9 +144,71 @@ class ServerMetrics:
                 "total_requests": self._alltime_requests,
                 "total_prefill_duration": self._alltime_prefill_duration,
                 "total_generation_duration": self._alltime_generation_duration,
-                "per_model": dict(self._alltime_per_model),
+                "per_model": {k: dict(v) for k, v in self._alltime_per_model.items()},
             }
             self._last_save_time = time.time()
+            self._save_pending = None
+        try:
+            self._stats_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._stats_path.with_suffix(".json.tmp")
+            with open(tmp_path, "w") as f:
+                json.dump(data, f, indent=2)
+            tmp_path.replace(self._stats_path)
+        except OSError as e:
+            logger.warning("Failed to save all-time stats to %s: %s", self._stats_path, e)
+
+    def _ensure_save_thread(self) -> None:
+        if self._save_thread is not None and self._save_thread.is_alive():
+            return
+        self._save_stop.clear()
+        self._save_thread = threading.Thread(
+            target=self._save_worker_loop,
+            name="server-metrics-writer",
+            daemon=True,
+        )
+        self._save_thread.start()
+
+    def _save_worker_loop(self) -> None:
+        try:
+            from .utils.macos_qos import QosTier, apply_thread_qos_tier
+
+            apply_thread_qos_tier(QosTier.TIER2_PY_MAINTENANCE)
+        except Exception as exc:
+            logger.debug("server-metrics-writer QoS setup skipped: %s", exc)
+        while True:
+            self._save_event.wait(timeout=1.0)
+            self._save_event.clear()
+            with self._lock:
+                payload = self._save_pending
+                gen = self._save_scheduled_gen
+                self._save_pending = None
+            if payload is not None and self._stats_path is not None:
+                self._write_alltime_payload(payload)
+            with self._lock:
+                if gen > self._save_completed_gen:
+                    self._save_completed_gen = gen
+                self._save_cond.notify_all()
+                if self._save_stop.is_set() and self._save_pending is None:
+                    break
+
+    def flush_pending_saves(self, timeout: float = 5.0) -> bool:
+        """Wait deterministically for any scheduled off-loop save to complete."""
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            target = self._save_scheduled_gen
+            if target <= self._save_completed_gen:
+                return True
+            self._save_event.set()
+            while self._save_completed_gen < target:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._save_cond.wait(timeout=remaining)
+            return True
+
+    def _write_alltime_payload(self, data: dict[str, Any]) -> None:
+        if not self._stats_path:
+            return
         try:
             self._stats_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self._stats_path.with_suffix(".json.tmp")
@@ -149,17 +219,25 @@ class ServerMetrics:
             logger.warning("Failed to save all-time stats to %s: %s", self._stats_path, e)
 
     def _maybe_save_alltime(self) -> None:
-        """Save all-time stats if enough time has passed. Called within lock."""
+        """Schedule off-loop all-time stats save if interval elapsed. Called within lock."""
         if not self._stats_path:
             return
         now = time.time()
         if now - self._last_save_time >= _SAVE_INTERVAL:
-            # Release lock before I/O
-            self._lock.release()
-            try:
-                self.save_alltime()
-            finally:
-                self._lock.acquire()
+            payload = {
+                "total_prompt_tokens": self._alltime_prompt_tokens,
+                "total_completion_tokens": self._alltime_completion_tokens,
+                "total_cached_tokens": self._alltime_cached_tokens,
+                "total_requests": self._alltime_requests,
+                "total_prefill_duration": self._alltime_prefill_duration,
+                "total_generation_duration": self._alltime_generation_duration,
+                "per_model": {k: dict(v) for k, v in self._alltime_per_model.items()},
+            }
+            self._last_save_time = now
+            self._save_pending = payload
+            self._save_scheduled_gen += 1
+            self._ensure_save_thread()
+            self._save_event.set()
 
     def record_request_complete(
         self,
@@ -233,6 +311,10 @@ class ServerMetrics:
 
     def close(self) -> None:
         """Flush cumulative stats and historical aggregates at shutdown."""
+        self._save_stop.set()
+        self._save_event.set()
+        if self._save_thread is not None and self._save_thread.is_alive():
+            self._save_thread.join(timeout=3.0)
         self.save_alltime()
         if self.usage_history is not None:
             self.usage_history.close()
@@ -364,6 +446,9 @@ class ServerMetrics:
             self._alltime_prefill_duration = 0.0
             self._alltime_generation_duration = 0.0
             self._alltime_per_model.clear()
+            self._save_pending = None
+        if self._save_thread is not None and self._save_thread.is_alive():
+            self.flush_pending_saves(timeout=3.0)
         if self._stats_path and self._stats_path.exists():
             try:
                 self._stats_path.unlink()

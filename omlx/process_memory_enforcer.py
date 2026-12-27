@@ -28,9 +28,11 @@ total process usage.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import inspect
 import logging
-import subprocess
+import struct
+import sys
 import time
 from collections import deque
 from contextlib import suppress
@@ -40,15 +42,22 @@ import mlx.core as mx
 
 from . import settings as _settings
 from .engine.base import BaseNonStreamingEngine
-from .utils import psutil_compat
+from .utils import psutil_compat, vm_governor
 from .utils.image import clear_image_decode_cache
-from .utils.metal_sync import unreleased_graphics_bytes
+from .utils.metal_sync import get_v41_metal_bytes, unreleased_graphics_bytes
 from .utils.proc_memory import (
     get_graphics_footprint,
     get_graphics_footprint_compressed,
+    get_iogpu_wired_limit_bytes_sysctl,
+    get_iogpu_wired_lwm_mb_sysctl,
     get_phys_footprint,
+    get_system_compressor_bytes_used,
+    iogpu_wired_lwm_polarity_active,
     release_free_malloc_memory,
 )
+from .utils.vm_governor import MonotoneLyapunovGovernor, ReservationToken
+from .utils.warm_mmap_pool import WarmMmapPool, get_default_warm_mmap_pool
+from .wall_ring import start_memory_pressure_monitor, stop_memory_pressure_monitor
 
 if TYPE_CHECKING:
     from .engine_pool import EnginePool
@@ -148,7 +157,7 @@ def _spend(ledger: deque[list[float]], amount: float) -> float:
     return amount
 
 
-# Re-reading the Metal cap shells out to sysctl, so do it at most this often.
+# Re-reading the Metal cap via ctypes sysctlbyname is cached for this interval.
 _METAL_CAP_RESAMPLE_INTERVAL_S = 60.0
 
 
@@ -158,42 +167,72 @@ def _format_gb(b: int) -> str:
 
 
 def get_macos_vm_stats() -> dict[str, int] | None:
-    """Snapshot of mach `vm_statistics64` in bytes.
+    """Snapshot of mach `vm_statistics64` (HOST_VM_INFO64_REV6_COUNT == 104) in bytes.
 
-    Returns None on non-macOS or when the host call fails. ~0.8 us per
-    call so this is safe inside the enforcer poll loop and inside
-    per-chunk memcheck.
-
-    The dict always exposes the first four page counters used by the dynamic
-    ceiling math. Those counters are stable at the front of `vm_statistics64`;
-    speculative and compressed counters are included when the kernel fills the
-    relevant tail fields. A max-sized `host_info64_t` buffer avoids pinning
-    oMLX to an SDK-specific tail layout.
+    Uses ``psutil_compat.get_macos_vm_stats()`` (which reads rev5/rev6 104-word
+    counters natively and respects test patches on ``psutil_compat.get_macos_vm_stats``).
     """
     return psutil_compat.get_macos_vm_stats()
 
 
+def _sysctlbyname_int(name: str) -> int | None:
+    """Read an integer macOS sysctl directly via ctypes `libc.sysctlbyname` (zero subprocess fork!)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL(None)
+        sysctlbyname = libc.sysctlbyname
+        sysctlbyname.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        sysctlbyname.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(8)
+        sz = ctypes.c_size_t(8)
+        if sysctlbyname(name.encode("ascii"), buf, ctypes.byref(sz), None, 0) != 0:
+            return None
+        raw = buf.raw[: sz.value]
+        if sz.value == 8:
+            return int(struct.unpack("<q", raw)[0])
+        if sz.value == 4:
+            return int(struct.unpack("<i", raw)[0])
+        return None
+    except (OSError, AttributeError, ValueError, struct.error):
+        return None
+
+
 def get_iogpu_wired_limit_bytes() -> int:
-    """Read the kernel's `iogpu.wired_limit_mb` sysctl in bytes.
+    """Read the kernel's `iogpu.wired_limit_mb` sysctl in bytes via ctypes `sysctlbyname`.
+
+    NP-11 (RT1-D1-28): Zero subprocess fork! Eliminates 60 s periodic sysctl subprocess
+    stalls across all callers (`process_memory_enforcer`, `admin/routes`, `admin/model_recommender`).
 
     Returns 0 when the value is unset (`0` in sysctl means "use the system
     default", typically ~75% of RAM) or when the read fails. Callers
     should treat 0 as "limit unknown / not enforced" and fall back to a
     different source (e.g. mx.device_info()'s working set size).
     """
-    try:
-        out = subprocess.run(
-            ["/usr/sbin/sysctl", "-n", "iogpu.wired_limit_mb"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        value_mb = int(out.stdout.strip())
-        if value_mb <= 0:
-            return 0
-        return value_mb * 1024**2
-    except (subprocess.SubprocessError, ValueError, OSError):
+    fast_cap = get_iogpu_wired_limit_bytes_sysctl()
+    if fast_cap > 0:
+        return fast_cap
+    value_mb = _sysctlbyname_int("iogpu.wired_limit_mb")
+    if value_mb is None or value_mb <= 0:
         return 0
+    return int(value_mb) * 1024**2
+
+
+def get_iogpu_wired_lwm_status(cur_wired_bytes: int) -> dict[str, int | bool | None]:
+    """Return ``iogpu.wired_lwm_mb`` with fixed polarity (active when wired >= lwm)."""
+    lwm_mb = get_iogpu_wired_lwm_mb_sysctl()
+    return {
+        "wired_lwm_mb": lwm_mb,
+        "reclaim_heuristic_active": iogpu_wired_lwm_polarity_active(
+            cur_wired_bytes, lwm_mb
+        ),
+    }
 
 
 def _get_max_metal_working_set_bytes() -> int:
@@ -508,6 +547,15 @@ class ProcessMemoryEnforcer:
         # Prevents the per-poll warning from spamming logs while keeping
         # the first occurrence loud enough to alert CI / oncall.
         self._scheduler_resolve_warned: set[str] = set()
+        # D-0114 #2/#3/#4 & UP7-P12: Monotone REV6=104 Lyapunov governor,
+        # atomic slab admission gate, compressor watchdog baseline, warm mmap pool,
+        # and OS memory-pressure monitor flag.
+        self._compressor_baseline_bytes: int = 0
+        self._lyapunov_governor: vm_governor.MonotoneLyapunovGovernor | None = None
+        self._last_governor_decision: vm_governor.GovernorDecision | None = None
+        self._warm_mmap_pool: WarmMmapPool | None = None
+        self._wall_ring_mp_attached: bool = False
+        self._memory_pressure_monitor_started: bool = False
 
     @staticmethod
     def _normalize_tier(tier: str) -> str:
@@ -609,6 +657,9 @@ class ProcessMemoryEnforcer:
         self._pressure_reclaim_grace_polls = 0
         if self._prefill_memory_guard:
             self._refresh_effective_metal_cap_bytes()
+        # UP7-P12 / FIXABLE-05: Initialize governor fail-closed BEFORE marking _running
+        # or spawning the background task so startup failure leaves zero leaked task.
+        self._init_lyapunov_governor()
         self._running = True
         self._propagate_memory_limit()
         ceiling = self._get_hard_limit_bytes()
@@ -637,12 +688,244 @@ class ProcessMemoryEnforcer:
                 )
 
         self._task = asyncio.create_task(self._enforcement_loop())
+        try:
+            snap0 = psutil_compat.get_macos_vm_stats_rev6() or psutil_compat.get_macos_vm_stats()
+            if snap0 is not None and self._compressor_baseline_bytes <= 0:
+                self._compressor_baseline_bytes = max(
+                    0, int(snap0.get("compressed", 0) or 0)
+                )
+        except Exception:  # noqa: BLE001
+            pass
         logger.info(
             f"Process memory enforcer started "
             f"(tier={self._memory_guard_tier}, "
             f"ceiling={_format_gb(ceiling)}, "
             f"interval={self._active_poll_interval}s)"
         )
+
+    def _init_lyapunov_governor(self) -> None:
+        """Initialize the UP7-P12 Monotone REV6=104 Lyapunov governor & 0-tick listener."""
+        if self._lyapunov_governor is not None:
+            return
+        boot_comp = get_system_compressor_bytes_used()
+        vm = psutil_compat.get_macos_vm_stats_rev6()
+        u_base = int(vm.get("uncomp_in_comp", 0)) if vm is not None else 0
+        if vm is not None and self._compressor_baseline_bytes <= 0:
+            self._compressor_baseline_bytes = max(0, int(vm.get("compressed", 0) or 0))
+        allow_high = bool(
+            getattr(self._global_settings, "allow_high_baseline_compressor", False)
+        )
+        self._lyapunov_governor = vm_governor.MonotoneLyapunovGovernor(
+            c_base_boot_bytes=boot_comp,
+            u_base_bytes=u_base,
+            allow_high_baseline_compressor=allow_high,
+        )
+        try:
+            from . import wall_ring
+
+            def _on_mp(flags: int) -> None:
+                if self._lyapunov_governor is not None:
+                    self._lyapunov_governor.on_memory_pressure_event(int(flags))
+                # FIXABLE-02: Dedicated single-producer ring prevents cross-thread
+                # concurrent push() with the event loop on HOT_RING_EVENT_LOOP.
+                wall_ring.record_stage(
+                    wall_ring.STAGE_MEM_PRESSURE,
+                    ring_idx=wall_ring.HOT_RING_MEM_PRESSURE,
+                    aux0=int(flags),
+                )
+                with suppress(Exception):
+                    pool = getattr(self, "_warm_mmap_pool", None) or get_default_warm_mmap_pool()
+                    pool.on_memory_pressure()
+                self.wake(active=True)
+
+            attached = bool(wall_ring.start_memory_pressure_monitor(_on_mp))
+            self._wall_ring_mp_attached = attached
+            self._memory_pressure_monitor_started = attached
+        except Exception as exc:
+            logger.debug("WallRing memory-pressure listener unavailable: %s", exc)
+            self._wall_ring_mp_attached = False
+            self._memory_pressure_monitor_started = False
+
+    def _estimate_live_mtl_bytes(self) -> int:
+        v41_bytes = get_v41_metal_bytes()
+        if self._has_active_requests():
+            _active, mlx_bytes = self._cached_executor_mlx_memory_bytes()
+            return max(0, int(mlx_bytes)) + v41_bytes
+        try:
+            mlx_bytes = int(mx.get_active_memory()) + int(mx.get_cache_memory())
+        except Exception:
+            mlx_bytes = 0
+        return max(0, mlx_bytes) + v41_bytes
+
+    def _count_active_kv_slabs(self) -> int:
+        pool = self._engine_pool
+        if pool is None or not hasattr(pool, "_entries"):
+            return 1
+        total_slabs = 0
+        for entry in pool._entries.values():
+            eng = getattr(entry, "engine", None)
+            if eng is None:
+                continue
+            slabs = getattr(eng, "active_kv_slabs", None)
+            if isinstance(slabs, int) and slabs >= 0:
+                total_slabs += slabs
+            else:
+                total_slabs += 1
+        return max(1, total_slabs)
+
+    def _propagate_shed_directives(
+        self, shed: vm_governor.FeatureShedDirectives
+    ) -> None:
+        pool = self._engine_pool
+        if pool is None or not hasattr(pool, "_entries"):
+            return
+        for entry in pool._entries.values():
+            eng = getattr(entry, "engine", None)
+            if eng is None:
+                continue
+            hook = getattr(eng, "apply_governor_shed_directives", None)
+            if callable(hook):
+                try:
+                    hook(shed)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to apply governor shed directives to %s: %s",
+                        getattr(entry, "model_id", "?"),
+                        exc,
+                    )
+
+    @property
+    def last_shed_directives(self) -> vm_governor.FeatureShedDirectives | None:
+        if self._last_governor_decision is None:
+            return None
+        return self._last_governor_decision.shed
+
+    def _ensure_lyapunov_governor(self) -> MonotoneLyapunovGovernor:
+        gov = getattr(self, "_lyapunov_governor", None)
+        if gov is None:
+            from .settings import get_system_memory
+
+            gov = MonotoneLyapunovGovernor(
+                c_base_boot_bytes=max(
+                    0, int(getattr(self, "_compressor_baseline_bytes", 0) or 0)
+                ),
+                hw_mem_bytes=max(1, int(get_system_memory() or (64 * (1 << 30)))),
+                allow_high_baseline_compressor=True,
+            )
+            self._lyapunov_governor = gov
+        return gov
+
+    def _on_os_memory_pressure(self, flags: int) -> None:
+        """0-tick Darwin DISPATCH_SOURCE_TYPE_MEMORYPRESSURE callback."""
+        gov = getattr(self, "_lyapunov_governor", None)
+        if gov is not None:
+            with suppress(Exception):
+                gov.on_memory_pressure_event(int(flags))
+        with suppress(Exception):
+            pool = getattr(self, "_warm_mmap_pool", None) or get_default_warm_mmap_pool()
+            pool.on_memory_pressure()
+        self.wake(active=True)
+
+    def try_reserve(
+        self,
+        req_bytes: int,
+        *,
+        tag: str = "",
+        cur_mtl_bytes: int | None = None,
+        active_kv_slabs: int | None = None,
+    ) -> ReservationToken | None:
+        """Atomically admit & reserve ``req_bytes`` via the live Lyapunov governor."""
+        gov = self._ensure_lyapunov_governor()
+        mtl = self._estimate_live_mtl_bytes() if cur_mtl_bytes is None else int(cur_mtl_bytes)
+        slabs = self._count_active_kv_slabs() if active_kv_slabs is None else int(active_kv_slabs)
+        snap = gov.snapshot_from_os(
+            cur_mtl_bytes=mtl,
+            iogpu_wired_limit_bytes=self._get_effective_metal_cap_bytes(),
+            abort_limit_bytes=self._get_abort_limit_bytes(),
+        )
+        if snap is None:
+            return None
+        return gov.try_reserve(
+            req_bytes,
+            snap,
+            tag=tag,
+            active_kv_slabs=slabs,
+        )
+
+    def evaluate_lyapunov_governor(
+        self,
+        *,
+        cur_mtl_bytes: int | None = None,
+        active_kv_slabs: int | None = None,
+    ) -> vm_governor.GovernorDecision | None:
+        """Evaluate the live Monotone REV6=104 Lyapunov governor snapshot."""
+        if self._lyapunov_governor is None:
+            return None
+        mtl = self._estimate_live_mtl_bytes() if cur_mtl_bytes is None else int(cur_mtl_bytes)
+        slabs = self._count_active_kv_slabs() if active_kv_slabs is None else int(active_kv_slabs)
+        snap = self._lyapunov_governor.snapshot_from_os(
+            cur_mtl_bytes=mtl,
+            iogpu_wired_limit_bytes=self._get_effective_metal_cap_bytes(),
+            abort_limit_bytes=self._get_abort_limit_bytes(),
+        )
+        if snap is None:
+            return None
+        dec = self._lyapunov_governor.evaluate(snap, active_kv_slabs=slabs)
+        self._last_governor_decision = dec
+        self._propagate_shed_directives(dec.shed)
+        return dec
+
+    def check_compressor_watchdog(
+        self,
+        stats: dict[str, int] | None = None,
+        *,
+        baseline_compressed_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Enforce UP4-P7 compressor bounds: comp_delta <= 2.0 GiB AND comp_abs <= 16.0 GiB
+        alongside rev6 purgeable_pageable / purgeable_wired accounting."""
+        sample = stats if stats is not None else get_macos_vm_stats()
+        if sample is None:
+            return {
+                "ok": True,
+                "comp_abs_bytes": 0,
+                "comp_delta_bytes": 0,
+                "delta_ok": True,
+                "abs_ok": True,
+                "max_delta_bytes": psutil_compat.VM_COMPRESSOR_DELTA_MAX_BYTES,
+                "max_abs_bytes": psutil_compat.VM_COMPRESSOR_ABS_MAX_BYTES,
+                "purgeable_pageable_bytes": 0,
+                "purgeable_wired_bytes": 0,
+            }
+        if baseline_compressed_bytes is None:
+            baseline_attr = getattr(self, "_compressor_baseline_bytes", 0)
+            if not baseline_attr:
+                baseline_attr = max(0, int(sample.get("compressed", 0) or 0))
+                self._compressor_baseline_bytes = baseline_attr
+            baseline_compressed_bytes = baseline_attr
+        return psutil_compat.check_compressor_watchdog(
+            sample, baseline_compressed_bytes
+        )
+
+    def _shed_turn_trie_memory_all(self) -> int:
+        """Shed TurnCheckpointTrie memory on all loaded engines under memory pressure."""
+        freed = 0
+        for entry in list(self._engine_pool._entries.values()):
+            engine = getattr(entry, "engine", None)
+            if engine is None:
+                continue
+            shed_fn = getattr(engine, "shed_turn_trie_memory", None)
+            if callable(shed_fn):
+                try:
+                    res = shed_fn()
+                    if isinstance(res, int) and not isinstance(res, bool) and res > 0:
+                        freed += res
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "shed_turn_trie_memory failed for %s",
+                        getattr(entry, "model_id", "?"),
+                        exc_info=True,
+                    )
+        return freed
 
     def wake(self, *, active: bool = False) -> None:
         """Wake the polling loop before its current sleep timeout expires.
@@ -750,16 +1033,47 @@ class ProcessMemoryEnforcer:
                 return {**terms, "dynamic": self._get_static_ceiling()}
             terms["free"] = available
         else:
-            terms["free"] = stats["free"]
-            # File-backed pages still in the active queue (a model file just
-            # read, say) are dropped without compression. Inactive may hold
-            # some of them already, so only the excess over it is added.
-            file_active = max(0, stats.get("external", 0) - stats["inactive"])
-            terms["inactive"] = stats["inactive"] + file_active
+            # Unified NP-10 rev5 clean available memory contract (single source of truth):
+            #   avail_clean = (free - spec) + max(0, external - secluded) + purgeable_pageable
+            # Strictly excludes dirty inactive_internal anonymous pages (e.g. idle NP-9 SA+SAM
+            # epochs) and respects free_excludes_speculative=1 on vm_stat text fallback.
+            free_b = max(0, int(stats.get("free", 0) or 0))
+            spec_b = max(0, int(stats.get("speculative", 0) or 0))
+            free_only = (
+                free_b
+                if stats.get("free_excludes_speculative")
+                else max(0, free_b - spec_b)
+            )
+            reclaimable_ext = max(
+                0,
+                int(stats.get("external", 0) or 0) - int(stats.get("secluded", 0) or 0),
+            )
+            avail_clean = psutil_compat.compute_available_clean_bytes(stats)
+            terms["free"] = free_only
+            terms["inactive"] = max(0, avail_clean - free_only)
+            if "purgeable_pageable" in stats or "secluded" in stats:
+                terms["purgeable_pageable"] = max(
+                    0, int(stats.get("purgeable_pageable", 0) or 0)
+                )
+                terms["purgeable_wired"] = max(
+                    0, int(stats.get("purgeable_wired", 0) or 0)
+                )
+                terms["compressed"] = max(
+                    0, int(stats.get("compressed", 0) or 0)
+                )
             ratio = _OTHER_APP_RECLAIM_RATIO[self._memory_guard_tier]
             if ratio > 0:
                 own_cpu = max(0, omlx_usage - get_graphics_footprint())
-                anon_active = stats["active"] - file_active - own_cpu
+                if "active_internal" in stats:
+                    anon_active = int(stats["active_internal"]) - own_cpu
+                else:
+                    inactive_ext = (
+                        int(stats["inactive_external"] or 0)
+                        if "inactive_external" in stats
+                        else int(stats.get("inactive", 0) or 0)
+                    )
+                    file_active = max(0, reclaimable_ext - inactive_ext)
+                    anon_active = int(stats.get("active", 0) or 0) - file_active - own_cpu
                 terms["other_apps"] = int(max(0, anon_active) * ratio)
         terms["released"] = self._release_credit(
             terms["omlx"], terms["free"] + terms["inactive"]
@@ -1656,6 +1970,13 @@ class ProcessMemoryEnforcer:
         """Stop the background enforcement loop."""
         self._running = False
         self._pressure_reclaim_grace_polls = 0
+        if getattr(self, "_wall_ring_mp_attached", False) or getattr(
+            self, "_memory_pressure_monitor_started", False
+        ):
+            self._wall_ring_mp_attached = False
+            self._memory_pressure_monitor_started = False
+            with suppress(Exception):
+                stop_memory_pressure_monitor()
         if self._wake_event is not None:
             self._wake_event.set()
         if self._task:
@@ -1676,6 +1997,10 @@ class ProcessMemoryEnforcer:
                 self._wake_event.clear()
             try:
                 await self._check_and_enforce()
+                self.evaluate_lyapunov_governor(
+                    cur_mtl_bytes=self._estimate_live_mtl_bytes(),
+                    active_kv_slabs=self._count_active_kv_slabs(),
+                )
                 await self._check_ttl()
             except asyncio.CancelledError:
                 break
@@ -1691,6 +2016,19 @@ class ProcessMemoryEnforcer:
 
     def _select_poll_interval(self) -> float:
         """Choose the next polling interval from current engine activity."""
+        if self._last_governor_decision is not None:
+            if self._last_governor_decision.state != "GREEN":
+                return min(
+                    self._active_poll_interval,
+                    self._last_governor_decision.poll_interval_s,
+                )
+            if (
+                self._last_governor_decision.poll_interval_s
+                <= vm_governor.K_POLL_FAST_S
+            ):
+                return min(
+                    self._active_poll_interval, vm_governor.K_POLL_FAST_S
+                )
         if self._pressure_level != "ok":
             return self._active_poll_interval
 
@@ -1767,11 +2105,17 @@ class ProcessMemoryEnforcer:
         current = self._current_usage_bytes()
         soft = int(ceiling * self._soft_threshold)
         hard = int(ceiling * self._hard_threshold)
-        # Reclaim decoded CPU images before pausing admission or evicting
-        # models. Request-owned references may remain, so remeasure usage.
+        # Reclaim decoded CPU images, TurnCheckpointTrie caches, and idle warm
+        # mmap arenas before pausing admission or evicting models.
         if current >= soft:
             dropped_images = await asyncio.to_thread(clear_image_decode_cache)
-            if dropped_images:
+            shed_trie = self._shed_turn_trie_memory_all()
+            reclaimed_mmap = 0
+            with suppress(Exception):
+                pool = getattr(self, "_warm_mmap_pool", None)
+                if pool is not None:
+                    reclaimed_mmap = int(pool.on_memory_pressure() or 0)
+            if dropped_images or shed_trie or reclaimed_mmap:
                 current = self._current_usage_bytes()
         prev_level = self._pressure_level
         # Admission may follow a dynamic ceiling, but emergency aborts must
@@ -1796,6 +2140,12 @@ class ProcessMemoryEnforcer:
         if new_level != prev_level:
             self._pressure_level = new_level
             self._propagate_memory_limit()
+            if new_level != "ok":
+                # UP7-P11 (FIXABLE-05): Release idle warm mmap arenas strictly on OS memory pressure.
+                try:
+                    get_default_warm_mmap_pool().on_memory_pressure()
+                except Exception as exc:
+                    logger.debug("warm_mmap_pool pressure reclaim skipped: %s", exc)
             logger.info(
                 f"Memory pressure level: {prev_level} -> {new_level} "
                 f"(current={_format_gb(current)}, "
@@ -1873,168 +2223,209 @@ class ProcessMemoryEnforcer:
             return
 
         # Recover below soft regardless of level — prevents oscillation
-        # at the boundary.
+        # at the boundary. Never execute `await` while holding `_engine_pool._lock`.
         target = soft
 
-        async with self._engine_pool._lock:
-            while self._current_usage_bytes() > target:
+        while self._current_usage_bytes() > target:
+            action = "break"
+            target_mid: str | None = None
+            target_engine: Any = None
+
+            async with self._engine_pool._lock:
                 pending = self._engine_pool._find_pending_unload_ready_locked()
                 if pending is not None:
-                    await self._engine_pool._unload_pending_if_idle_locked(pending)
-                    continue
-
-                victim = self._engine_pool._find_lru_victim()
-                if victim is not None:
-                    loaded_non_pinned = [
-                        mid
-                        for mid, e in self._engine_pool._entries.items()
-                        if e.engine is not None and not e.is_pinned
-                    ]
-                    if new_level == "hard" or len(loaded_non_pinned) > 1:
-                        # Evict idle LRU victims cleanly. At hard pressure even
-                        # the last idle non-pinned model should be unloaded; it
-                        # has no active KV to preserve and keeping it resident
-                        # does not reduce pressure.
-                        entry = self._engine_pool._entries.get(victim)
-                        if (
-                            entry
-                            and entry.engine is not None
-                            and hasattr(entry.engine, "abort_all_requests")
-                        ):
-                            result = await entry.engine.abort_all_requests()
-                            aborted = max(0, int(result or 0))
-                            if aborted > 0:
-                                logger.warning(
-                                    f"Aborted {aborted} requests on "
-                                    f"'{victim}' before eviction"
-                                )
-                        logger.warning(
-                            f"Evicting model '{victim}' (pressure={new_level})"
-                        )
-                        await self._engine_pool._unload_engine(victim)
-                        continue
-
-                    # soft: leave in-flight alone — admission pause already
-                    # signaled, eviction can't help further without aborts.
-                    break
-
-                # No non-pinned victim. Loaded models are pinned or no loaded
-                # engines exist at all.
-                if new_level == "hard":
-                    busy_victim = self._find_lru_busy_non_pinned_victim_locked()
-                    if busy_victim is not None:
-                        entry = self._engine_pool._entries.get(busy_victim)
-                        if not emergency and entry is not None:
-                            requeued = self._request_memory_requeue(entry)
-                            if requeued > 0:
-                                logger.warning(
-                                    "Hard memory pressure: storing and requeueing "
-                                    "%d request(s) on '%s' instead of aborting",
-                                    requeued,
-                                    busy_victim,
-                                )
-                                break
-                        aborted = 0
-                        if (
-                            entry
-                            and entry.engine is not None
-                            and hasattr(entry.engine, "abort_all_requests")
-                        ):
-                            aborted = await entry.engine.abort_all_requests()
-                        if not emergency:
-                            logger.warning(
-                                "Hard memory pressure: aborted %d request(s) on "
-                                "'%s' and kept model loaded",
-                                aborted,
-                                busy_victim,
-                            )
-                            break
-                        if entry is not None:
-                            self._engine_pool._mark_pending_unload_locked(
-                                busy_victim,
-                                "hard memory pressure",
-                                abort_requested=True,
-                            )
-                            unloaded = (
-                                await self._engine_pool._unload_pending_if_idle_locked(
-                                    busy_victim
-                                )
-                            )
-                            if not unloaded:
-                                # Not drained yet: schedule the poller, mirroring
-                                # request_unload's own fallback, or the latch never clears.
-                                self._engine_pool._schedule_pending_unload_locked(
-                                    busy_victim
-                                )
-                        logger.warning(
-                            "Hard memory pressure: requested abort/unload for "
-                            "'%s' (aborted=%d)",
-                            busy_victim,
-                            aborted,
-                        )
-                        break
-
-                    # Hard only: abort any in-progress model loads.
-                    aborted_any = False
-                    for entry in self._engine_pool._entries.values():
-                        if entry.is_loading and not entry.abort_loading:
-                            logger.warning(
-                                f"Aborting in-progress load of "
-                                f"'{entry.model_id}' (hard memory pressure)"
-                            )
-                            entry.abort_loading = True
-                            aborted_any = True
-                    if not aborted_any:
-                        has_loaded = any(
-                            e.engine is not None
-                            for e in self._engine_pool._entries.values()
-                        )
-                        if has_loaded:
-                            if emergency:
-                                emergency_current = self._current_usage_bytes()
-                            else:
-                                emergency_current = 0
-                            if emergency and emergency_current >= emergency_limit:
-                                aborted = await (
-                                    self._abort_loaded_requests_for_memory_emergency()
-                                )
-                                if aborted > 0:
-                                    logger.warning(
-                                        "Emergency memory pressure: aborted "
-                                        "%d in-flight request(s) "
-                                        "(current=%s, ceiling=%s); models "
-                                        "kept loaded.",
-                                        aborted,
-                                        _format_gb(emergency_current),
-                                        _format_gb(ceiling),
-                                    )
-                                    break
-
-                            # Nothing to evict (all pinned) and no load to
-                            # abort — but the resident footprint may still hold
-                            # reclaimable Metal transients from a finished turn.
-                            # Ask each loaded scheduler to trim them between
-                            # turns. This only sets a flag; the actual reclaim
-                            # runs on the inference thread when it is idle, so
-                            # we never touch Metal from the enforcer thread.
-                            requested = 0
-                            for entry in self._engine_pool._entries.values():
-                                sched = self._resolve_scheduler(entry)
-                                if sched is not None and hasattr(
-                                    sched, "request_idle_reclaim"
-                                ):
-                                    sched.request_idle_reclaim()
-                                    requested += 1
-                            logger.warning(
-                                "Hard memory pressure, no evictable models "
-                                "and no loads in progress: requested "
-                                "idle reclaim on %d scheduler(s).",
-                                requested,
-                            )
+                    claimed = self._engine_pool._claim_pending_unload_if_idle_locked(
+                        pending
+                    )
+                    if isinstance(claimed, str) and claimed:
+                        action = "unload_pending"
+                        target_mid = pending
+                    else:
+                        action = "break"
+                else:
+                    victim = self._engine_pool._find_lru_victim()
+                    if victim is not None:
+                        loaded_non_pinned = [
+                            mid
+                            for mid, e in self._engine_pool._entries.items()
+                            if e.engine is not None and not e.is_pinned
+                        ]
+                        if new_level == "hard" or len(loaded_non_pinned) > 1:
+                            # Evict idle LRU victims cleanly. At hard pressure even
+                            # the last idle non-pinned model should be unloaded; it
+                            # has no active KV to preserve and keeping it resident
+                            # does not reduce pressure.
+                            entry = self._engine_pool._entries.get(victim)
+                            target_mid = victim
+                            target_engine = entry.engine if entry is not None else None
+                            action = "evict_victim"
                         else:
-                            logger.warning("Hard memory pressure but no models loaded.")
-                # soft + all pinned: nothing to do beyond admission pause.
+                            # soft: leave in-flight alone — admission pause already
+                            # signaled, eviction can't help further without aborts.
+                            action = "break"
+                    elif new_level == "hard":
+                        # No non-pinned victim. Loaded models are pinned or no loaded
+                        # engines exist at all.
+                        busy_victim = self._find_lru_busy_non_pinned_victim_locked()
+                        if busy_victim is not None:
+                            entry = self._engine_pool._entries.get(busy_victim)
+                            if not emergency and entry is not None:
+                                requeued = self._request_memory_requeue(entry)
+                                if requeued > 0:
+                                    logger.warning(
+                                        "Hard memory pressure: storing and requeueing "
+                                        "%d request(s) on '%s' instead of aborting",
+                                        requeued,
+                                        busy_victim,
+                                    )
+                                    action = "break"
+                                else:
+                                    target_mid = busy_victim
+                                    target_engine = entry.engine
+                                    action = "abort_busy_non_emergency"
+                            elif entry is not None:
+                                target_mid = busy_victim
+                                target_engine = entry.engine
+                                self._engine_pool._mark_pending_unload_locked(
+                                    busy_victim,
+                                    "hard memory pressure",
+                                    abort_requested=True,
+                                )
+                                action = "abort_and_unload_busy_emergency"
+                            else:
+                                action = "break"
+                        else:
+                            # Hard only: abort any in-progress model loads.
+                            aborted_any = False
+                            for entry in self._engine_pool._entries.values():
+                                if entry.is_loading and not entry.abort_loading:
+                                    logger.warning(
+                                        f"Aborting in-progress load of "
+                                        f"'{entry.model_id}' (hard memory pressure)"
+                                    )
+                                    entry.abort_loading = True
+                                    aborted_any = True
+                            if aborted_any:
+                                action = "break"
+                            else:
+                                has_loaded = any(
+                                    e.engine is not None
+                                    for e in self._engine_pool._entries.values()
+                                )
+                                if has_loaded:
+                                    emergency_current = (
+                                        self._current_usage_bytes()
+                                        if emergency
+                                        else 0
+                                    )
+                                    if (
+                                        emergency
+                                        and emergency_current >= emergency_limit
+                                    ):
+                                        action = "emergency_abort_all"
+                                    else:
+                                        # Nothing to evict (all pinned) and no load to
+                                        # abort — ask each loaded scheduler to trim
+                                        # reclaimable Metal transients between turns.
+                                        requested = 0
+                                        for entry in self._engine_pool._entries.values():
+                                            sched = self._resolve_scheduler(entry)
+                                            if sched is not None and hasattr(
+                                                sched, "request_idle_reclaim"
+                                            ):
+                                                sched.request_idle_reclaim()
+                                                requested += 1
+                                        logger.warning(
+                                            "Hard memory pressure, no evictable models "
+                                            "and no loads in progress: requested "
+                                            "idle reclaim on %d scheduler(s).",
+                                            requested,
+                                        )
+                                        action = "break"
+                                else:
+                                    logger.warning(
+                                        "Hard memory pressure but no models loaded."
+                                    )
+                                    action = "break"
+                    else:
+                        # soft + all pinned: nothing to do beyond admission pause.
+                        action = "break"
+
+            if action == "unload_pending" and target_mid is not None:
+                await self._engine_pool._unload_engine(target_mid)
+                continue
+            if action == "evict_victim" and target_mid is not None:
+                if target_engine is not None and hasattr(
+                    target_engine, "abort_all_requests"
+                ):
+                    result = await target_engine.abort_all_requests()
+                    aborted = max(0, int(result or 0))
+                    if aborted > 0:
+                        logger.warning(
+                            f"Aborted {aborted} requests on "
+                            f"'{target_mid}' before eviction"
+                        )
+                logger.warning(
+                    f"Evicting model '{target_mid}' (pressure={new_level})"
+                )
+                await self._engine_pool._unload_engine(target_mid)
+                continue
+            if action == "abort_busy_non_emergency" and target_mid is not None:
+                aborted = 0
+                if target_engine is not None and hasattr(
+                    target_engine, "abort_all_requests"
+                ):
+                    aborted = await target_engine.abort_all_requests()
+                logger.warning(
+                    "Hard memory pressure: aborted %d request(s) on "
+                    "'%s' and kept model loaded",
+                    aborted,
+                    target_mid,
+                )
                 break
+            if action == "abort_and_unload_busy_emergency" and target_mid is not None:
+                aborted = 0
+                if target_engine is not None and hasattr(
+                    target_engine, "abort_all_requests"
+                ):
+                    aborted = await target_engine.abort_all_requests()
+                claimed_reason: str | None = None
+                async with self._engine_pool._lock:
+                    raw_claimed = (
+                        self._engine_pool._claim_pending_unload_if_idle_locked(
+                            target_mid
+                        )
+                    )
+                    if isinstance(raw_claimed, str) and raw_claimed:
+                        claimed_reason = raw_claimed
+                    else:
+                        # Not drained yet: schedule the poller, mirroring
+                        # request_unload's own fallback, or the latch never clears.
+                        self._engine_pool._schedule_pending_unload_locked(target_mid)
+                if claimed_reason is not None:
+                    await self._engine_pool._unload_engine(target_mid)
+                logger.warning(
+                    "Hard memory pressure: requested abort/unload for "
+                    "'%s' (aborted=%d)",
+                    target_mid,
+                    aborted,
+                )
+                break
+            if action == "emergency_abort_all":
+                emergency_current = self._current_usage_bytes()
+                aborted = await self._abort_loaded_requests_for_memory_emergency()
+                if aborted > 0:
+                    logger.warning(
+                        "Emergency memory pressure: aborted "
+                        "%d in-flight request(s) "
+                        "(current=%s, ceiling=%s); models "
+                        "kept loaded.",
+                        aborted,
+                        _format_gb(emergency_current),
+                        _format_gb(ceiling),
+                    )
+                break
+            break
 
         # Re-evaluate level after eviction completes so admission state
         # reflects post-eviction reality on the next propagate.
@@ -2134,4 +2525,17 @@ class ProcessMemoryEnforcer:
             "poll_interval_seconds": (
                 self._current_poll_interval if self._running else 0.0
             ),
+            "lyapunov_state": (
+                self._last_governor_decision.state
+                if self._last_governor_decision is not None
+                else (self._lyapunov_governor.state if self._lyapunov_governor else "disabled")
+            ),
+            "lyapunov_poll_interval_s": (
+                self._last_governor_decision.poll_interval_s
+                if self._last_governor_decision is not None
+                else vm_governor.K_POLL_CALM_S
+            ),
+            "sys_compressor_bytes_used": get_system_compressor_bytes_used(),
+            "iogpu_wired_lwm": get_iogpu_wired_lwm_status(current),
+            "wall_ring_mp_attached": self._wall_ring_mp_attached,
         }

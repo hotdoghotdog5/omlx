@@ -16,7 +16,9 @@ from omlx.patches.inkling2 import expert_mma, verify_experts
 from omlx.patches.inkling2 import model as inkling2
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 _EXPERTS, _TOP_K = 10, 4
 

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "status": "active",
+  "description": "Append-only per-MR total + incremental KLD/KLR attribution and perf-ROI ledger anchored to golden_logits_1214_val500_2048.npy.",
+  "golden_reference": {
+    "npy_path": "/Users/omlx/.cache/omlx-ci/golden_logits_1214_val500_2048.npy",
+    "npy_sha256": "d20ff070e25e73464cf11c6df736e23761feb285a5bf306e0b1f4758d992ba59",
+    "tokens": 2048
+  },
+  "entries": []
+}

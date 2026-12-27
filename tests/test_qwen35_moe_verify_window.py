@@ -17,7 +17,9 @@ import omlx.patches.qwen35_moe_routed_decode as routed
 from omlx.patches import qwen35_moe_router as router
 from omlx.patches import qwen35_verify_qmm
 
+pytestmark: object
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = [pytest.mark.gpu, pytestmark]
 
 # Qwen3.8-Flash-Next oQ5e: 512 experts, top-10, hidden 2560, expert width 640.
 HIDDEN, INTER, EXPERTS = 2560, 640, 512

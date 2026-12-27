@@ -23,6 +23,8 @@ from mlx_vlm.speculative.ops import linear as linear_ops
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.utils.hardware import get_apple_gpu_generation
 
+pytestmark = pytest.mark.gpu
+
 
 @pytest.fixture(autouse=True)
 def restore_hooks(monkeypatch):

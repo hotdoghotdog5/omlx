@@ -8,6 +8,8 @@ import pytest
 
 from omlx.custom_kernels.attention import fast
 
+pytestmark = pytest.mark.gpu
+
 
 @pytest.mark.parametrize("fallback", ["missing", "unsupported", "forced"])
 @pytest.mark.parametrize("query_length", [4, 16])

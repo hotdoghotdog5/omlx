@@ -33,6 +33,7 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -63,9 +64,9 @@ from ..model_settings import (
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
+from ..patches.deepseek_v41.processing import image_patches, plan_image_grid
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
-from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -74,6 +75,7 @@ from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
+from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.muse_spark import model as muse_spark_model
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
@@ -84,14 +86,19 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
-from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..speculative.dspine import (
+    attach_drafter as attach_dspine_drafter,
+)
+from ..speculative.dspine import detach_drafter as detach_dspine_drafter
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
     image_hash_prefixes,
+    vision_config_hash,
 )
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
@@ -184,7 +191,7 @@ OCR_EXTRA_STOP_SEQUENCES: List[str] = [
     "<|endofassistant|>",
 ]
 
-VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
+VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids", "image_mask")
 
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
 _TEXT_ONLY_MODEL_NAMES = {"flint": "Flint", "ernie5_5_moe": "ERNIE 5.5"}
@@ -1375,10 +1382,9 @@ _GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
 # excluded: their audio-aware pipeline owns input assembly.
-_CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = _QWEN_VISION_MODELS - {
-    "mimo_v2",
-    "mimo_v2_flash",
-}
+_CACHED_INPUT_FAST_PREPARE_MODEL_TYPES = (
+    _QWEN_VISION_MODELS - {"mimo_v2", "mimo_v2_flash"}
+) | {"deepseek_v41"}
 
 
 def _grid_row(image_grid_thw: Any, i: int) -> Optional[List[int]]:
@@ -1761,6 +1767,56 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
     return True
 
 
+def _deepseek_v41_load_kwargs(model_settings: Any) -> dict[str, Any]:
+    """Compute keyword arguments for `deepseek_v41.loading.load()` from VLM settings.
+
+    Native Metal 4.1 Option A + Default MTP Bridge (`PREFERENCES_LOCKED_v11`): when
+    `OMLX_V41_NATIVE_METAL41` is active (default) and A8/MoE-offload are not requested,
+    keep native Metal 4.1 enabled (both with and without MTP) and do not let an unset
+    `deepseek_v41_ced_prefill_enabled` (default None -> `ced_prefill_on=True`) silently
+    disable native Metal 4.1 loading.
+    """
+    import os as _os
+
+    from ..model_settings import opt_in_moe_k5_specdec_on, opt_in_moe_k5_unnorm_on
+    from ..patches.deepseek_v41.metal41_engine import find_extension_binary
+
+    mtp_requested = bool(
+        getattr(model_settings, "mtp_enabled", False)
+        or getattr(model_settings, "vlm_mtp_enabled", False)
+    )
+    moe_offload_enabled = bool(
+        getattr(model_settings, "moe_expert_offload_enabled", False)
+    )
+    a8_requested = a8_prefill_on(model_settings)
+    env_m41 = _os.environ.get("OMLX_V41_NATIVE_METAL41", "1").strip().lower()
+    native_m41_active = (
+        env_m41 not in ("0", "false", "no", "off")
+        and not a8_requested
+        and not moe_offload_enabled
+        and find_extension_binary() is not None
+    )
+    use_ced = False if native_m41_active else ced_prefill_on(model_settings)
+    return {
+        "moe_expert_offload_resident_fraction": (
+            model_settings.moe_expert_offload_resident_fraction
+            if moe_offload_enabled
+            else None
+        ),
+        "engram_ssd_offload": bool(
+            getattr(model_settings, "deepseek_v41_engram_ssd_offload", False)
+        ),
+        "preserve_mtp": mtp_requested,
+        "ced_prefill": use_ced,
+        "a8_prefill": a8_requested,
+        "a8_prefill_min_tokens": int(
+            getattr(model_settings, "a8_prefill_min_tokens", 128)
+        ),
+        "opt_in_moe_k5_unnorm": opt_in_moe_k5_unnorm_on(model_settings),
+        "opt_in_moe_k5_specdec": opt_in_moe_k5_specdec_on(model_settings),
+    }
+
+
 class VLMBatchedEngine(BaseEngine):
     """
     VLM engine with continuous batching, tiered KV cache, and boundary snapshots.
@@ -1795,11 +1851,14 @@ class VLMBatchedEngine(BaseEngine):
         self._native_video = False
         self._tokenizer = None
         self._prefix_tokens = None
+        self._turn_trie = None
+        self._v41_text_tokenizer: Any | None = None
         self._adapter = None
         self._engine = None
         self._loaded = False
         self._grammar_compiler = None
         self._grammar_compiler_init_attempted = False
+        self._grammar_compiler_lock = threading.Lock()
         self._vision_cache = None
         self._vision_cache_enabled = True
         # Holds the loaded gemma4_assistant drafter when vlm_mtp_enabled.
@@ -1958,40 +2017,47 @@ class VLMBatchedEngine(BaseEngine):
             return None
         if self._grammar_compiler is not None:
             return self._grammar_compiler
-        if self._grammar_compiler_init_attempted:
-            return None
-        self._grammar_compiler_init_attempted = True
-        try:
-            from ..api.grammar import create_grammar_compiler
+        lock = getattr(self, "_grammar_compiler_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._grammar_compiler_lock = lock
+        with lock:
+            if self._grammar_compiler is not None:
+                return self._grammar_compiler
+            if self._grammar_compiler_init_attempted:
+                return None
+            self._grammar_compiler_init_attempted = True
+            try:
+                from ..api.grammar import create_grammar_compiler
 
-            self._grammar_compiler = create_grammar_compiler(
-                self._tokenizer,
-                self._vlm_model,
-                stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
-            )
-            logger.info("GrammarCompiler initialized for %s", self._model_name)
-        except Exception:
-            from ..utils.install import get_install_method
+                self._grammar_compiler = create_grammar_compiler(
+                    self._tokenizer,
+                    self._vlm_model,
+                    stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
+                )
+                logger.info("GrammarCompiler initialized for %s", self._model_name)
+            except Exception:
+                from ..utils.install import get_install_method
 
-            method = get_install_method()
-            if method == "dmg":
-                logger.warning(
-                    "GrammarCompiler initialization failed for %s on the "
-                    "DMG build. The bundle ships xgrammar against a torch "
-                    "stub; this usually means the bundled xgrammar / tvm-"
-                    "ffi version drifted past what the stub covers.",
-                    self._model_name,
-                )
-            elif method == "homebrew":
-                logger.info(
-                    "Structured output requires xgrammar. "
-                    "Reinstall with: brew reinstall omlx --with-grammar"
-                )
-            else:
-                logger.info(
-                    "Structured output requires xgrammar. "
-                    "Install with: pip install 'omlx[grammar]'"
-                )
+                method = get_install_method()
+                if method == "dmg":
+                    logger.warning(
+                        "GrammarCompiler initialization failed for %s on the "
+                        "DMG build. The bundle ships xgrammar against a torch "
+                        "stub; this usually means the bundled xgrammar / tvm-"
+                        "ffi version drifted past what the stub covers.",
+                        self._model_name,
+                    )
+                elif method == "homebrew":
+                    logger.info(
+                        "Structured output requires xgrammar. "
+                        "Reinstall with: brew reinstall omlx --with-grammar"
+                    )
+                else:
+                    logger.info(
+                        "Structured output requires xgrammar. "
+                        "Install with: pip install 'omlx[grammar]'"
+                    )
         return self._grammar_compiler
 
     @property
@@ -2133,27 +2199,7 @@ class VLMBatchedEngine(BaseEngine):
 
                     return load(
                         self._model_name,
-                        moe_expert_offload_resident_fraction=(
-                            self._model_settings.moe_expert_offload_resident_fraction
-                            if getattr(
-                                self._model_settings,
-                                "moe_expert_offload_enabled",
-                                False,
-                            )
-                            else None
-                        ),
-                        engram_ssd_offload=bool(
-                            getattr(
-                                self._model_settings,
-                                "deepseek_v41_engram_ssd_offload",
-                                False,
-                            )
-                        ),
-                        ced_prefill=ced_prefill_on(self._model_settings),
-                        a8_prefill=a8_prefill_on(self._model_settings),
-                        a8_prefill_min_tokens=int(
-                            getattr(self._model_settings, "a8_prefill_min_tokens", 128)
-                        ),
+                        **_deepseek_v41_load_kwargs(self._model_settings),
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
@@ -2345,10 +2391,33 @@ class VLMBatchedEngine(BaseEngine):
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
         if lora_path:
-            wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
-            )
-            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
+            native_eng = getattr(self._vlm_model, "_metal41_engine", None)
+            if native_eng is None:
+                native_eng = getattr(self._vlm_model, "_native_metal41_engine", None)
+            if native_eng is None:
+                lm_obj = getattr(self._vlm_model, "language_model", None)
+                native_eng = getattr(lm_obj, "_native_metal41_engine", None) if lm_obj is not None else None
+            if native_eng is not None and getattr(native_eng, "has_loaded_weights", False):
+                lora_res = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    native_eng.load_wo_b_lora_adapter,
+                    lora_path,
+                    self._vlm_model,
+                )
+                logger.info(
+                    "Native Metal 4.1 LoRA adapter %s: %d layers (r=%d, scale=%.4f, %.2f MiB, sig=%s)",
+                    lora_path,
+                    lora_res["num_layers"],
+                    lora_res["rank"],
+                    lora_res["scale"],
+                    lora_res["bytes"] / (1024.0 * 1024.0),
+                    lora_res.get("signature", ""),
+                )
+            else:
+                wrapped = await loop.run_in_executor(
+                    get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
+                )
+                logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
 
         # Supported MoE gate+up regroup: concatenate the routed experts'
         # gate and up projections so decode runs 2 gather_qmm launches per
@@ -2547,6 +2616,7 @@ class VLMBatchedEngine(BaseEngine):
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
                 numerics=numerics_revision_for_model(self._vlm_model),
+                min_rms=1e-4 if (self.model_type or "") == "deepseek_v41" else None,
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
@@ -2582,6 +2652,9 @@ class VLMBatchedEngine(BaseEngine):
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
+        from ..utils.prefix_tokens import create_turn_checkpoint_trie
+
+        self._turn_trie = create_turn_checkpoint_trie(self._tokenizer)
 
         if self.is_diffusion_model:
             self._inject_tool_calling(self._tokenizer)
@@ -2924,6 +2997,13 @@ class VLMBatchedEngine(BaseEngine):
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)
 
+        # UP4-P9 (RT2-D5-07): Eagerly warm xgrammar TokenizerInfo/GrammarCompiler off the
+        # asyncio event loop so the first structured-output request does not freeze 156.7 ms.
+        try:
+            await loop.run_in_executor(None, lambda: self.grammar_compiler)
+        except Exception:
+            logger.debug("Eager GrammarCompiler init skipped", exc_info=True)
+
         self._loaded = True
         logger.info(f"VLMBatchedEngine loaded: {self._model_name}")
 
@@ -2971,11 +3051,18 @@ class VLMBatchedEngine(BaseEngine):
         return self._vlm_model
 
     def set_dflash_drafter(self, drafter: Any) -> None:
-        """Attach a DFlash block drafter to the Lightning MTP decode path."""
+        """Attach a block drafter to the Lightning MTP decode path.
+
+        A DSpine drafter declares its own chain ceiling and may have to turn
+        CED prefill off on its target, so it attaches through its own module.
+        """
         language_model = getattr(self._adapter, "_language_model", None)
         if language_model is None:
             raise RuntimeError("VLM engine has no language model for the drafter")
-        attach_drafter(language_model, drafter)
+        if getattr(drafter, "kind", None) == "dspine":
+            attach_dspine_drafter(language_model, drafter)
+        else:
+            attach_drafter(language_model, drafter)
         self._dflash_drafter = drafter
         logger.info(
             "DFlash drafter attached to engine: %s (kind=%s, block=%d, layers=%s)",
@@ -3023,6 +3110,52 @@ class VLMBatchedEngine(BaseEngine):
         if engine:
             await engine.stop()
 
+        # Option 3B v3 (O3B-P0 / DEV-04): deterministically close any attached
+        # native Metal 4.1 engine (idempotent & safe on exceptions) after stopping
+        # the scheduler loop and before dropping wrapper references!
+        try:
+            native_m41_candidates = []
+            vlm_model = self._vlm_model
+            adapter_lm = getattr(self._adapter, "_language_model", None)
+            model_lm = getattr(vlm_model, "language_model", None)
+            for holder in (vlm_model, model_lm, adapter_lm):
+                if holder is None:
+                    continue
+                for attr in ("_native_metal41_engine", "_metal41_engine"):
+                    cand = getattr(holder, attr, None)
+                    if cand is not None:
+                        native_m41_candidates.append(cand)
+            seen_m41_ids: set[int] = set()
+            for m41_eng in native_m41_candidates:
+                if id(m41_eng) in seen_m41_ids:
+                    continue
+                seen_m41_ids.add(id(m41_eng))
+                close_fn = getattr(m41_eng, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        logger.warning(
+                            "Error closing native Metal 4.1 engine during VLMBatchedEngine.stop()",
+                            exc_info=True,
+                        )
+        finally:
+            v41_tok = getattr(self, "_v41_text_tokenizer", None)
+            if v41_tok is not None:
+                try:
+                    if callable(getattr(v41_tok, "shutdown", None)):
+                        v41_tok.shutdown(wait=False)
+                    else:
+                        tok_exec = getattr(v41_tok, "_executor", None)
+                        if tok_exec is not None:
+                            tok_exec.shutdown(wait=False)
+                except Exception:
+                    logger.warning(
+                        "Error shutting down PurePythonTextTokenizer executor",
+                        exc_info=True,
+                    )
+                self._v41_text_tokenizer = None
+
         engram = getattr(self._vlm_model, "_omlx_engram_ssd", None)
         if engram is not None:
             engram.close()
@@ -3042,7 +3175,10 @@ class VLMBatchedEngine(BaseEngine):
         self._loaded = False
         language_model = getattr(self._adapter, "_language_model", None)
         if self._dflash_drafter is not None and language_model is not None:
-            detach_drafter(language_model)
+            if getattr(self._dflash_drafter, "kind", None) == "dspine":
+                detach_dspine_drafter(language_model)
+            else:
+                detach_drafter(language_model)
         _clear_teardown_references(
             self,
             none_attrs=(
@@ -3052,6 +3188,8 @@ class VLMBatchedEngine(BaseEngine):
                 "_adapter",
                 "_tokenizer",
                 "_prefix_tokens",
+                "_turn_trie",
+                "_v41_text_tokenizer",
                 "_grammar_compiler",
                 "_vlm_mtp_drafter",
                 "_dflash_drafter",
@@ -3567,7 +3705,7 @@ class VLMBatchedEngine(BaseEngine):
         model = self._vlm_model
         model_type = self.model_type or ""
 
-        if model_type == "deepseek_v4":
+        if model_type in ("deepseek_v4", "deepseek_v41"):
             features = model.encode_images(pixel_values, **extra_model_inputs)
             return mx.concatenate(features, axis=0)
 
@@ -3676,6 +3814,72 @@ class VLMBatchedEngine(BaseEngine):
         # Unsupported model: skip caching
         return None
 
+    def _deepseek_v41_vision_cache_numerics(
+        self, image_grids: Any = None
+    ) -> str:
+        """Homogeneous per-call numerics tag isolating gpu_bf16 vs ane_fp16_m2_v1 + vision config."""
+        model = self._vlm_model
+        grids = None
+        if image_grids is not None:
+            raw_grids = image_grids.tolist() if hasattr(image_grids, "tolist") else image_grids
+            grids = [(int(g[0]), int(g[1])) for g in raw_grids]
+        backend_fn = getattr(model, "vision_backend_for_grids", None)
+        backend = backend_fn(grids) if callable(backend_fn) else "gpu_bf16"
+        cfg_hash = vision_config_hash(getattr(model, "config", None))
+        return f"{backend}:vcfg={cfg_hash}"
+
+    def _deepseek_v41_vision_cache_kwargs(
+        self, image_grids: Any = None
+    ) -> dict[str, Any]:
+        """Per-call VisionFeatureSSDCache isolation & norm/shape guard kwargs for DeepSeek V4.1."""
+        if (self.model_type or "") != "deepseek_v41":
+            return {}
+        dim = getattr(getattr(self._vlm_model, "config", None), "dim", None)
+        kwargs: dict[str, Any] = {
+            "numerics": self._deepseek_v41_vision_cache_numerics(image_grids),
+            "min_rms": 1e-4,
+        }
+        if dim is not None:
+            kwargs["expected_shape"] = (None, int(dim))
+        return kwargs
+
+    @staticmethod
+    def _deepseek_v41_grids_hw(extra_model_inputs: dict) -> list[tuple[int, int]] | None:
+        """Extract [(h, w), ...] patch grids from image_grids, image_grid_hw, or image_grid_thw."""
+        raw = extra_model_inputs.get("image_grids")
+        if raw is None:
+            raw = extra_model_inputs.get("image_grid_hw")
+        if raw is not None:
+            rows = raw.tolist() if hasattr(raw, "tolist") else raw
+            return [(int(r[0]), int(r[1])) for r in rows]
+        thw = extra_model_inputs.get("image_grid_thw")
+        if thw is not None:
+            rows = thw.tolist() if hasattr(thw, "tolist") else thw
+            return [(int(r[1]), int(r[2])) for r in rows]
+        return None
+
+    def _expected_vision_feature_token_count(
+        self, input_ids: Any, extra_model_inputs: dict
+    ) -> int | None:
+        """Expected vision feature rows (nh*nw for deepseek_v41, else image_token_count)."""
+        total_image_tokens = self._image_token_count(input_ids)
+        if (self.model_type or "") == "deepseek_v41":
+            image_types = extra_model_inputs.get("image_types")
+            if image_types is not None:
+                expected_span_tokens = sum(len(k) for k in image_types)
+                if (
+                    total_image_tokens is not None
+                    and expected_span_tokens != total_image_tokens
+                ):
+                    logger.debug(
+                        "DeepSeek V4.1 image_types span mismatch: types=%d vs input_ids=%d",
+                        expected_span_tokens,
+                        total_image_tokens,
+                    )
+                    return -1
+                return sum(k.count(1) for k in image_types)
+        return total_image_tokens
+
     def _encode_missing_vision_features(
         self,
         pixel_values: Any,
@@ -3683,14 +3887,106 @@ class VLMBatchedEngine(BaseEngine):
         cached_per_image: List[Any],
         per_hashes: List[str],
         image_token_count: Optional[int],
+        *,
+        cache_kwargs: dict[str, Any] | None = None,
     ) -> Optional[mx.array]:
         """Encode only uncached images and combine with cached ones in order.
 
-        Qwen-style towers attend within each image, so a subset encodes
-        independently. Returns None when the request cannot be split safely.
+        Qwen-style and DeepSeek-V4.1 towers attend within each image, so a
+        subset encodes independently. Returns None when the request cannot be
+        split safely.
         """
         model = self._vlm_model
         model_type = self.model_type or ""
+        put_kwargs = dict(cache_kwargs or {})
+
+        if model_type == "deepseek_v41":
+            if model is None or self._vision_cache is None:
+                return None
+            grids_hw = self._deepseek_v41_grids_hw(extra_model_inputs)
+            if (
+                grids_hw is None
+                or pixel_values is None
+                or not hasattr(pixel_values, "shape")
+            ):
+                return None
+            num_images = len(cached_per_image)
+            if len(grids_hw) != num_images:
+                return None
+            miss_idx = [i for i, f in enumerate(cached_per_image) if f is None]
+            if not miss_idx or len(miss_idx) == num_images:
+                return None
+            rows = [h * w for h, w in grids_hw]
+            if sum(rows) != int(pixel_values.shape[0]):
+                return None
+            ratio = int(model.config.vision_downsample_ratio)
+            image_types = extra_model_inputs.get("image_types")
+            if image_types is not None and len(image_types) != num_images:
+                return None
+            for idx, (f, (h, w)) in enumerate(zip(cached_per_image, grids_hw)):
+                exp_rows = math.ceil(h / ratio) * math.ceil(w / ratio)
+                if image_types is not None and image_types[idx].count(1) != exp_rows:
+                    return None
+                if f is not None and int(f.shape[0]) != exp_rows:
+                    return None
+            try:
+                offsets = [0]
+                for r in rows:
+                    offsets.append(offsets[-1] + r)
+                pv_miss = mx.concatenate(
+                    [pixel_values[offsets[i] : offsets[i + 1]] for i in miss_idx],
+                    axis=0,
+                )
+                miss_grids = [grids_hw[i] for i in miss_idx]
+                backend_fn = getattr(model, "vision_backend_for_grids", None)
+                # Enforce one homogeneous backend matching the entire request's grids!
+                req_backend = backend_fn(grids_hw) if callable(backend_fn) else None
+                enc_kw = {"image_grids": miss_grids}
+                if req_backend is not None:
+                    enc_kw["vision_backend"] = req_backend
+                encoded_miss = model.encode_images(pv_miss, **enc_kw)
+                if len(encoded_miss) != len(miss_idx):
+                    return None
+                mx.eval(*encoded_miss)
+                full = list(cached_per_image)
+                pending_puts: list[tuple[str, mx.array, list[int]]] = []
+                for i, feat in zip(miss_idx, encoded_miss):
+                    h_i, w_i = grids_hw[i]
+                    exp_rows = math.ceil(h_i / ratio) * math.ceil(w_i / ratio)
+                    if (
+                        not hasattr(feat, "shape")
+                        or feat.ndim != 2
+                        or int(feat.shape[0]) != exp_rows
+                    ):
+                        return None
+                    full[i] = feat
+                    pending_puts.append((per_hashes[i], feat, [1, h_i, w_i]))
+                combined = mx.concatenate(full, axis=0)
+                if not self._vision_features_match_image_tokens(
+                    combined, image_token_count
+                ):
+                    return None
+                for h_key, feat, grid_list in pending_puts:
+                    self._vision_cache.put(
+                        h_key,
+                        self._model_name,
+                        feat,
+                        grid=grid_list,
+                        **put_kwargs,
+                    )
+                logger.debug(
+                    "DeepSeek V4.1 vision cache partial hit: encoded %d of %d images",
+                    len(miss_idx),
+                    num_images,
+                )
+                return combined
+            except Exception:
+                logger.debug(
+                    "DeepSeek V4.1 partial vision encoding failed, recomputing all images",
+                    exc_info=True,
+                )
+                return None
+
         grid_thw = extra_model_inputs.get("image_grid_thw")
         if (
             model_type not in _QWEN_VISION_MODELS
@@ -3767,6 +4063,150 @@ class VLMBatchedEngine(BaseEngine):
             )
             return None
 
+    def _try_build_deepseek_v41_cached_vision_inputs(
+        self,
+        prompt: str,
+        images: list[Any],
+    ) -> dict[str, Any] | None:
+        """Processor-free cached-vision fast path for DeepSeek V4.1 (pixel_values=None on all-hit)."""
+        try:
+            model = self._vlm_model
+            vision_cache = self._vision_cache
+            if model is None or vision_cache is None:
+                return None
+            processor = self._processor
+            tokenizer = getattr(processor, "tokenizer", None)
+            config = model.config
+            it_id = getattr(config, "image_token_id", None)
+            if tokenizer is None or it_id is None:
+                return None
+            ids = tokenizer.encode(prompt, add_special_tokens=False)
+            if ids.count(it_id) != len(images):
+                return None
+
+            ratio = int(config.vision_downsample_ratio)
+            patch_size = int(config.vision_patch_size)
+            planned_hw: list[tuple[int, int]] = []
+            planned_nh_nw: list[tuple[int, int]] = []
+            for img in images:
+                nh, nw, best_h, best_w = plan_image_grid(img.width, img.height, config)
+                planned_hw.append((best_h // patch_size, best_w // patch_size))
+                planned_nh_nw.append((nh, nw))
+
+            cache_kw = self._deepseek_v41_vision_cache_kwargs(planned_hw)
+            numerics_tag = cache_kw.get("numerics")
+            per_hashes = compute_per_image_hashes(images, vision_config=config)
+
+            feats: list[mx.array | None] = []
+            grids_hw: list[tuple[int, int] | None] = []
+            for h_key, (exp_h, exp_w), (nh, nw) in zip(
+                per_hashes, planned_hw, planned_nh_nw
+            ):
+                feat = vision_cache.get(h_key, self._model_name, **cache_kw)
+                grid = vision_cache.get_grid(
+                    h_key, self._model_name, numerics=numerics_tag
+                )
+                if (
+                    feat is not None
+                    and hasattr(feat, "shape")
+                    and feat.ndim == 2
+                    and grid is not None
+                    and len(grid) == 3
+                    and grid == [1, exp_h, exp_w]
+                    and int(feat.shape[0]) == nh * nw
+                ):
+                    feats.append(feat)
+                    grids_hw.append((exp_h, exp_w))
+                else:
+                    feats.append(None)
+                    grids_hw.append(None)
+
+            miss_idx = [i for i, f in enumerate(feats) if f is None]
+            if len(miss_idx) == len(images):
+                return None  # Nothing cached; full path costs the same.
+
+            pending_cache_puts: list[tuple[str, mx.array, list[int]]] = []
+            if miss_idx:
+                miss_patches = []
+                miss_grids = []
+                for idx in miss_idx:
+                    patch, ph, pw, _ = image_patches(images[idx], config)
+                    miss_patches.append(patch)
+                    miss_grids.append((ph, pw))
+                pv_miss = mx.concatenate(miss_patches, axis=0)
+                backend_fn = getattr(model, "vision_backend_for_grids", None)
+                req_backend = backend_fn(planned_hw) if callable(backend_fn) else None
+                enc_kw: dict[str, Any] = {"image_grids": miss_grids}
+                if req_backend is not None:
+                    enc_kw["vision_backend"] = req_backend
+                encoded_miss = model.encode_images(pv_miss, **enc_kw)
+                if len(encoded_miss) != len(miss_idx):
+                    return None
+                mx.eval(*encoded_miss)
+                for k, idx in enumerate(miss_idx):
+                    ph, pw = miss_grids[k]
+                    enc = encoded_miss[k]
+                    exp_rows = math.ceil(ph / ratio) * math.ceil(pw / ratio)
+                    if not hasattr(enc, "shape") or enc.ndim != 2 or int(enc.shape[0]) != exp_rows:
+                        return None
+                    feats[idx] = enc
+                    grids_hw[idx] = (ph, pw)
+                    pending_cache_puts.append((per_hashes[idx], enc, [1, ph, pw]))
+
+            expanded: list[int] = []
+            spans: list[tuple[int, int]] = []
+            types: list[list[int]] = []
+            final_grids: list[tuple[int, int]] = []
+            img_cursor = 0
+            for token in ids:
+                if token != it_id:
+                    expanded.append(token)
+                    continue
+                grid_hw = grids_hw[img_cursor]
+                if grid_hw is None:
+                    return None
+                gh, gw = grid_hw
+                nh = math.ceil(gh / ratio)
+                nw = math.ceil(gw / ratio)
+                kinds = [0] + ([1] * nw + [2]) * nh + [3]
+                spans.append((len(expanded), len(kinds)))
+                expanded.extend([it_id] * len(kinds))
+                types.append(kinds)
+                final_grids.append((gh, gw))
+                img_cursor += 1
+
+            combined = mx.concatenate(feats, axis=0)
+            expected_feat_rows = sum(k.count(1) for k in types)
+            if int(combined.shape[0]) != expected_feat_rows:
+                return None
+
+            for h_key, enc, grid_list in pending_cache_puts:
+                vision_cache.put(
+                    h_key,
+                    self._model_name,
+                    enc,
+                    grid=grid_list,
+                    **cache_kw,
+                )
+
+            input_ids = mx.array([expanded])
+            return {
+                "input_ids": input_ids,
+                "attention_mask": mx.ones((1, len(expanded)), dtype=mx.int32),
+                "pixel_values": None,
+                "image_grids": final_grids,
+                "image_spans": spans,
+                "image_types": types,
+                "image_mask": input_ids == it_id,
+                "cached_image_features": combined,
+            }
+        except Exception:
+            logger.debug(
+                "DeepSeek V4.1 cached-input fast path failed; falling back to full preprocessing",
+                exc_info=True,
+            )
+            return None
+
     def _try_build_cached_vision_inputs(
         self,
         prompt: str,
@@ -3788,6 +4228,8 @@ class VLMBatchedEngine(BaseEngine):
             or hasattr(self._vlm_model, "encode_image")
         ):
             return None
+        if model_type == "deepseek_v41":
+            return self._try_build_deepseek_v41_cached_vision_inputs(prompt, images)
         try:
             processor = self._processor
             tokenizer = getattr(processor, "tokenizer", None)
@@ -3936,16 +4378,32 @@ class VLMBatchedEngine(BaseEngine):
         Returns a list of per-image feature tensors, or None if the model
         architecture does not support splitting.
         """
-        if self.model_type == "deepseek_v4":
-            grid = extra_model_inputs["image_grid_hw"].tolist()
-            ratio = self._vlm_model.config.vision_downsample_ratio
+        if self.model_type in ("deepseek_v4", "deepseek_v41"):
+            if self._vlm_model is None:
+                return None
+            grid = self._deepseek_v41_grids_hw(extra_model_inputs)
+            if grid is None:
+                return None
+            ratio = int(self._vlm_model.config.vision_downsample_ratio)
             counts = [
                 ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio)
                 for h, w in grid
             ]
-            if len(counts) != num_images or sum(counts) != features.shape[0]:
-                raise ValueError("DeepSeek V4 cached features do not match image grids")
-            offsets = [sum(counts[:i + 1]) for i in range(len(counts))]
+            if len(counts) != num_images or sum(counts) != int(features.shape[0]):
+                if self.model_type == "deepseek_v4":
+                    raise ValueError(
+                        "DeepSeek V4 cached features do not match image grids"
+                    )
+                logger.debug(
+                    "DeepSeek V4.1 vision feature rows mismatch: expected %s (sum=%d), got %d",
+                    counts,
+                    sum(counts),
+                    int(features.shape[0]),
+                )
+                return None
+            if len(counts) == 1:
+                return [features]
+            offsets = [sum(counts[: i + 1]) for i in range(len(counts))]
             return list(mx.split(features, offsets[:-1], axis=0))
 
         if num_images <= 1:
@@ -4234,7 +4692,28 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
 
-        cumulative_hashes = image_hash_prefixes(images)
+        if model_type == "deepseek_v41" and self._vlm_model is not None:
+            vcfg = self._vlm_model.config
+            cumulative_hashes = image_hash_prefixes(images, vision_config=vcfg)
+            planned_hw_for_key: list[tuple[int, int]] | None = None
+            if images:
+                try:
+                    patch_sz = int(vcfg.vision_patch_size)
+                    planned_hw_for_key = []
+                    for img in images:
+                        _, _, best_h, best_w = plan_image_grid(img.width, img.height, vcfg)
+                        planned_hw_for_key.append((best_h // patch_sz, best_w // patch_sz))
+                except Exception as exc:
+                    logger.warning(
+                        "plan_image_grid failed; falling back to un-gridded cache key: %s",
+                        exc,
+                    )
+                    planned_hw_for_key = None
+            backend_fn = getattr(self._vlm_model, "vision_backend_for_grids", None)
+            vb_tag = backend_fn(planned_hw_for_key) if callable(backend_fn) else "gpu_bf16"
+            cumulative_hashes = [f"{h}:vb={vb_tag}" for h in cumulative_hashes]
+        else:
+            cumulative_hashes = image_hash_prefixes(images)
         if model_type == QWEN4_EXP_MODEL_TYPE:
             # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
             # A new image key keeps those cached blocks from being restored.
@@ -4622,12 +5101,23 @@ class VLMBatchedEngine(BaseEngine):
         )
         has_video = extra_model_inputs.get("pixel_values_videos") is not None
         has_multimodal = (
-            (pixel_values is not None and num_images > 0) or has_audio or has_video
+            ((pixel_values is not None or fast_cached_features is not None) and num_images > 0)
+            or has_audio
+            or has_video
         )
 
         if has_multimodal:
+            if (
+                model_type == "deepseek_v41"
+                and num_images > 0
+                and "image_mask" not in extra_model_inputs
+                and self._vlm_model is not None
+            ):
+                it_id = getattr(self._vlm_model.config, "image_token_id", None)
+                if it_id is not None:
+                    extra_model_inputs["image_mask"] = input_ids == int(it_id)
             # Build call kwargs from extra_model_inputs (includes input_features
-            # for audio, image_grid_thw, etc.)
+            # for audio, image_grid_thw, image_grids, image_mask, etc.)
             call_kwargs = dict(extra_model_inputs)
             if fast_cached_features is not None:
                 call_kwargs["cached_image_features"] = fast_cached_features
@@ -4637,7 +5127,9 @@ class VLMBatchedEngine(BaseEngine):
             image_token_count = None
             if num_images > 0:
                 image_hash = cumulative_hashes[-1]
-                image_token_count = self._image_token_count(input_ids)
+                image_token_count = self._expected_vision_feature_token_count(
+                    input_ids, extra_model_inputs
+                )
             elif has_video:
                 image_cache_key_ranges = self._video_cache_key_ranges(
                     token_ids,
@@ -4663,9 +5155,23 @@ class VLMBatchedEngine(BaseEngine):
                 # Fast path already assembled the combined features.
                 and fast_cached_features is None
             ):
-                per_hashes = compute_per_image_hashes(images)
+                is_v41 = model_type == "deepseek_v41"
+                v41_grids = (
+                    self._deepseek_v41_grids_hw(extra_model_inputs) if is_v41 else None
+                )
+                cache_kw = (
+                    self._deepseek_v41_vision_cache_kwargs(v41_grids) if is_v41 else {}
+                )
+                per_hashes = (
+                    compute_per_image_hashes(
+                        images, vision_config=self._vlm_model.config
+                    )
+                    if is_v41
+                    else compute_per_image_hashes(images)
+                )
                 cached_per_image = [
-                    self._vision_cache.get(h, self._model_name) for h in per_hashes
+                    self._vision_cache.get(h, self._model_name, **cache_kw)
+                    for h in per_hashes
                 ]
 
                 # Per-image entries are keyed by the image alone, but the
@@ -4682,13 +5188,31 @@ class VLMBatchedEngine(BaseEngine):
                     all(f is not None for f in cached_per_image)
                     and len({f.shape[1:] for f in cached_per_image}) == 1
                 )
+                if per_image_usable and is_v41:
+                    if (
+                        v41_grids is None
+                        or self._vlm_model is None
+                        or len(cached_per_image) != len(v41_grids)
+                    ):
+                        per_image_usable = False
+                    else:
+                        v41_ratio = int(self._vlm_model.config.vision_downsample_ratio)
+                        per_image_usable = all(
+                            hasattr(f, "shape")
+                            and f.ndim == 2
+                            and int(f.shape[0])
+                            == math.ceil(h / v41_ratio) * math.ceil(w / v41_ratio)
+                            for f, (h, w) in zip(cached_per_image, v41_grids)
+                        )
 
                 cached_whole = None
                 if not per_image_usable:
                     # Fallback: whole-request entry (stored when per-image split
                     # is unsupported, e.g. Gemma 4 multi-image with per-image
                     # resize). Mirrors the store-side branch below.
-                    cached_whole = self._vision_cache.get(image_hash, self._model_name)
+                    cached_whole = self._vision_cache.get(
+                        image_hash, self._model_name, **cache_kw
+                    )
 
                 used_cached_features = False
                 if per_image_usable:
@@ -4723,12 +5247,15 @@ class VLMBatchedEngine(BaseEngine):
                         cached_per_image,
                         per_hashes,
                         image_token_count,
+                        cache_kwargs=cache_kw,
                     )
                     if partial is not None:
                         call_kwargs["cached_image_features"] = partial
                         used_cached_features = True
 
-                if not used_cached_features:
+                if not used_cached_features and not (
+                    is_v41 and (v41_grids is None or len(v41_grids) != num_images)
+                ):
                     # Some or all uncached — compute all, then cache per-image
                     try:
                         features = self._compute_vision_features(
@@ -4751,9 +5278,12 @@ class VLMBatchedEngine(BaseEngine):
                                 for j, (h, f) in enumerate(
                                     zip(per_hashes, per_features)
                                 ):
-                                    grid = _grid_row(grid_thw, j)
+                                    if is_v41 and v41_grids is not None and j < len(v41_grids):
+                                        grid = [1, v41_grids[j][0], v41_grids[j][1]]
+                                    else:
+                                        grid = _grid_row(grid_thw, j)
                                     self._vision_cache.put(
-                                        h, self._model_name, f, grid=grid
+                                        h, self._model_name, f, grid=grid, **cache_kw
                                     )
                                 logger.debug(
                                     "Vision feature cache miss, stored %d per-image entries",
@@ -4762,7 +5292,7 @@ class VLMBatchedEngine(BaseEngine):
                             else:
                                 # Split unsupported for this model — store whole-request
                                 self._vision_cache.put(
-                                    image_hash, self._model_name, features
+                                    image_hash, self._model_name, features, **cache_kw
                                 )
                                 logger.debug(
                                     "Vision feature cache miss, stored whole-request: %s",
@@ -4775,12 +5305,25 @@ class VLMBatchedEngine(BaseEngine):
                         )
 
             if (
-                self.model_type == "deepseek_v4"
+                self.model_type in ("deepseek_v4", "deepseek_v41")
                 and "cached_image_features" in call_kwargs
             ):
-                call_kwargs["cached_image_features"] = self._split_vision_features(
+                split_cached = self._split_vision_features(
                     call_kwargs["cached_image_features"], num_images, extra_model_inputs
                 )
+                if split_cached is None:
+                    if pixel_values is None:
+                        raise RuntimeError(
+                            f"Failed to split cached vision features for {self.model_type} "
+                            "with pixel_values=None"
+                        )
+                    logger.warning(
+                        "Failed to split cached vision features for %s; falling back to uncached encode",
+                        self.model_type,
+                    )
+                    call_kwargs.pop("cached_image_features", None)
+                else:
+                    call_kwargs["cached_image_features"] = split_cached
 
             # Run vision encoder + embedding merge.
             # Pass attention_mask as 'mask' — mlx-vlm models (e.g. Gemma 3)
@@ -5148,7 +5691,7 @@ class VLMBatchedEngine(BaseEngine):
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = remove_special_tokens_preserve_whitespace(output.output_text)
 
         return GenerationOutput(
             text=text,
@@ -5279,7 +5822,7 @@ class VLMBatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = remove_special_tokens_preserve_whitespace(output.output_text)
 
                 if output.finished:
                     finished_normally = True
@@ -5287,6 +5830,11 @@ class VLMBatchedEngine(BaseEngine):
                 yield GenerationOutput(
                     text=text,
                     new_text=output.new_text,
+                    new_token_ids=(
+                        list(tids)
+                        if (tids := getattr(output, "new_token_ids", None))
+                        else None
+                    ),
                     prompt_tokens=output.prompt_tokens,
                     completion_tokens=output.completion_tokens,
                     finished=output.finished,
@@ -5365,10 +5913,11 @@ class VLMBatchedEngine(BaseEngine):
                 cached_tokens=0,
             )
 
-        loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
+        # UP4-P9 (RT2-D5-04): Convert tools once per request (5x -> 1x).
+        template_tools = self._resolve_template_tools(tools, kwargs)
         (
             prompt,
             vlm_embeds,
@@ -5376,9 +5925,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
+        ) = await self._process_chat_messages_async(
             messages,
             tools,
             kwargs,
@@ -5390,11 +5937,10 @@ class VLMBatchedEngine(BaseEngine):
         if generation_prompt:
             kwargs["generation_prompt_text"] = generation_prompt
             kwargs["generation_prompt_persists"] = persists
-        system_prefix = self._system_prefix_ids(
-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
-        )
+        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
+        kwargs.pop("_template_tools", None)
 
         return await self.generate(
             prompt=prompt,
@@ -5464,7 +6010,7 @@ class VLMBatchedEngine(BaseEngine):
                 kwargs=kwargs,
             )
             return
-        template_tools = convert_tools_for_template(tools) if tools else None
+        template_tools = self._resolve_template_tools(tools, kwargs)
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
         # Strip image content-parts BEFORE templating. Modern HF chat
@@ -5546,6 +6092,8 @@ class VLMBatchedEngine(BaseEngine):
         self,
         prompt: str,
         request_id: str | None = None,
+        *,
+        prompt_token_ids: list[int] | None = None,
         **kwargs,
     ) -> None:
         """Early prefill memory check for plain /v1/completions calls (VLM)."""
@@ -5557,16 +6105,26 @@ class VLMBatchedEngine(BaseEngine):
                 kwargs=kwargs,
             )
             return
-        try:
-            num_tokens = len(self._tokenizer.encode(prompt))
-        except Exception as e:
-            logger.warning(
-                "VLMBatchedEngine.preflight_completion: tokenizer.encode "
-                "raised %s; skipping prefill memory check, real completion "
-                "path will surface the error",
-                type(e).__name__,
-            )
-            return
+        if prompt_token_ids is not None:
+            num_tokens = len(prompt_token_ids)
+        else:
+            tokenizer = self._tokenizer
+            if tokenizer is None:
+                logger.warning(
+                    "VLMBatchedEngine.preflight_completion: tokenizer is not loaded; "
+                    "skipping prefill memory check"
+                )
+                return
+            try:
+                num_tokens = len(tokenizer.encode(prompt))
+            except Exception as e:
+                logger.warning(
+                    "VLMBatchedEngine.preflight_completion: tokenizer.encode "
+                    "raised %s; skipping prefill memory check, real completion "
+                    "path will surface the error",
+                    type(e).__name__,
+                )
+                return
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_completion")
@@ -5619,14 +6177,13 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
+        # Run text-only DeepSeek-V4.1 tokenization off `_mlx_executor` via
+        # `PurePythonTextTokenizer` (O3B-P7); keep 32L Vision strictly on `_mlx_executor`!
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
+        # UP4-P9 (RT2-D5-04): Convert tools once per request (5x -> 1x).
+        template_tools = self._resolve_template_tools(tools, kwargs)
         (
             prompt,
             vlm_embeds,
@@ -5634,9 +6191,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
+        ) = await self._process_chat_messages_async(
             messages,
             tools,
             kwargs,
@@ -5648,14 +6203,18 @@ class VLMBatchedEngine(BaseEngine):
         if generation_prompt:
             kwargs["generation_prompt_text"] = generation_prompt
             kwargs["generation_prompt_persists"] = persists
-        system_prefix = self._system_prefix_ids(
-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
-        )
+        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
+        # UP7-P1: Drop large prompt/message/prepared_prompt references before streaming yields.
+        stream_prompt = prompt
+        kwargs.pop("_prepared_prompt", None)
+        kwargs.pop("_prepared_prompt_fp", None)
+        kwargs.pop("_template_tools", None)
+        del messages, ct_kwargs, prompt
 
         async for output in self.stream_generate(
-            prompt=prompt,
+            prompt=stream_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
@@ -5773,6 +6332,217 @@ class VLMBatchedEngine(BaseEngine):
             )
         return media_messages, text_messages, images, audio, videos
 
+    def _get_v41_pure_python_tokenizer(self) -> Any:
+        """Lazily construct Option 3B v3 `PurePythonTextTokenizer` for off-executor text-only V4.1 prompts."""
+        if getattr(self, "_v41_text_tokenizer", None) is None:
+            from ..patches.deepseek_v41.spec_scheduler import (
+                PurePythonTextTokenizer,
+                V41_IMAGE_TOKEN_ID,
+            )
+
+            img_id = int(
+                getattr(getattr(self._vlm_model, "config", None), "image_token_id", V41_IMAGE_TOKEN_ID)
+                or V41_IMAGE_TOKEN_ID
+            )
+            prefix_tokens = getattr(self, "_prefix_tokens", None)
+            self._v41_text_tokenizer = PurePythonTextTokenizer(
+                self._tokenizer,
+                image_token_id=img_id,
+                prefix_tokens=prefix_tokens,
+                prefix_tokens_min_chars=PREFIX_TOKENS_MIN_CHARS,
+            )
+        return self._v41_text_tokenizer
+
+    @staticmethod
+    def _resolve_template_tools(
+        tools: list[dict] | None,
+        kwargs: dict[str, Any],
+    ) -> list[dict] | None:
+        """Convert OpenAI tool specs once per request (UP4-P9: 5x -> 1x)."""
+        if not tools:
+            return None
+        cached = kwargs.get("_template_tools")
+        if cached is not None:
+            return cached
+        converted = convert_tools_for_template(tools)
+        kwargs["_template_tools"] = converted
+        return converted
+
+    @staticmethod
+    def _prepared_prompt_fingerprint(
+        chat_template_kwargs: dict[str, Any] | None,
+        is_partial: bool | None,
+        tools: list[dict] | None,
+        *,
+        add_special_tokens: bool = False,
+    ) -> tuple[Any, ...]:
+        """Param fingerprint guarding strict text-only V4.1 `_prepared_prompt` reuse."""
+        import json as _json
+
+        ct_key = _json.dumps(chat_template_kwargs, sort_keys=True, default=str) if chat_template_kwargs else ""
+        tools_key = _json.dumps(tools, sort_keys=True, default=str) if tools else ""
+        return (ct_key, bool(is_partial), tools_key, bool(add_special_tokens))
+
+    async def _process_chat_messages_async(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        kwargs: dict,
+    ) -> Tuple[
+        str | list[int], Any, dict | None, str | None, int, List[Tuple[int, str]]
+    ]:
+        """Option 3B v3 / UP4-P9 (RT2-D5-04) chat preprocessing router:
+        - Text-only `deepseek_v41` requests run off `_mlx_executor` via `PurePythonTextTokenizer`
+          (`list[int]`, `add_special_tokens=False`, `TOKENIZERS_PARALLELISM=false`,
+          `ids.count(129264) == 0`, zero `mx.array` on CPU threads!).
+        - Reuses `_prepared_prompt` strictly when text-only V4.1, param fingerprint matches,
+          `add_special_tokens=False`, and `ids.count(129264) == 0`!
+        - Deduplicates `convert_tools_for_template` (`5x -> 1x`) via `_template_tools`.
+        - ALL 32L Vision / multimodal requests (and non-V4.1 models) remain strictly on `_mlx_executor`!
+        """
+        from ..patches.deepseek_v41.spec_scheduler import PurePythonTextTokenizer
+
+        model_type = self.model_type or _read_config_model_type(self._model_name)
+        _, text_messages, images, audio, videos = self._extract_request_media(messages)
+        if PurePythonTextTokenizer.can_bypass_mlx_executor(
+            model_type,
+            images=images,
+            audio=audio,
+            videos=videos,
+            image_mask=kwargs.get("image_mask"),
+            mm_token_type_ids=kwargs.get("mm_token_type_ids"),
+            token_type_ids=kwargs.get("token_type_ids"),
+            vlm_inputs_embeds=kwargs.get("vlm_inputs_embeds"),
+            vlm_extra_kwargs=kwargs.get("vlm_extra_kwargs"),
+            extra_body=kwargs.get("extra_body"),
+            messages=messages,
+        ):
+            ct_kwargs = kwargs.pop("chat_template_kwargs", None)
+            partial = kwargs.pop("is_partial", None)
+            prepared = kwargs.pop("_prepared_prompt", None)
+            prepared_fp = kwargs.pop("_prepared_prompt_fp", None)
+            template_tools = self._resolve_template_tools(tools, kwargs)
+            tok_helper = self._get_v41_pure_python_tokenizer()
+            if (
+                isinstance(prepared, tuple)
+                and len(prepared) == 2
+                and prepared[1] is not None
+            ):
+                expected_fp = self._prepared_prompt_fingerprint(
+                    ct_kwargs, partial, tools, add_special_tokens=False
+                )
+                if prepared_fp == expected_fp:
+                    from ..api.turn_checkpoint_trie import to_py_int_list
+
+                    prepared_ids = to_py_int_list(prepared[1])
+                    if prepared_ids.count(tok_helper._image_token_id) != 0:
+                        raise ValueError(
+                            f"Image placeholder token ({tok_helper._image_token_id}) found "
+                            "in text-only prepared prompt"
+                        )
+                    return (prepared_ids, None, None, None, 0, [])
+
+            def _render_text_prompt() -> str:
+                return self._apply_chat_template(
+                    text_messages,
+                    template_tools,
+                    chat_template_kwargs=ct_kwargs,
+                    is_partial=partial,
+                )
+
+            fut = tok_helper.submit_text_only("", render_fn=_render_text_prompt)
+            return await asyncio.wrap_future(fut)
+
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._engine._mlx_executor,
+            self._process_chat_messages,
+            messages,
+            tools,
+            kwargs,
+        )
+
+    @staticmethod
+    def create_egress_text_tracker(
+        stop_strings: list[str] | tuple[str, ...] | None = None,
+        *,
+        include_stop_str_in_output: bool = False,
+    ) -> Any:
+        """Construct Option 3B v3 Design A per-token UTF-8 + earliest-stop tracker (0.000000% drift)."""
+        from ..engine_core import DesignAEgressTextTracker
+
+        return DesignAEgressTextTracker(
+            stop_strings=stop_strings,
+            include_stop_str_in_output=include_stop_str_in_output,
+        )
+
+    def create_sse_chunk_formatter(
+        self,
+        response_id: str,
+        model: str | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        include_chunk_tokens: bool | None = None,
+    ) -> Any:
+        """Construct Option 3B v3 PrebuiltSseChunkFormatter honoring `X-OMLX-Chunk-Tokens: 1` opt-in."""
+        from ..engine_core import PrebuiltSseChunkFormatter, wants_chunk_tokens_header
+
+        emit_tokens = (
+            wants_chunk_tokens_header(headers)
+            if include_chunk_tokens is None
+            else bool(include_chunk_tokens)
+        )
+        return PrebuiltSseChunkFormatter(
+            response_id=response_id,
+            model=model or self._model_name,
+            include_chunk_tokens=emit_tokens,
+        )
+
+    async def stream_chat_sse(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        response_id: str,
+        model: str | None = None,
+        headers: dict[str, str] | None = None,
+        stop: list[str] | None = None,
+        include_stop_str_in_output: bool = False,
+        **kwargs,
+    ) -> AsyncIterator[str]:
+        """Stream Design A egress-only coalesced SSE chunks via `DesignAEgressTextTracker` +
+        `PrebuiltSseChunkFormatter` (`X-OMLX-Chunk-Tokens: 1` opt-in, 0.000000% parser/stop/UTF-8 drift)."""
+        tracker = self.create_egress_text_tracker(
+            stop_strings=stop,
+            include_stop_str_in_output=include_stop_str_in_output,
+        )
+        formatter = self.create_sse_chunk_formatter(
+            response_id=response_id,
+            model=model,
+            headers=headers,
+        )
+        prev_completion_tokens = 0
+        async for out in self.stream_chat(messages=messages, stop=stop, **kwargs):
+            cur_tokens = int(getattr(out, "completion_tokens", 0) or 0)
+            step_tokens = max(0, cur_tokens - prev_completion_tokens)
+            prev_completion_tokens = cur_tokens
+            cumulative_text = str(getattr(out, "text", "") or "")
+            delta, stopped = tracker.advance_token(cur_tokens, cumulative_text)
+            if out.finished and not stopped:
+                delta += tracker.flush()
+            finish_reason = out.finish_reason
+            if stopped and finish_reason is None:
+                finish_reason = "stop"
+            if delta or finish_reason is not None:
+                yield formatter.format_delta(
+                    content=delta if delta else None,
+                    finish_reason=finish_reason,
+                    n_tokens=step_tokens,
+                )
+            elif step_tokens > 0:
+                formatter.add_pending_tokens(step_tokens)
+            if stopped or out.finished:
+                break
+
     def _process_chat_messages(
         self,
         messages: list[dict[str, Any]],
@@ -5797,6 +6567,7 @@ class VLMBatchedEngine(BaseEngine):
         # The ids below come from mlx-vlm's own render; the prepared prompt only
         # covers the checks made before generation.
         kwargs.pop("_prepared_prompt", None)
+        kwargs.pop("_prepared_prompt_fp", None)
 
         # Keep VLM-capable models on one prompt-rendering path, even before the
         # first image arrives. Otherwise the conversation switches prompt families
@@ -5807,7 +6578,8 @@ class VLMBatchedEngine(BaseEngine):
             vlm_messages = media_messages
         else:
             vlm_messages = text_messages
-        template_tools = convert_tools_for_template(tools) if tools else None
+        template_tools = self._resolve_template_tools(tools, kwargs)
+        kwargs.pop("_template_tools", None)
         # mlx-vlm samples frames from a file, so inline clips are written to
         # temporary files that live only until preprocessing is done.
         video_files: list[tuple[Path, str]] = []
@@ -5849,9 +6621,10 @@ class VLMBatchedEngine(BaseEngine):
                 path.unlink(missing_ok=True)
 
         if images or videos:
-            # Free Metal intermediates from vision encoding.
-            mx.synchronize()
-            mx.clear_cache()
+            # UP4-P4: Free Metal intermediates through _sync_and_clear_cache_all_executors() (no raw mx.clear_cache()).
+            from ..utils.metal_sync import _sync_and_clear_cache_all_executors
+
+            _sync_and_clear_cache_all_executors()
 
         return (
             token_ids,
@@ -6215,8 +6988,10 @@ class VLMBatchedEngine(BaseEngine):
         finally:
             if results is not None and callable(getattr(results, "close", None)):
                 results.close()
-            mx.synchronize()
-            mx.clear_cache()
+            # UP4-P4: Drain all MLX executors before clearing cache (no raw mx.clear_cache()).
+            from ..utils.metal_sync import _sync_and_clear_cache_all_executors
+
+            _sync_and_clear_cache_all_executors()
 
     async def _stream_diffusion_inputs(
         self,
@@ -6287,32 +7062,109 @@ class VLMBatchedEngine(BaseEngine):
         )
         return len(token_ids)
 
+    def shed_turn_trie_memory(self, target_bytes: int | None = None) -> int:
+        """Evict unpinned TurnCheckpointRadixTrie leaves down to target watermark (default 256 MiB)."""
+        trie = getattr(self, "_turn_trie", None)
+        if trie is None:
+            return 0
+        return int(trie.shed_to_watermark(target_bytes))
+
     def prepare_chat_prompt(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         is_partial: bool | None = None,
+        ingress_digests: Any = None,
     ) -> tuple[str, list[int]]:
         """Render and tokenize the text-only prompt for reuse within one request.
 
-        Unlike ``BatchedEngine``, the result never reaches generation:
+        Unlike ``BatchedEngine``, multimodal requests never reuse this result:
         ``_prepare_vision_inputs`` renders through mlx-vlm and encodes without
-        special tokens. It only serves the context check, the preflight and
-        thinking detection.
+        special tokens. Text-only DeepSeek-V4.1 requests reuse it via the
+        ``PurePythonTextTokenizer`` bypass and ``TurnCheckpointRadixTrie``.
         """
         # Extract text-only version for token counting through the same media
         # split as the real request, so video parts are not rejected here
         # before they reach the multimodal path.
-        _, text_messages, _, _, _ = self._extract_request_media(messages)
+        _, text_messages, images, audio, videos = self._extract_request_media(messages)
 
         template_tools = convert_tools_for_template(tools) if tools else None
+        trie = getattr(self, "_turn_trie", None)
+        if (
+            trie is not None
+            and not is_partial
+            and not images
+            and not audio
+            and not videos
+            and self.model_type == "deepseek_v41"
+        ):
+            from ..utils.image import has_unextracted_media_parts
+
+            if not has_unextracted_media_parts(messages):
+                ct = dict(chat_template_kwargs or {})
+                thinking_mode = str(ct.get("thinking_mode", "thinking"))
+                if thinking_mode in ("thinking", "chat") and ct.get("context") is None:
+                    drop_thinking = bool(ct.get("drop_thinking", True))
+                    reasoning_effort = ct.get("reasoning_effort")
+                    add_gen = bool(ct.get("add_generation_prompt", True))
+                    cont_final = bool(ct.get("continue_final_message", False))
+                    msgs_unchanged = text_messages is messages and not template_tools
+                    dig_chain = (
+                        ingress_digests.message_chain_digests
+                        if (ingress_digests is not None and msgs_unchanged)
+                        else None
+                    )
+                    dig_raw = (
+                        ingress_digests.message_raw_xxh3
+                        if (ingress_digests is not None and msgs_unchanged)
+                        else None
+                    )
+                    dig_tools = (
+                        ingress_digests.tools_digest
+                        if (
+                            ingress_digests is not None
+                            and bool(template_tools)
+                            and ingress_digests.has_tools
+                        )
+                        else None
+                    )
+                    dig_rf = (
+                        ingress_digests.response_format_digest
+                        if (
+                            ingress_digests is not None
+                            and ingress_digests.has_response_format
+                        )
+                        else None
+                    )
+                    trie_res = trie.encode_messages(
+                        text_messages,
+                        thinking_mode=thinking_mode,
+                        reasoning_effort=reasoning_effort,
+                        drop_thinking=drop_thinking,
+                        add_generation_prompt=add_gen,
+                        continue_final_message=cont_final,
+                        tools=template_tools,
+                        message_chain_digests=dig_chain,
+                        message_raw_xxh3=dig_raw,
+                        tools_sha256=dig_tools,
+                        response_format_sha256=dig_rf,
+                    )
+                    return (trie_res.prompt_text or ""), trie_res.to_py_int_list()
         prompt = self._apply_chat_template(
             text_messages,
             template_tools,
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
+        model_type = self.model_type or _read_config_model_type(self._model_name)
+        if model_type == "deepseek_v41" and not images and not audio and not videos:
+            cache = getattr(self, "_prefix_tokens", None)
+            if cache is not None and len(prompt) >= PREFIX_TOKENS_MIN_CHARS:
+                return prompt, cache.encode(prompt)
+            return prompt, [
+                int(t) for t in self._tokenizer.encode(prompt, add_special_tokens=False)
+            ]
         return prompt, encode_prompt(
             self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
         )
@@ -6345,15 +7197,14 @@ class VLMBatchedEngine(BaseEngine):
         if add_generation_prompt is not None:
             ct_kwargs["add_generation_prompt"] = add_generation_prompt
         kwargs = {"chat_template_kwargs": ct_kwargs or None, "is_partial": is_partial}
-        loop = asyncio.get_running_loop()
-        token_ids, *_ = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
+        token_ids, *_ = await self._process_chat_messages_async(
             messages,
             tools,
             kwargs,
         )
-        return list(token_ids)
+        from ..api.turn_checkpoint_trie import to_py_int_list
+
+        return to_py_int_list(token_ids)
 
     def active_request_count(self) -> int:
         """Number of in-flight requests across speech, diffusion and text."""

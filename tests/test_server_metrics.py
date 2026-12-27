@@ -435,20 +435,28 @@ class TestAlltimePersistence:
         assert alltime["total_prompt_tokens"] == 0
 
     def test_periodic_save_timing(self, tmp_path):
-        """Test that periodic save respects the interval."""
+        """Test that periodic save respects the interval and persists off-loop."""
         stats_path = tmp_path / "stats.json"
         metrics = ServerMetrics(stats_path=stats_path)
+        try:
+            # Record request - should not trigger save (interval not elapsed)
+            metrics.record_request_complete(prompt_tokens=100, completion_tokens=50)
+            assert not stats_path.exists()
 
-        # Record request - should not trigger save (interval not elapsed)
-        metrics.record_request_complete(prompt_tokens=100, completion_tokens=50)
-        assert not stats_path.exists()
+            # Force save time to be in the past
+            metrics._last_save_time = 0
 
-        # Force save time to be in the past
-        metrics._last_save_time = 0
-
-        # Record again - should now trigger periodic save
-        metrics.record_request_complete(prompt_tokens=100, completion_tokens=50)
-        assert stats_path.exists()
+            # Record again - should schedule off-loop periodic save
+            metrics.record_request_complete(prompt_tokens=100, completion_tokens=50)
+            assert metrics._save_thread is not None
+            assert metrics.flush_pending_saves(timeout=5.0)
+            assert stats_path.exists()
+            data = json.loads(stats_path.read_text())
+            assert data["total_prompt_tokens"] == 200
+            assert data["total_completion_tokens"] == 100
+            assert data["total_requests"] == 2
+        finally:
+            metrics.close()
 
     def test_reset_server_metrics_saves_alltime(self, tmp_path):
         """Test that reset_server_metrics saves before resetting."""

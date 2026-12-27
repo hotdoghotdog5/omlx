@@ -6,9 +6,11 @@ This module handles error recovery for cache corruption and other cache-related
 failures, enabling the scheduler to continue processing after encountering errors.
 """
 
+from __future__ import annotations
+
 import gc
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any
 
 from ..exceptions import is_cache_corruption_error
 
@@ -90,6 +92,108 @@ class CacheRecoveryManager:
         gc.collect()
 
         logger.info("Cache recovery completed")
+
+    def recover_request(
+        self,
+        request: Request,
+        *,
+        running: dict[str, Request] | None = None,
+        waiting: Any = None,
+        request_status_waiting: RequestStatus | None = None,
+        request_id_to_uid: dict[str, int] | None = None,
+        uid_to_request_id: dict[int, str] | None = None,
+        request_detokenizers: dict[str, Any] | None = None,
+        corrupt_block_hash: bytes | None = None,
+    ) -> bool:
+        """omlx#5763 row-isolated recovery for a single corrupt request/block.
+
+        Drops only the offending request's block table, session cursor hashes,
+        UID mapping, and detokenizer state (plus force-removing ``corrupt_block_hash``
+        if supplied), leaving all healthy concurrent requests intact.
+        """
+        req_id = request.request_id
+        cache = self.block_aware_cache
+        if cache is not None:
+            paged = getattr(cache, "paged_cache", None)
+            if paged is not None:
+                if corrupt_block_hash is not None:
+                    bmap = getattr(paged, "cached_block_hash_to_block", None)
+                    if bmap is not None:
+                        remove_hash = getattr(bmap, "remove_hash", None)
+                        if callable(remove_hash):
+                            remove_hash(bytes(corrupt_block_hash))
+                        else:
+                            radix = getattr(bmap, "_radix_index", None)
+                            if radix is not None:
+                                radix.remove_force(bytes(corrupt_block_hash))
+                delete_bt = getattr(paged, "delete_block_table", None)
+                if callable(delete_bt):
+                    delete_bt(req_id)
+            truncate_fn = getattr(cache, "truncate_session_hashes", None)
+            if callable(truncate_fn):
+                truncate_fn(req_id, 0)
+
+        if request_id_to_uid is not None:
+            uid = request_id_to_uid.pop(req_id, None)
+            if uid is not None and uid_to_request_id is not None:
+                uid_to_request_id.pop(uid, None)
+        if request_detokenizers is not None:
+            request_detokenizers.pop(req_id, None)
+
+        request.batch_uid = None
+        request.prompt_cache = None
+        if hasattr(request, "block_table"):
+            request.block_table = None
+        request.cached_tokens = 0
+        request.prefill_resumed_tokens = 0
+        if hasattr(request, "shared_prefix_blocks"):
+            request.shared_prefix_blocks = 0
+        request.remaining_tokens = request.prompt_token_ids
+        if request_status_waiting is not None:
+            request.status = request_status_waiting
+
+        if running is not None and req_id in running:
+            del running[req_id]
+        if waiting is not None:
+            waiting.appendleft(request)
+
+        logger.warning(
+            "Row-isolated cache recovery completed for request %s (healthy requests preserved)",
+            req_id,
+        )
+        return True
+
+    def isolate_corrupt_requests(
+        self,
+        corrupt_request_ids: list[str],
+        running: dict[str, Request],
+        waiting: Any,
+        request_status_waiting: RequestStatus,
+        *,
+        request_id_to_uid: dict[str, int] | None = None,
+        uid_to_request_id: dict[int, str] | None = None,
+        request_detokenizers: dict[str, Any] | None = None,
+        corrupt_hashes_by_req: dict[str, bytes] | None = None,
+    ) -> int:
+        """Isolate a batch of affected requests without clearing healthy peers."""
+        isolated = 0
+        for req_id in corrupt_request_ids:
+            req = running.get(req_id)
+            if req is None:
+                continue
+            bad_hash = corrupt_hashes_by_req.get(req_id) if corrupt_hashes_by_req else None
+            if self.recover_request(
+                req,
+                running=running,
+                waiting=waiting,
+                request_status_waiting=request_status_waiting,
+                request_id_to_uid=request_id_to_uid,
+                uid_to_request_id=uid_to_request_id,
+                request_detokenizers=request_detokenizers,
+                corrupt_block_hash=bad_hash,
+            ):
+                isolated += 1
+        return isolated
 
     def reschedule_running_requests(
         self,

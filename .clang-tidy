@@ -1,0 +1,48 @@
+---
+# KNighter/ProveNFix-aligned static checks for oMLX C++20 / ObjC++20 Metal 4.1 code.
+# Targeted strictly at the project's verified bug classes without noisy style churn.
+Checks: >
+  -*,
+  bugprone-bool-pointer-implicit-conversion,
+  bugprone-easily-swappable-parameters,
+  bugprone-implicit-widening-of-multiplication-result,
+  bugprone-narrowing-conversions,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memset-usage,
+  bugprone-switch-missing-default-case,
+  bugprone-use-after-move,
+  clang-analyzer-cplusplus.NewDeleteLeaks,
+  clang-diagnostic-shorten-64-to-32
+
+WarningsAsErrors: ''
+HeaderFilterRegex: 'omlx/native/deepseek_v41_metal41/.*\.(h|hpp)$'
+FormatStyle: none
+
+CheckOptions:
+  - key: bugprone-easily-swappable-parameters.MinimumLength
+    value: '2'
+  - key: bugprone-easily-swappable-parameters.IgnoredParameterNames
+    value: 'unused;_;'
+  - key: bugprone-easily-swappable-parameters.IgnoredParameterTypeSuffixes
+    value: ''
+  - key: bugprone-implicit-widening-of-multiplication-result.UseCXXStaticCastsInCppSources
+    value: 'true'
+  - key: bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion
+    value: 'true'
+  - key: bugprone-narrowing-conversions.WarnOnEquivalentBitWidth
+    value: 'false'
+  - key: bugprone-narrowing-conversions.WarnOnIntegerNarrowingConversion
+    value: 'true'
+  - key: bugprone-narrowing-conversions.IgnoreConversionFromTypes
+    value: ''
+  - key: bugprone-narrowing-conversions.PedanticMode
+    value: 'false'
+  - key: bugprone-sizeof-expression.WarnOnSizeOfConstant
+    value: 'true'
+  - key: bugprone-sizeof-expression.WarnOnSizeOfThis
+    value: 'true'
+  - key: bugprone-sizeof-expression.WarnOnSizeOfPointerToAggregate
+    value: 'true'
+  - key: bugprone-switch-missing-default-case.IgnoreDefaultWhenCovered
+    value: 'false'
+...

@@ -28,6 +28,7 @@ public:
   int input_dim() const;
   int output_dim() const;
   int sequence_length() const;
+  int ane_instance() const;
   size_t weight_bytes() const;
   MTL::Buffer *input_buffer() const;
   MTL::Buffer *output_buffer() const;
@@ -61,7 +62,7 @@ private:
   std::unique_ptr<Impl> impl_;
 
   friend std::shared_ptr<AneLinearModel> ane_compile_program(
-      const std::string &, const mlx::core::array &, int, int, int);
+      const std::string &, const mlx::core::array &, int, int, int, int);
   friend class AneLinearBankBuilder;
   friend class AneFusedBankBuilder;
   friend std::shared_ptr<AneLinearModel>
@@ -167,11 +168,44 @@ mlx::core::array ane_cpu_fp16_affine_qmm_t(
 std::shared_ptr<AneLinearModel> ane_compile_fp16_linear(
     const mlx::core::array &weight, int sequence_length);
 
+// Multi-input/multi-output CPU-IOSurface ANE program executing on a dedicated
+// per-die serial dispatch queue completely off _mlx_executor and Metal streams.
+class AneMultiIOProgram
+    : public std::enable_shared_from_this<AneMultiIOProgram> {
+public:
+  ~AneMultiIOProgram();
+  AneMultiIOProgram(const AneMultiIOProgram &) = delete;
+  AneMultiIOProgram &operator=(const AneMultiIOProgram &) = delete;
+
+  int ane_instance() const;
+  size_t input_count() const;
+  size_t output_count() const;
+  size_t weight_bytes() const;
+  bool has_error();
+  std::vector<mlx::core::array>
+  evaluate(const std::vector<mlx::core::array> &inputs);
+
+private:
+  class Impl;
+  explicit AneMultiIOProgram(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+
+  friend std::shared_ptr<AneMultiIOProgram> ane_compile_multi_io_program(
+      const std::string &, const mlx::core::array &,
+      const std::vector<std::vector<int>> &,
+      const std::vector<std::vector<int>> &, int);
+};
+
 mlx::core::array ane_planar(const mlx::core::array &x,
     const std::shared_ptr<AneLinearModel> &model);
 std::shared_ptr<AneLinearModel> ane_compile_program(
     const std::string &mil, const mlx::core::array &weight_blob,
-    int input_dim, int output_dim, int sequence_length);
+    int input_dim, int output_dim, int sequence_length, int ane_instance = 0);
+std::shared_ptr<AneMultiIOProgram> ane_compile_multi_io_program(
+    const std::string &mil, const mlx::core::array &weight_blob,
+    const std::vector<std::vector<int>> &input_shapes,
+    const std::vector<std::vector<int>> &output_shapes,
+    int ane_instance = 0);
 
 std::shared_ptr<AneLinearModel> ane_compile_swiglu_down(
     const mlx::core::array &gate_weight,

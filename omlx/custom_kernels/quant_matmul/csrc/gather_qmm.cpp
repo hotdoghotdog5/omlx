@@ -20,7 +20,7 @@ namespace {
 using namespace mlx::core;
 
 bool row_contiguous(const array& arr) {
-  return arr.flags().row_contiguous && arr.strides(-1) == 1;
+  return arr.ndim() == 0 || (arr.flags().row_contiguous && arr.strides(-1) == 1);
 }
 
 struct Mxfp4BlocksVariant {
@@ -137,7 +137,8 @@ class Mxfp4GatherBlocksPrimitive : public Primitive {
     }
     if (x.ndim() != 3 || x.shape(1) != 1 || weight.ndim() != 3 ||
         scales.ndim() != 3 || block_meta.ndim() != 2 ||
-        block_meta.shape(1) != 3 || block_count.size() != 1) {
+        block_meta.shape(1) != 3 || block_count.ndim() > 1 ||
+        block_count.size() != 1) {
       return true;
     }
     if (!row_contiguous(x) || !row_contiguous(weight) ||
@@ -275,7 +276,7 @@ class Mxfp4GatherPairBlocksPrimitive : public Primitive {
     if (x.ndim() != 3 || x.shape(1) != 1 || weight0.ndim() != 3 ||
         scales0.ndim() != 3 || weight1.ndim() != 3 || scales1.ndim() != 3 ||
         block_meta.ndim() != 2 || block_meta.shape(1) != 3 ||
-        block_count.size() != 1) {
+        block_count.ndim() > 1 || block_count.size() != 1) {
       return true;
     }
     if (!row_contiguous(x) || !row_contiguous(weight0) ||
@@ -436,7 +437,8 @@ class AffineGatherBlocksPrimitive : public Primitive {
     }
     if (x.ndim() != 3 || x.shape(1) != 1 || weight.ndim() != 3 ||
         scales.ndim() != 3 || biases.ndim() != 3 || block_meta.ndim() != 2 ||
-        block_meta.shape(1) != 3 || block_count.size() != 1) {
+        block_meta.shape(1) != 3 || block_count.ndim() > 1 ||
+        block_count.size() != 1) {
       return true;
     }
     if (!row_contiguous(x) || !row_contiguous(weight) ||
@@ -595,7 +597,8 @@ class AffineGatherPairBlocksPrimitive : public Primitive {
     if (x.ndim() != 3 || x.shape(1) != 1 || weight0.ndim() != 3 ||
         scales0.ndim() != 3 || biases0.ndim() != 3 || weight1.ndim() != 3 ||
         scales1.ndim() != 3 || biases1.ndim() != 3 || block_meta.ndim() != 2 ||
-        block_meta.shape(1) != 3 || block_count.size() != 1) {
+        block_meta.shape(1) != 3 || block_count.ndim() > 1 ||
+        block_count.size() != 1) {
       return true;
     }
     if (!row_contiguous(x) || !row_contiguous(weight0) ||

@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 from ._version import __version__
+from .patches.deepseek_v41.tb3_codecs import apply_tb3_cli_flags_to_env
 from .torch_runtime import latest_transformers, torch_runtime
 
 
@@ -368,6 +369,8 @@ def serve_command(args):
         "debug" if settings.server.log_level == "trace" else settings.server.log_level
     )
     # Only show access logs at trace level
+    from .http_protocol import OmLxH11Protocol, enable_listener_tcp_nodelay
+
     show_access_log = settings.server.log_level == "trace"
     uvicorn_config = uvicorn.Config(
         "omlx.server:app",
@@ -375,11 +378,15 @@ def serve_command(args):
         port=settings.server.port,
         log_level=uvicorn_level,
         access_log=show_access_log,
+        http=OmLxH11Protocol,
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     # Bind a socket per host so an occupied port fails fast before model preload.
     # uvicorn.Server.run(sockets=[...]) accepts a list and listens on all of them.
-    serve_sockets = [uvicorn_config.bind_socket()]
+    # Keep proto=0 and enable TCP_NODELAY on the listener (100% XNU inheritance as 4).
+    primary_sock = uvicorn_config.bind_socket()
+    enable_listener_tcp_nodelay(primary_sock)
+    serve_sockets = [primary_sock]
     for h in bind_hosts[1:]:
         extra_cfg = uvicorn.Config(
             "omlx.server:app",
@@ -387,12 +394,57 @@ def serve_command(args):
             port=settings.server.port,
             log_level=uvicorn_level,
             access_log=show_access_log,
+            http=OmLxH11Protocol,
         )
-        serve_sockets.append(extra_cfg.bind_socket())
+        extra_sock = extra_cfg.bind_socket()
+        enable_listener_tcp_nodelay(extra_sock)
+        serve_sockets.append(extra_sock)
 
     # Read by omlx.server at import time.
     if getattr(args, "headless", False):
         os.environ["OMLX_HEADLESS"] = "1"
+    if getattr(args, "opt_in_moe_k5_unnorm", False):
+        os.environ["OMLX_OPT_IN_MOE_K5_UNNORM"] = "1"
+        if getattr(args, "opt_in_moe_k5_specdec", False):
+            os.environ["OMLX_OPT_IN_MOE_K5_SPECDEC"] = "1"
+    elif getattr(args, "opt_in_moe_k5_specdec", False):
+        logging.getLogger("omlx.cli").warning(
+            "Ignoring --opt-in-moe-k5-specdec without --opt-in-moe-k5-unnorm "
+            "(fail-closed Track A k=6 retained)"
+        )
+    # Track B TB-2 segregated opt-in KV/Indexer codec flags (strictly OFF by default).
+    opt_kv_codec = getattr(args, "opt_in_kv_codec", "none")
+    opt_kv_rot_mode = getattr(args, "opt_in_kv_rot_mode", "b1_split_softmax")
+    opt_idx_turbo2 = bool(getattr(args, "opt_in_idx_turbo2", False))
+    if opt_kv_codec != "none":
+        os.environ["OMLX_V41_OPT_IN_KV_CODEC"] = str(opt_kv_codec)
+    if opt_kv_rot_mode != "b1_split_softmax":
+        os.environ["OMLX_V41_OPT_IN_KV_ROT_MODE"] = str(opt_kv_rot_mode)
+    if opt_idx_turbo2:
+        os.environ["OMLX_V41_OPT_IN_IDX_TURBO2"] = "1"
+    if opt_kv_codec != "none" or opt_kv_rot_mode != "b1_split_softmax" or opt_idx_turbo2:
+        from .patches.deepseek_v41.turbo_kv_codec import resolve_turbo_kv_codec_config
+
+        resolve_turbo_kv_codec_config(
+            opt_in_kv_codec=opt_kv_codec,
+            opt_in_kv_rot_mode=opt_kv_rot_mode,
+            opt_in_idx_turbo2=opt_idx_turbo2,
+        )
+    apply_tb3_cli_flags_to_env(args)
+
+    # TB-4 Track B opt-in flags (strictly OFF by default; never persisted to settings.json)
+    from .patches.deepseek_v41.tb4_opt_in import set_tb4_process_options
+
+    set_tb4_process_options(
+        opt_in_nondet_moe_combine=bool(
+            getattr(args, "opt_in_nondet_moe_combine", False)
+        ),
+        opt_in_ane_late_dense=bool(
+            getattr(args, "opt_in_ane_late_dense", False)
+        ),
+    )
+    if getattr(args, "opt_in_moe_w32_skip", False):
+        os.environ["OMLX_V41_OPT_IN_MOE_W32_SKIP"] = "1"
 
     try:
         # Import server and config after the port is known to be available.
@@ -1415,10 +1467,99 @@ Example directory structure:
         help="API key for authentication (required for non-loopback binds)",
     )
     serve_parser.add_argument(
+        "--opt-in-moe-w32-skip",
+        action="store_true",
+        default=False,
+        help="Track-B UP6-P4 opt-in dynamic MoE W2/W32 activation skip (nonzero tau_l, "
+        "s>=20%%). Strictly OFF by default; Track A keeps tau_l == 0.0 (Tier-0 Hq==0 only).",
+    )
+    serve_parser.add_argument(
         "--headless",
         action="store_true",
         help="Serve the inference and admin APIs without the web UI. "
         "Not saved to settings; same as OMLX_HEADLESS=1",
+    )
+    serve_parser.add_argument(
+        "--opt-in-moe-k5-unnorm",
+        action="store_true",
+        default=False,
+        help="Track B (TB-1) strictly opt-in bounded-KLD mode (OFF by default): "
+        "route k=5 unnormalized top-K MoE experts on DeepSeek-V4.1 R=1 decode "
+        "(0.000000%% Track A drift when omitted). Not saved to settings; same as "
+        "OMLX_OPT_IN_MOE_K5_UNNORM=1",
+    )
+    serve_parser.add_argument(
+        "--opt-in-moe-k5-specdec",
+        action="store_true",
+        default=False,
+        help="Track B (TB-1) secondary opt-in (OFF by default): also allow k=5 "
+        "unnormalized MoE routing on SpecDec R>=2 verify when "
+        "--opt-in-moe-k5-unnorm is active (per W0-TB1-TAU m_acc_cond gate). "
+        "Not saved to settings; same as OMLX_OPT_IN_MOE_K5_SPECDEC=1",
+    )
+    serve_parser.add_argument(
+        "--opt-in-kv-codec",
+        type=str,
+        choices=("none", "turbo_lloyd_3bit", "turbo_lloyd_2bit_unbiased"),
+        default="none",
+        help="Track B TB-2 opt-in SoA-128 KV codec (strictly OFF by default: none). "
+        "Same as OMLX_V41_OPT_IN_KV_CODEC.",
+    )
+    serve_parser.add_argument(
+        "--opt-in-kv-rot-mode",
+        type=str,
+        choices=("b1_split_softmax", "b2_woa_absorbed"),
+        default="b1_split_softmax",
+        help="Track B TB-2 rotated-domain attention mode (default: b1_split_softmax). "
+        "Same as OMLX_V41_OPT_IN_KV_ROT_MODE.",
+    )
+    serve_parser.add_argument(
+        "--opt-in-idx-turbo2",
+        action="store_true",
+        default=False,
+        help="Track B TB-2 opt-in SoA-128 2-bit indexer keys with Lyapunov recall gate "
+        "(strictly OFF by default). Same as OMLX_V41_OPT_IN_IDX_TURBO2=1.",
+    )
+    serve_parser.add_argument(
+        "--opt-in-engram-codec",
+        type=str,
+        choices=[
+            "none",
+            "fp6_e2m3_if_g2_fail",
+            "fp6_e2m3_nz",
+            "l1_lossless_l14_fp6_nz",
+            "fp6_sc127",
+            "q5_g256",
+            "q4_g64",
+            "m5eng_pq",
+        ],
+        default="none",
+        help="Track B (TB-3) opt-in bounded-KLD Engram codec (default: none, Track A untouched). "
+        "Not saved to settings.",
+    )
+    serve_parser.add_argument(
+        "--opt-in-moe-q3-g64",
+        action="store_true",
+        default=False,
+        help="Track B (TB-3) opt-in 3-bit affine g64 MoE compression for extreme multi-tenant "
+        "memory relief (221.4844 GiB exact MoE total, default: False, Track A untouched). "
+        "Not saved to settings.",
+    )
+    serve_parser.add_argument(
+        "--opt-in-nondet-moe-combine",
+        action="store_true",
+        default=False,
+        help="Track B TB-4 opt-in (default: off): non-deterministic FP32 atomic W2 "
+        "accumulate (B_n=1 for M<=1024; N-band-ordered B_n=2 cols=2560 <=40 MiB SLC "
+        "for M<=4096; B_n=4 for M<=8192). Never enabled by default.",
+    )
+    serve_parser.add_argument(
+        "--opt-in-ane-late-dense",
+        action="store_true",
+        default=False,
+        help="Track B TB-4 opt-in (default: off): Dual-ANE T4 late-dense (L20..L39) "
+        "fallback strictly auto-OFF under CED; activates only on forced full-40L "
+        "L<=4096 or echo=True and never enables rejected a8_prefill.",
     )
 
     # Launch command
@@ -1669,6 +1810,12 @@ Example directory structure:
                 parser.error(
                     "--memory-guard off cannot be combined with "
                     "--memory-guard-gb (a custom ceiling needs the guard on)"
+                )
+            if getattr(args, "opt_in_moe_k5_specdec", False) and not getattr(
+                args, "opt_in_moe_k5_unnorm", False
+            ):
+                parser.error(
+                    "--opt-in-moe-k5-specdec requires --opt-in-moe-k5-unnorm"
                 )
             serve_command(args)
         elif args.command in {"start", "stop", "restart"}:

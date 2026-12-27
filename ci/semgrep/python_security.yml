@@ -1,0 +1,147 @@
+rules:
+  - id: omlx-py-subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: >-
+      subprocess call with shell=True enables shell command injection.
+      Pass an explicit argument list with shell=False.
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.run(..., shell=True, ...)
+          - pattern: subprocess.Popen(..., shell=True, ...)
+          - pattern: subprocess.call(..., shell=True, ...)
+          - pattern: subprocess.check_call(..., shell=True, ...)
+          - pattern: subprocess.check_output(..., shell=True, ...)
+          - pattern: subprocess.getoutput(...)
+          - pattern: subprocess.getstatusoutput(...)
+    metadata:
+      category: security
+      cwe: "CWE-78"
+
+  - id: omlx-py-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Dynamic code execution via eval() or exec() is forbidden.
+      Use ast.literal_eval() or an explicit parser instead.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+    metadata:
+      category: security
+      cwe: "CWE-95"
+
+  - id: omlx-py-yaml-unsafe-load
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Unsafe YAML deserialization can execute arbitrary Python objects.
+      Use yaml.safe_load() or pass Loader=yaml.SafeLoader/CSafeLoader.
+    pattern-either:
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.unsafe_load_all(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=CSafeLoader, ...)
+      - patterns:
+          - pattern: yaml.load_all(...)
+          - pattern-not: yaml.load_all(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load_all(..., Loader=yaml.CSafeLoader, ...)
+          - pattern-not: yaml.load_all(..., Loader=SafeLoader, ...)
+          - pattern-not: yaml.load_all(..., Loader=CSafeLoader, ...)
+    metadata:
+      category: security
+      cwe: "CWE-502"
+
+  - id: omlx-py-pickle-loads
+    languages: [python]
+    severity: ERROR
+    message: >-
+      pickle deserialization executes arbitrary code on untrusted input.
+      Use JSON or another safe serialization format.
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: _pickle.loads(...)
+      - pattern: _pickle.load(...)
+      - pattern: cPickle.loads(...)
+      - pattern: cPickle.load(...)
+    metadata:
+      category: security
+      cwe: "CWE-502"
+
+  - id: omlx-py-bare-except-pass
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Swallowing exceptions with bare/broad except ...: pass hides failures.
+      Handle the specific exception or let it propagate.
+    pattern-either:
+      - pattern: |
+          try:
+              ...
+          except:
+              pass
+      - pattern: |
+          try:
+              ...
+          except Exception:
+              pass
+      - pattern: |
+          try:
+              ...
+          except BaseException:
+              pass
+      - pattern: |
+          try:
+              ...
+          except Exception as $E:
+              pass
+    metadata:
+      category: correctness
+      cwe: "CWE-396"
+
+  - id: omlx-py-hardcoded-secret
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Possible hardcoded secret assignment. Load credentials from environment
+      variables or a protected secret store.
+    patterns:
+      - pattern-either:
+          - pattern: $VAR = "$VAL"
+          - pattern: $VAR = '$VAL'
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^(?:.*_)?(?:password|passwd|secret|api_key|apikey|access_token|auth_token|private_key|gitlab_api_token|client_secret)$
+      - metavariable-regex:
+          metavariable: $VAL
+          regex: ^(?![\s{<]*$)(?!your[-_])(?!example)(?!changeme)(?!placeholder)(?!dummy)(?!test[-_])[A-Za-z0-9+/=_\-:.!@#$%^&*]{8,}$
+    metadata:
+      category: security
+      cwe: "CWE-798"
+
+  - id: omlx-py-subprocess-command-injection
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Command execution via os.system/os.popen or dynamically formatted string
+      passed to subprocess risks command injection. Pass an argument list.
+    pattern-either:
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+      - pattern: subprocess.run(f"...", ...)
+      - pattern: subprocess.Popen(f"...", ...)
+      - pattern: subprocess.call(f"...", ...)
+      - pattern: subprocess.check_call(f"...", ...)
+      - pattern: subprocess.check_output(f"...", ...)
+      - pattern: subprocess.run($A + $B, ...)
+      - pattern: subprocess.Popen($A + $B, ...)
+      - pattern: subprocess.call($A + $B, ...)
+      - pattern: subprocess.check_output($A + $B, ...)
+    metadata:
+      category: security
+      cwe: "CWE-78"

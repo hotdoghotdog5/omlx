@@ -19,7 +19,7 @@ namespace {
 
 using namespace mlx::core;
 
-bool last_dim_contiguous(const array &arr) { return arr.strides(-1) == 1; }
+bool last_dim_contiguous(const array &arr) { return arr.ndim() == 0 || arr.strides(-1) == 1; }
 
 struct Qwen4QSASparseGQAParams {
   int B;

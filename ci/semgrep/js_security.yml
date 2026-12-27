@@ -1,0 +1,49 @@
+rules:
+  - id: omlx-js-innerhtml
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Assigning to innerHTML or outerHTML risks DOM XSS. Use textContent or
+      explicit safe DOM node construction.
+    pattern-either:
+      - pattern: $EL.innerHTML = $VAL
+      - pattern: $EL.outerHTML = $VAL
+    metadata:
+      category: security
+      cwe: "CWE-79"
+
+  - id: omlx-js-eval
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Dynamic code execution via eval() is forbidden.
+    pattern: eval(...)
+    metadata:
+      category: security
+      cwe: "CWE-95"
+
+  - id: omlx-js-new-function
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      Dynamic code generation via new Function() is equivalent to eval() and is
+      forbidden.
+    pattern-either:
+      - pattern: new Function(...)
+      - pattern: Function(...)
+    metadata:
+      category: security
+      cwe: "CWE-95"
+
+  - id: omlx-js-document-write
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      document.write()/writeln() risks DOM XSS and parser interference. Use DOM
+      APIs instead.
+    pattern-either:
+      - pattern: document.write(...)
+      - pattern: document.writeln(...)
+    metadata:
+      category: security
+      cwe: "CWE-79"

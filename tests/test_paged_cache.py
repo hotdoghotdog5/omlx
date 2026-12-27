@@ -1001,7 +1001,13 @@ class TestPagedCacheManager:
 
     @staticmethod
     def _register_tail(manager, parent_hash, tokens, hot=True):
-        tail_hash = compute_block_hash(parent_hash, tokens, model_name="test-model")
+        tail_hash = compute_block_hash(
+            parent_hash,
+            tokens,
+            model_name="test-model",
+            block_size=manager.block_size,
+            is_tail=(len(tokens) < manager.block_size),
+        )
         if hot:
             block = manager.allocate_block()
             block.block_hash = tail_hash

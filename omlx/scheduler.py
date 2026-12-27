@@ -17,11 +17,13 @@ import gc
 import importlib
 import inspect
 import logging
+import os
+import queue
 import threading
 import time
 from array import array
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Container
+from collections.abc import Callable, Collection, Container, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -54,6 +56,15 @@ from mlx_vlm.models import cache as _vlm_cache
 
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
+from .cache.hash_v2 import (
+    UnifiedPinAccountant,
+    apply_exact_undo_to_win_ring_state,
+    common_prefix_len_fast,
+    compute_exact_undo_plan,
+    decode_exact_undo_nm1,
+    dlpm_peek_priority_key,
+    encode_exact_undo_nm1,
+)
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
 from .cache.paged_cache import PagedCacheManager
 from .cache.pooling_delta import compact_pooling_cache_snapshot
@@ -62,6 +73,7 @@ from .cache.prefix_cache import (
     BlockAwarePrefixCache,
     cachelist_pm_member_plan,
 )
+from .cache.recovery import CacheRecoveryManager
 from .decode_activity import get_decode_activity
 from .exceptions import (
     InvalidRequestError,
@@ -210,22 +222,28 @@ def _apply_suppress_token_ids(logits: Any, suppress_token_ids: tuple[int, ...]) 
     return logits
 
 
+class _SuppressLogitsProcessor:
+    """Model-level token suppressor marked for vlm_mtp sampler folding."""
+
+    _omlx_suppress_processor: bool = True
+
+    def __init__(self, suppress_tuple: tuple[int, ...]) -> None:
+        self._suppress_tuple = suppress_tuple
+
+    def __call__(self, tokens: Any, logits: Any) -> Any:
+        return _apply_suppress_token_ids(logits, self._suppress_tuple)
+
+
 def _make_suppress_logits_processor(
     suppress_token_ids: set[int],
 ) -> Callable[[Any, Any], Any] | None:
     suppress_tuple = tuple(sorted(int(t) for t in suppress_token_ids))
     if not suppress_tuple:
         return None
-
-    def _suppress_logits(tokens: Any, logits: Any) -> Any:
-        return _apply_suppress_token_ids(logits, suppress_tuple)
-
     # Marker for _route_to_vlm_mtp: this model-level processor is the one
     # kind the vlm_mtp path reproduces on its own (folded into the sampler
     # via _make_suppressing_sampler), so it must not block routing.
-    _suppress_logits._omlx_suppress_processor = True  # type: ignore[attr-defined]
-
-    return _suppress_logits
+    return _SuppressLogitsProcessor(suppress_tuple)
 
 
 def _make_suppressing_sampler(
@@ -445,6 +463,138 @@ def _collect_mx_arrays(value, out: list[mx.array]) -> None:
             _collect_mx_arrays(item, out)
 
 
+_V41_MAX_PREFILL_CHUNK = 8192
+_V41_DEFAULT_PREFILL_CHUNK = 4096
+_V41_ADAPTIVE_KV_THROTTLE_BYTES = 40 * (1024**3)  # kAdaptiveM8192KvThrottleGiB = 40 GiB
+_V41_DECODE_STEP_CADENCE = 64
+
+
+def compute_v41_adaptive_prefill_chunk(
+    decode_active: bool,
+    active_kv_bytes: int,
+    remaining_tokens: int,
+    *,
+    multi_seq: bool = False,
+    tpot_budget_ms: float = 100.0,
+    est_ms_per_tok: float = 0.38,
+    prompt_tokens: int = 0,
+    num_running: int = 0,
+    num_prefilling: int = 0,
+    mode1_ready: bool = True,
+) -> int:
+    """Option 3B v3 + UP3-P4 Regime-Split DeepSeek-V4.1 prefill chunking policy (`O3B-P5` / `RT2-D5-02`):
+      - Regime 1 (Cold-Batch Packed Wave, `num_running == 0` or `prefilling / total > 0.5`):
+          * Uncontended with `active_kv <= 40 GiB` and `(not multi_seq or mode1_ready)`: `M = 8192`
+          * Otherwise: `M_total = 4096` (ZERO `M_c -> 256` collapse; NO `G=4` escape hatch!)
+      - Regime 2 (Staggered with active decode):
+          * `ctx <= 64K`: `M_total = 1024`
+          * `ctx > 64K` (`> 100K`): `M_total = 512` (NEVER collapses to `256`!)
+    """
+    del tpot_budget_ms, est_ms_per_tok
+    # S2-M2: When another engine is decoding (`decode_active=True` with `num_running=0`),
+    # stay in contended Regime 2 (1024/512) instead of treating it as an uncontended cold wave!
+    eff_running = max(int(num_running), 1 if decode_active else 0)
+    total_active = eff_running + int(num_prefilling)
+    in_cold_wave = (not decode_active) or (
+        int(num_running) > 0
+        and int(num_prefilling) > 0
+        and total_active > 0
+        and (int(num_prefilling) / total_active) > 0.5
+    )
+    if not in_cold_wave:
+        ctx_len = max(int(prompt_tokens), int(remaining_tokens))
+        cap = 1024 if ctx_len <= 65536 else 512
+    elif not decode_active and active_kv_bytes <= _V41_ADAPTIVE_KV_THROTTLE_BYTES and (not multi_seq or mode1_ready):
+        cap = _V41_MAX_PREFILL_CHUNK
+    else:
+        cap = _V41_DEFAULT_PREFILL_CHUNK
+    if remaining_tokens > 0:
+        return min(cap, int(remaining_tokens))
+    return cap
+
+
+def build_v41_multiseq_meta(
+    seq_lens: list[int],
+    seq_start_pos: list[int],
+    slot_ids: list[int],
+    emit_logit_mask: list[int] | None = None,
+    *,
+    chunk_cap: int = _V41_DEFAULT_PREFILL_CHUNK,
+    skip_logits: bool = False,
+    has_image_tokens: bool = False,
+) -> dict[str, Any]:
+    """Build canonical MultiSeqMeta payload matching v41_metal41_abi.h::MultiSeqMeta."""
+    num_seqs = len(seq_lens)
+    if num_seqs == 0 or num_seqs > 256:
+        raise ValueError(f"MultiSeqMeta num_seqs out of bounds: {num_seqs}")
+    if chunk_cap > _V41_MAX_PREFILL_CHUNK:
+        raise ValueError(f"MultiSeqMeta chunk_cap exceeds 8192: {chunk_cap}")
+    if len(seq_start_pos) != num_seqs or len(slot_ids) != num_seqs:
+        raise ValueError("MultiSeqMeta sequence metadata length mismatch")
+    if emit_logit_mask is not None and len(emit_logit_mask) != num_seqs:
+        raise ValueError("MultiSeqMeta emit_logit_mask length mismatch")
+
+    seq_id: list[int] = []
+    tok_in_seq: list[int] = []
+    seq_offset: list[int] = []
+    eff_emit: list[int] = []
+    total = 0
+    for s in range(num_seqs):
+        ln = int(seq_lens[s])
+        sl = int(slot_ids[s])
+        if sl < 0 or sl >= 256:
+            raise ValueError(f"MultiSeqMeta slot_id out of bounds: {sl}")
+        if total + ln > chunk_cap:
+            raise ValueError(
+                f"MultiSeqMeta total_tokens {total + ln} exceeds chunk_cap {chunk_cap}"
+            )
+        seq_offset.append(total)
+        seq_id.extend([s] * ln)
+        tok_in_seq.extend(range(ln))
+        eff_emit.append(
+            0 if skip_logits else (int(emit_logit_mask[s]) if emit_logit_mask is not None else 1)
+        )
+        total += ln
+    return {
+        "num_seqs": num_seqs,
+        "total_tokens": total,
+        "chunk_cap": int(chunk_cap),
+        "flags": (1 if skip_logits else 0) | (2 if has_image_tokens else 0),
+        "seq_id": seq_id,
+        "tok_in_seq": tok_in_seq,
+        "slot_id": [int(x) for x in slot_ids],
+        "seq_offset": seq_offset,
+        "seq_len": [int(x) for x in seq_lens],
+        "seq_start_pos": [int(x) for x in seq_start_pos],
+        "emit_logit_mask": eff_emit,
+    }
+
+
+def _is_v41_native_resident_cache(cache_obj) -> bool:
+    """True when a cache object is resident in native Metal 4.1 BatchedV41StatePool.
+
+    Preserves ``_v41_native_statepool=True`` check (test_v3_p8_mhc_sched_multiseq.py:567)
+    and also detects per-slot native handles (``_v41_native_slot_id`` / ``_v41_native_slot_ids``)
+    across single-row caches and batched ``_rows`` wrappers (UP3-P1 / F-PRE-2).
+    """
+    if getattr(cache_obj, "_v41_native_statepool", False):
+        return True
+    rows = getattr(cache_obj, "_rows", None)
+    items = rows if rows is not None else (cache_obj,)
+    return any(
+        getattr(r, "_v41_native_slot_id", None) is not None
+        or bool(getattr(r, "_v41_native_slot_ids", None))
+        for r in items
+    )
+
+
+def _has_native_dirty_v41_rows(layer: Any) -> bool:
+    """Return True if a DeepseekV41Cache layer or any child row stays GPU-resident."""
+    if getattr(layer, "_v41_native_dirty", False):
+        return True
+    rows = getattr(layer, "_rows", None)
+    return bool(rows) and any(getattr(r, "_v41_native_dirty", False) for r in (rows or ()))
+
 def _eval_generation_batch_cache(batch_generator) -> int:
     generation_batch = getattr(batch_generator, "_generation_batch", None)
     prompt_cache = getattr(generation_batch, "prompt_cache", None)
@@ -452,6 +602,21 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         return 0
     arrays: list[mx.array] = []
     for cache in prompt_cache:
+        # Pillar 8 / UP3-P1 (F-PRE-2): native BatchedV41StatePool handles stay resident on GPU
+        if _is_v41_native_resident_cache(cache):
+            continue
+        if _has_native_dirty_v41_rows(cache):
+            rows = getattr(cache, "_rows", None)
+            if rows:
+                for row in rows:
+                    if getattr(row, "_v41_native_statepool", False) or getattr(
+                        row, "_v41_native_dirty", False
+                    ):
+                        continue
+                    row_state = getattr(row, "state", None)
+                    if row_state is not None:
+                        _collect_mx_arrays(row_state, arrays)
+            continue
         state = getattr(cache, "state", None)
         if state is not None:
             _collect_mx_arrays(state, arrays)
@@ -790,6 +955,9 @@ def _unregister_uid_row(model, uid) -> None:
     until FIFO eviction; the bounded size stays as the backstop."""
     with _uid_row_registry_lock:
         _uid_row_registry.pop((id(model), uid), None)
+    skip_lp = getattr(model, "_omlx_skip_logprobs_uids", None)
+    if skip_lp is not None:
+        skip_lp.discard(uid)
 
 
 def _unregister_uid_rows_for_model(model) -> None:
@@ -804,6 +972,9 @@ def _unregister_uid_rows_for_model(model) -> None:
     with _uid_row_registry_lock:
         for key in [key for key in _uid_row_registry if key[0] == model_id]:
             del _uid_row_registry[key]
+    skip_lp = getattr(model, "_omlx_skip_logprobs_uids", None)
+    if skip_lp is not None:
+        skip_lp.clear()
 
 
 def _row_drifted(current_lps, expected_lps) -> bool:
@@ -957,7 +1128,18 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    return _original_generation_batch_step(self)
+    from . import telemetry_opt210 as _opt210
+
+    _step_t0 = time.perf_counter()
+    result = _original_generation_batch_step(self)
+    _step_ms = (time.perf_counter() - _step_t0) * 1000.0
+    _opt210.on_standard_step_commit(
+        batch_size=len(self.uids),
+        step_ms=_step_ms,
+        uids=self.uids,
+        tokens=result[0],
+    )
+    return result
 
 
 GenerationBatch._omlx_realign_rows = _omlx_realign_generation_batch_rows
@@ -1179,7 +1361,26 @@ def _patched_merge_caches(caches):
 
 
 def _eval_cache_layer(layer: Any) -> None:
-    """Materialize a merged or joined layer and flush the pool of its donors."""
+    """Materialize a merged or joined layer and flush the pool of its donors.
+
+    Inspects `layer._rows` per-row so multi-row DeepseekV41Cache objects (whose
+    outer `_v41_native_dirty` is False) never call `layer.state` -> `_materialize()`
+    -> `_sync_from_native()`.
+    """
+    if _has_native_dirty_v41_rows(layer):
+        rows = getattr(layer, "_rows", None)
+        if rows:
+            for row in rows:
+                if getattr(row, "_v41_native_dirty", False):
+                    continue
+                try:
+                    row_state = row.state
+                except (AttributeError, NotImplementedError):
+                    row_state = None
+                if row_state is not None:
+                    mx.eval(row_state)
+        BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+        return
     try:
         state = layer.state
     except (AttributeError, NotImplementedError):
@@ -1389,6 +1590,26 @@ except ImportError:
 # for concurrent VLM requests.
 # ---------------------------------------------------------------------------
 _original_ppb_prompt = PromptProcessingBatch.prompt
+_original_ppb_generate = PromptProcessingBatch.generate
+
+
+def _finalize_unpadded_v41_caches(prompt_cache: Any) -> None:
+    """Finalize DeepseekV41Cache metadata on unpadded batches (mlx-lm#2023 + 966f9c1).
+
+    Covers all 4 unpadded paths (`max_padding == 0` in prompt() plus 1-token prompt,
+    handoff, and 1-token late-join paths in generate()) without materializing GPU state.
+    """
+    if not prompt_cache:
+        return
+    for cache_layer in prompt_cache:
+        if (
+            hasattr(cache_layer, "finalize")
+            and (
+                getattr(cache_layer, "_v41_native_dirty", False)
+                or hasattr(cache_layer, "_v41_native_slot_id")
+            )
+        ):
+            cache_layer.finalize()
 
 
 def _prepare_mrope_prompt(self):
@@ -1406,13 +1627,32 @@ def _patched_ppb_prompt(self, tokens):
     _prepare_mrope_prompt(self)
     # Late-bound so model patches can swap the loop under this wrapper.
     with _mtp_priming.prefill_scope(self.model, self.uids, tokens, self.prompt_cache):
-        return PromptProcessingBatch._omlx_base_prompt(self, tokens)
+        res = PromptProcessingBatch._omlx_base_prompt(self, tokens)
+    if tokens:
+        lengths = [len(p) for p in tokens]
+        max_len = max(lengths)
+        if all(ln == max_len for ln in lengths):
+            _finalize_unpadded_v41_caches(getattr(self, "prompt_cache", None))
+    return res
+
+
+def _patched_ppb_generate(self, tokens):
+    # Cover all 3 generate() unpadded paths (1-token prompt, handoff, 1-token join).
+    is_unpadded = bool(tokens) and (
+        all(len(t) <= 1 for t in tokens)
+        or len({len(t) for t in tokens}) == 1
+    )
+    gen_batch = _original_ppb_generate(self, tokens)
+    if is_unpadded:
+        _finalize_unpadded_v41_caches(getattr(gen_batch, "prompt_cache", None))
+    return gen_batch
 
 
 PromptProcessingBatch._omlx_base_prompt = _original_ppb_prompt
 PromptProcessingBatch._omlx_before_prompt = _prepare_mrope_prompt
 PromptProcessingBatch._omlx_prompt_wrapper = _patched_ppb_prompt
 PromptProcessingBatch.prompt = _patched_ppb_prompt
+PromptProcessingBatch.generate = _patched_ppb_generate
 
 
 # Cache class names known to be sliceable (no boundary snapshots needed).
@@ -2031,6 +2271,54 @@ def _takes_next_prefill_tokens(prefill_model: Any) -> bool:
         return False
 
 
+def _takes_ced_snapshot_guard(prefill_model: Any) -> bool:
+    """Whether prefill_model accepts `ced_forbid_skip_for_prefix_snapshot` (directly or via **kwargs)."""
+    try:
+        params = inspect.signature(prefill_model).parameters
+    except (TypeError, ValueError):
+        return False
+    if "ced_forbid_skip_for_prefix_snapshot" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _has_legacy_ced_full_snapshot_boundary(
+    *,
+    boundary_enabled: bool,
+    chunk_start: int,
+    chunk_end: int,
+    total_length: int,
+    block_size: int,
+    tail_at: int | None = None,
+    system_at: int | None = None,
+) -> bool:
+    """UP3-P3: Return True when ANY legacy CED_FULL prefix-cache snapshot boundary b < total_L - 1 exists.
+
+    Guarantees exact_wedge never leaves win_ring[20..39] incomplete at any mid-prompt snapshot
+    boundary (including short prompts L <= 2,541 when block_size=256 or tail_at/system_at < L - 1).
+    """
+    if not boundary_enabled:
+        return False
+    total_len = int(total_length)
+    if total_len <= 1:
+        return False
+    if tail_at is not None and 0 < int(tail_at) < total_len:
+        return True
+    if system_at is not None and 0 < int(system_at) < total_len:
+        return True
+    bs = int(block_size)
+    if bs > 0 and bs < total_len:
+        return True
+    return bool(
+        int(chunk_start) < int(chunk_end) < total_len
+        and (
+            (bs > 0 and int(chunk_end) % bs == 0)
+            or (tail_at is not None and int(chunk_end) == int(tail_at))
+            or (system_at is not None and int(chunk_end) == int(system_at))
+        )
+    )
+
+
 def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_enabled: bool, block_size: int) -> int:
     """Size the prefill loops give the next chunk: the step, clamped to the next block boundary."""
     next_n = min(step_size, remaining)
@@ -2184,6 +2472,9 @@ class SchedulerOutput:
     # Whether this step ran a chunked-prefill forward. EngineCore ends a
     # decode burst after a slow one so queued admissions run first.
     ran_prefill_chunk: bool = False
+    # Bug #3: Whether this step executed speculative verification (forces
+    # max_steps=1 in EngineCore._step_burst so SSE chunks stream immediately).
+    is_speculative_step: bool = False
 
 
 class _ResumedStopSequences:
@@ -2567,6 +2858,31 @@ class Scheduler:
         # "RuntimeError: Already borrowed" from the HuggingFace tokenizers
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
+        self._tokenizer_pool: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._tokenizer_pool.put(self.tokenizer)
+        pool_target = max(
+            4, min(8, int(os.environ.get("OMLX_TOKENIZER_POOL_SIZE", "4")))
+        )
+        for _ in range(pool_target - 1):
+            try:
+                self._tokenizer_pool.put(copy.deepcopy(tokenizer))
+            except (TypeError, AttributeError):
+                break
+        self._admit_lock = threading.Lock()
+        self._active_ids: set[str] = set()
+        self._pending_ids: set[str] = set()
+        self._pending_reserved_by_id: dict[str, int] = {}
+        self._pending_waiting_count: int = 0
+        self._pending_reserved_bytes: int = 0
+        self._aborted_before_admit: set[str] = set()
+        self._pending_adds: deque[tuple[Request, int]] = deque()
+        # O(1) scheduler hygiene state
+        self._uid_row_registry: dict[Any, int] = {}
+        self._uid_row_registry_ver: int = -1
+        self._cached_free_ram_gib: tuple[float, float | None] | None = None
+        self._cached_hot_cache_bytes: tuple[float, int] | None = None
+        self._admin_snapshot_dirty: bool = True
+        self._last_admin_sig: tuple[tuple[str, ...], tuple[str, ...]] | None = None
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
         serial_model_type = _serial_model_type(model)
@@ -2780,6 +3096,28 @@ class Scheduler:
         self._row_decode_acc: list[float] = [0.0, 0.0]
         self._prefill_hold_until: float = 0.0
         self._admit_prefill_next: bool = False
+        # Option 3B v3 (O3B-P5 + O3B-P6) DeepSeek-V4.1 Regime-Split Prefill Interleaver,
+        # ReservationFCFS + Easy Backfill queue, & host-RAM preemption tracking.
+        self._v41_prefill_interleaver: Any = None
+        self._v41_reservation_queue: Any = None
+        self._v41_req_id_map: dict[str, int] = {}
+        self._v41_next_native_req_id: int = 1
+        self._v41_prefill_jobs: dict[str, Any] = {}
+        self._v41_preempted_snapshots: dict[str, tuple[int, int]] = {}
+        self._v41_preempted_requests: dict[str, Any] = {}
+        self._v41_queued_for_kv: set[str] = set()
+        self._v41_kv_blocked_sig: tuple[Any, ...] | None = None
+        # UP4-P8: SmoothTokenFlow_EMA egress pacing + HierarchicalSFQDRRScheduler prefill fairness
+        self._v41_tokenflow_ema: Any = None
+        self._v41_hier_sfq_drr: Any = None
+        self._v41_last_hier_sfq_decision: Any = None
+        self._v41_last_tokenflow_drop_to_r1: bool = False
+        self._v41_last_tokenflow_k_dec: int = 1
+        self._v41_last_tokenflow_plans: dict[str, Any] = {}
+        self._v41_req_slot_map: dict[str, int] = {}
+        # S-0043 #1 compatibility aliases pointing to the unified _admit_lock SPSC mailbox
+        self._pending_adds_lock = self._admit_lock
+        self._pending_admit_ids = self._pending_ids
         # Chunked-prefill forwards run so far; step() reports whether it ran one.
         self._prefill_forwards: int = 0
         # Measured throughputs feeding the adaptive fairness constants.
@@ -2844,6 +3182,8 @@ class Scheduler:
         # Always maintained (int32 arrays, maxlen=4) so large re-prefills
         # can log their divergence point at INFO (#2333).
         self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        self._pin_accountant = UnifiedPinAccountant()
+        self._exact_undo_sidecars: dict[str, bytes] = {}
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -2978,6 +3318,12 @@ class Scheduler:
                 paged_cache_manager=self.paged_cache_manager,
                 gdn_ssd_split_enabled=self.config.gdn_ssd_split_enabled,
             )
+            _v41_bind_eng = self._v41_native_engine()
+            if _v41_bind_eng is not None and hasattr(
+                _v41_bind_eng, "bind_v41_prefix_cache"
+            ):
+                with suppress(Exception):
+                    _v41_bind_eng.bind_v41_prefix_cache(self.block_aware_cache)
 
             # Initialize paged SSD cache. If the backing directory is not
             # usable (for example, an external cache drive is disconnected),
@@ -3290,40 +3636,41 @@ class Scheduler:
         self._store_cache_thread_id = threading.get_ident()
         block_table = None
         try:
-            # Hold _mx_buffer_access_lock across the worker's mx-buffer
-            # access. store_cache eventually drives _extract_tensor_bytes,
-            # which reads raw bytes via the buffer protocol; serializing
-            # against inference-thread mx.clear_cache / mx.synchronize calls
-            # prevents a SIGABRT when those reclaim the underlying Metal
-            # buffer pool mid-read (#1106).
+            # UP7-P5: Shrink _mx_buffer_access_lock strictly to the fast stream
+            # sync here. Per-tensor buffer-protocol copies inside
+            # paged_ssd_cache._extract_tensor_bytes acquire the lock only for
+            # the brief memoryview->bytes copy, never across SSD fetch_cache,
+            # serialization, hashing, or queue backpressure waits (#1106).
             with _mx_buffer_access_lock:
                 with self._phase_timer("store_cache_worker_sync"):
                     _safe_sync_stream(self._stream)
-                store_tail_terminal = getattr(
-                    intermediate_snapshots, "tail_terminal_token_count", None
-                ) == len(token_sequence_to_store)
-                block_table = self.block_aware_cache.store_cache(
+            store_tail_terminal = getattr(
+                intermediate_snapshots, "tail_terminal_token_count", None
+            ) == len(token_sequence_to_store)
+            if self.block_aware_cache is None:
+                return
+            block_table = self.block_aware_cache.store_cache(
+                request_id,
+                token_sequence_to_store,
+                cache_to_store,
+                model_cache_config=model_cache_config,
+                boundary_snapshots=intermediate_snapshots,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+                hot_cache_write_back=hot_cache_write_back,
+                _store_tail_terminal=store_tail_terminal,
+            )
+            if system_store is not None:
+                # Before the release below, so the shared blocks stay pinned.
+                self._store_system_prefix(
                     request_id,
-                    token_sequence_to_store,
-                    cache_to_store,
-                    model_cache_config=model_cache_config,
-                    boundary_snapshots=intermediate_snapshots,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                    hot_cache_write_back=hot_cache_write_back,
-                    _store_tail_terminal=store_tail_terminal,
+                    system_store,
+                    extra_keys,
+                    extra_key_token_start,
+                    extra_key_ranges,
+                    hot_cache_write_back,
                 )
-                if system_store is not None:
-                    # Before the release below, so the shared blocks stay pinned.
-                    self._store_system_prefix(
-                        request_id,
-                        system_store,
-                        extra_keys,
-                        extra_key_token_start,
-                        extra_key_ranges,
-                        hot_cache_write_back,
-                    )
         finally:
             if block_table is None and self.paged_cache_manager is not None:
                 block_table = self.paged_cache_manager.get_block_table(request_id)
@@ -3888,13 +4235,14 @@ class Scheduler:
         elif hasattr(self.tokenizer, "eot_token") and self.tokenizer.eot_token:
             # Encode the string value if eot_token_id isn't directly exposed
             try:
-                encoded = self.tokenizer.encode(
-                    self.tokenizer.eot_token, add_special_tokens=False
-                )
+                with self._checkout_tokenizer() as tok:
+                    encoded = tok.encode(
+                        self.tokenizer.eot_token, add_special_tokens=False
+                    )
                 if encoded:
                     stop_tokens.update(encoded)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to encode eot_token: %s", exc)
 
         # Read additional EOS tokens from generation_config.json.
         # Some models (e.g. GLM-4.6V) define multiple EOS tokens there
@@ -4001,7 +4349,8 @@ class Scheduler:
         so protocol parsers can handle them channel-aware, but XTC must still
         protect them from diversity masking.
         """
-        tokens = self.tokenizer.encode("\n")
+        with self._checkout_tokenizer() as tok:
+            tokens = tok.encode("\n")
         tokens.extend(self._get_stop_tokens())
         if self._output_parser_factory is not None:
             tokens.extend(self._output_parser_factory.stop_token_ids)
@@ -4539,6 +4888,16 @@ class Scheduler:
 
     def _prefill_flat_overhead_enabled(self) -> bool:
         """Use shared flat-overhead accounting without changing Qwen4 route gates."""
+        # DEV-09: DeepSeek-V4.1 native Metal 4.1 executes inside pre-allocated Set-24 residency
+        # arenas with FP4 compressed KV (~890 B/tok), so always opt into flat-overhead accounting
+        # and avoid legacy discrete 1024/512 watermark tier clamping under aggressive guard tier.
+        if (
+            callable(getattr(self, "_is_deepseek_v41_model", None))
+            and self._is_deepseek_v41_model()
+            and callable(getattr(self, "_v41_native_engine", None))
+            and self._v41_native_engine() is not None
+        ):
+            return True
         monitor = getattr(self, "memory_monitor", None)
         checker = getattr(monitor, "uses_flat_overhead_accounting", None)
         if callable(checker):
@@ -4918,7 +5277,8 @@ class Scheduler:
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
 
-            _pre_active, _, _pre_cpu = Scheduler._chunk_memory_sample()
+            _pre_active, _pre_total, _pre_cpu = Scheduler._chunk_memory_sample()
+            _pre_pool = max(0, _pre_total - _pre_active)
             # External prefill bypasses BatchGenerator, so it must establish
             # the per-engine stream context itself. Native lazy primitives
             # otherwise bind to the worker's unrelated default stream and can
@@ -4953,6 +5313,8 @@ class Scheduler:
                         )
                 if self._supports_skip_lm_head():
                     model_kwargs["skip_lm_head"] = True
+                if self._supports_skip_logits():
+                    model_kwargs["skip_logits"] = True
                 # Tell gather-ahead models which tokens come next. PLE starts
                 # the next chunk's rows; Engram starts its first table read,
                 # including on the final chunk so it can activate the carry.
@@ -5000,6 +5362,20 @@ class Scheduler:
                         else 0
                     )
                 chunk_start = base_size + processed_tokens
+                total_prompt_len = base_size + processed_tokens + remaining
+                if _takes_ced_snapshot_guard(prefill_model):
+                    model_kwargs["ced_total_prompt_len"] = total_prompt_len
+                    if _has_legacy_ced_full_snapshot_boundary(
+                        boundary_enabled=boundary_enabled,
+                        chunk_start=chunk_start,
+                        chunk_end=chunk_start + n_to_process,
+                        total_length=total_prompt_len,
+                        block_size=block_size,
+                        tail_at=locals().get("tail_at"),
+                        system_at=locals().get("system_at"),
+                    ):
+                        model_kwargs["ced_forbid_skip_for_prefix_snapshot"] = True
+                        model_kwargs["prefix_cache_snapshot"] = True
                 capture_from = self._dflash_prefill_capture(
                     request,
                     prefill_model,
@@ -5008,6 +5384,14 @@ class Scheduler:
                     model_kwargs,
                     first_chunk=processed_tokens == 0,
                 )
+                if (
+                    model_kwargs.get("skip_logits")
+                    and capture_from is None
+                    and not model_kwargs.get("return_hidden")
+                    and not model_kwargs.get("return_final_hidden")
+                    and not model_kwargs.get("save_verify_state")
+                ):
+                    model_kwargs["return_hidden_on_skip_logits"] = False
                 _bind_prefill_prompt_ids(self.model, request)
                 prefill_out = prefill_model(
                     input_arr[:, :n_to_process],
@@ -5016,18 +5400,30 @@ class Scheduler:
                 )
                 if capture_from is not None:
                     self._dflash_seed_prefill(
-                        request, prefill_out, capture_from, chunk_start + capture_from
+                        request,
+                        prefill_out,
+                        capture_from,
+                        chunk_start + capture_from,
+                        chunk_end=chunk_start + n_to_process,
                     )
-                mx.eval([c.state for c in prompt_cache])
+                _non_native_caches = [
+                    c.state for c in prompt_cache if not _is_v41_native_resident_cache(c)
+                ]
+                if _non_native_caches:
+                    mx.eval(_non_native_caches)
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
                     embeds_array = embeds_array[:, n_to_process:]
                     if extra_kwargs:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
-            _, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
+            _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
+            _post_pool = max(0, _post_total - _post_active)
+            _unowned_pool = self._unowned_pool_bytes(
+                n_to_process, _pre_pool, _post_pool
+            )
             # Charge the chunk everything it grew above live arrays, including
-            # the pool it filled, so the next chunk after a clear is priced.
+            # the pool it filled, while preserving _prefill_chunk_pool accounting.
             _throttle_pre = _pre_active + _pre_cpu
             _throttle_post = _post_total + max(_pre_cpu, _post_cpu)
             if Scheduler._qwen4_prefill_accounting_enabled(self):
@@ -5054,6 +5450,7 @@ class Scheduler:
                 kv_len=base_size + processed_tokens,
                 requested_step=prefill_step_size,
                 gathered_core=gathered_core,
+                unowned_pool_bytes=_unowned_pool,
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
             # Enforcer-requested hard-pressure drain. The flag's normal
@@ -5063,7 +5460,8 @@ class Scheduler:
             # reclaim request can never land before its abort escalation
             # (measured: aborts 0.1GB over the watermark with 3.7GB pooled).
             if self._consume_pressure_clear():
-                Scheduler._clear_cache(self)
+                if not Scheduler._clear_cache(self, blocking=False):
+                    self._pending_pressure_clear = True
 
             processed_tokens += n_to_process
 
@@ -5131,10 +5529,16 @@ class Scheduler:
                 Scheduler._clear_cache(self)
                 raise _PrefillAbortedError(abort_uids, processed_tokens)
 
-            # Reclaim Metal intermediates between prefill chunks.
-            Scheduler._clear_cache(self)
+            # Pillar 8 / D-0150 #4: Delegate inter-chunk Metal cache clear to
+            # _should_clear_after_chunk() while refreshing _current_usage_bytes().
+            self._current_usage_bytes()
+            if self._should_clear_after_chunk():
+                Scheduler._clear_cache(self)
             if vlm_embeds is None:
-                self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
+                self._accrue_decode_debt(
+                    time.perf_counter() - _trace_chunk_start,
+                    chunk_tokens=int(n_to_process),
+                )
             if getattr(request, "benchmark_trace", False):
                 _trace_total_ms = (
                     time.perf_counter() - _trace_chunk_start
@@ -5255,7 +5659,18 @@ class Scheduler:
         static_per_token = 0.0
         recent_reclaim = 0
         tracker = self._prefill_transient_tracker
-        if self.memory_monitor is not None:
+        _v41_native_active = (
+            callable(getattr(self, "_is_deepseek_v41_model", None))
+            and self._is_deepseek_v41_model()
+            and callable(getattr(self, "_v41_native_engine", None))
+            and self._v41_native_engine() is not None
+        )
+        if _v41_native_active:
+            # DEV-09: Native Metal 4.1 Set-24 S13 transient slope (192 KiB/tok) + true FP4
+            # compressed KV (890 B/tok = 56.96 KiB per 64-tok block vs 320 MiB uncompressed!).
+            static_per_token = float(192 * 1024 + 890)
+            per_token = static_per_token
+        elif self.memory_monitor is not None:
             static = self.memory_monitor.estimate_chunk_transient_bytes(
                 n_tokens,
                 kv_len + n_tokens,
@@ -5944,29 +6359,83 @@ class Scheduler:
             self, "_last_mlx_cache_memory_bytes", 0
         )
 
+    @contextmanager
+    def _checkout_tokenizer(self):
+        """Check out an exclusive deep-copied tokenizer from the bounded SimpleQueue pool."""
+        pool = getattr(self, "_tokenizer_pool", None)
+        if pool is None:
+            yield self.tokenizer
+            return
+        tok = pool.get()
+        try:
+            yield tok
+        finally:
+            pool.put(tok)
+
+    def _get_cached_free_ram_gib(self, *, ttl_s: float = 0.25) -> float | None:
+        """Return cached system free RAM (GiB) refreshed at most every `ttl_s` seconds."""
+        from .patches.deepseek_v41.metal41_engine import query_system_free_ram_gib
+
+        now = time.monotonic()
+        cached = getattr(self, "_cached_free_ram_gib", None)
+        if cached is not None and (now - cached[0]) < ttl_s:
+            return float(cached[1]) if cached[1] is not None else None
+        val = float(raw) if (raw := query_system_free_ram_gib()) is not None else None
+        self._cached_free_ram_gib = (now, val)
+        return val
+
+    def _invalidate_free_ram_cache(self) -> None:
+        self._cached_free_ram_gib = None
+
+    def _lookup_uid_row(self, uids: Sequence[Any], target_uid: Any) -> int | None:
+        """O(1) versioned UID -> row index lookup synced against the current batch uids."""
+        ver = len(uids)
+        sig = tuple(uids)
+        if getattr(self, "_uid_row_registry_sig", None) != sig or getattr(
+            self, "_uid_row_registry_ver", -1
+        ) != ver:
+            self._uid_row_registry = {u: i for i, u in enumerate(uids)}
+            self._uid_row_registry_sig = sig
+            self._uid_row_registry_ver = ver
+        val = self._uid_row_registry.get(target_uid)
+        return int(val) if val is not None else None
+
     def _hot_cache_cpu_bytes(self) -> int:
-        """Return serialized hot-cache bytes safe to exclude from phys guard."""
+        """Return serialized hot-cache bytes safe to exclude from phys guard (cached TTL)."""
+        now = time.monotonic()
+        cached = getattr(self, "_cached_hot_cache_bytes", None)
+        if cached is not None and (now - cached[0]) < 0.25:
+            return int(cached[1])
         config = getattr(self, "config", None)
         budget = getattr(config, "hot_cache_budget", None)
         if budget is not None:
             try:
-                return max(0, int(getattr(budget, "total_bytes", 0)))
+                val = max(0, int(getattr(budget, "total_bytes", 0)))
+                self._cached_hot_cache_bytes = (now, val)
+                return val
             except Exception:
                 logger.debug("Failed to read shared hot-cache byte budget")
+                self._cached_hot_cache_bytes = (now, 0)
                 return 0
 
         manager = getattr(self, "paged_ssd_cache_manager", None)
         if manager is None:
+            self._cached_hot_cache_bytes = (now, 0)
             return 0
 
         try:
             stats = manager.get_stats()
-            return max(0, int(getattr(stats, "hot_cache_size_bytes", 0)))
+            val = max(0, int(getattr(stats, "hot_cache_size_bytes", 0)))
+            self._cached_hot_cache_bytes = (now, val)
+            return val
         except Exception:
             try:
-                return max(0, int(getattr(manager, "_hot_cache_total_bytes", 0)))
+                val = max(0, int(getattr(manager, "_hot_cache_total_bytes", 0)))
+                self._cached_hot_cache_bytes = (now, val)
+                return val
             except Exception:
                 logger.debug("Failed to read local hot-cache byte counter")
+                self._cached_hot_cache_bytes = (now, 0)
                 return 0
 
     def _reserve_qsa_index_capacity(self, cache_list: Any, tokens: int) -> int:
@@ -6133,12 +6602,29 @@ class Scheduler:
             hot_cache_bytes = hot_cache_cpu_bytes()
         else:
             hot_cache_bytes = Scheduler._hot_cache_cpu_bytes(self)
+        native_v41_bytes = self._native_v41_resident_bytes()
         phys = (
             int(get_phys_footprint())
             - unreleased_graphics_bytes(active + cache, fresh=refresh_mlx_active)
             - hot_cache_bytes
         )
-        return max(active, phys, 0)
+        return max(active + native_v41_bytes, phys, 0)
+
+    def _native_v41_resident_bytes(self) -> int:
+        """Return native Metal 4.1 wired residency bytes when bound on the model."""
+        model = getattr(self, "model", None)
+        for target in (model, getattr(model, "language_model", None), getattr(model, "_language_model", None)):
+            if target is None:
+                continue
+            fn = getattr(target, "native_metal41_resident_bytes", None)
+            if callable(fn):
+                try:
+                    raw = fn()
+                    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                        return raw
+                except Exception:
+                    pass
+        return 0
 
     def get_active_hot_cache_block_hashes(self) -> set[bytes]:
         """Return hot-cache block hashes owned by admitted or queued requests."""
@@ -6214,6 +6700,16 @@ class Scheduler:
         if end <= keep_from:
             return None
         model_kwargs["capture_layer_ids"] = list(drafter.target_layer_ids)
+        if (
+            getattr(drafter, "kind", None) == "dspine"
+            and os.environ.get("OMLX_DSPINE_CED_FIX", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        ):
+            ced_win_raw = os.environ.get("OMLX_DSPINE_CED_CAPTURE_WINDOW", "2048").strip()
+            ced_win = min(drafter.window, int(ced_win_raw)) if ced_win_raw else drafter.window
+            ced_keep_from = len(request.prompt_token_ids) - ced_win
+            if end > ced_keep_from:
+                model_kwargs["ced_capture_tail"] = end - max(start, ced_keep_from)
         return max(0, keep_from - start)
 
     def _dflash_prepare_request(self, request: "Request", cached: int) -> None:
@@ -6226,20 +6722,52 @@ class Scheduler:
         drafter = _block_drafter_for(self.model)
         if drafter is None or getattr(request, "vlm_extra_keys_for_cache", None):
             return
+        attach_store = getattr(drafter, "attach_ring_store", None)
+        if callable(attach_store) and self.config.paged_ssd_cache_dir:
+            attach_store(Path(self.config.paged_ssd_cache_dir) / "dspine_rings")
+        register = getattr(drafter, "register_request_tokens", None)
+        if callable(register):
+            register(request.request_id, request.prompt_token_ids)
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
                 request.request_id, request.prompt_token_ids, cached
             )
 
     def _dflash_seed_prefill(
-        self, request: "Request", output: Any, keep_from: int, position: int
+        self,
+        request: "Request",
+        output: Any,
+        keep_from: int,
+        position: int,
+        *,
+        chunk_end: int | None = None,
     ) -> None:
         drafter = _block_drafter_for(self.model)
         hidden = getattr(output, "hidden_states", None)
         if drafter is None or not hidden:
             return
+        # DeepSeek-V4.1's _layer_capture_output appends a stand-in head hidden
+        # after the requested taps (matching batch_generator._call_backbone_impl's
+        # hidden[:-1] contract); strip that trailing entry here as well.
+        if (
+            isinstance(hidden, (list, tuple))
+            and len(hidden) == len(drafter.target_layer_ids) + 1
+        ):
+            hidden = list(hidden[:-1])
+        # Under CED prefill, decoder-only capture returns only the trailing tail
+        # rows ending at chunk_end (rather than the full chunk from chunk_start).
+        slice_from = keep_from
+        seed_pos = position
+        if chunk_end is not None and hidden:
+            h_len = int(hidden[0].shape[1])
+            actual_start = int(chunk_end) - h_len
+            if actual_start > (position - keep_from):
+                slice_from = max(0, position - actual_start)
+                seed_pos = actual_start + slice_from
+        if hidden and slice_from >= int(hidden[0].shape[1]):
+            return
         drafter.seed_request(
-            request.request_id, [layer[:, keep_from:] for layer in hidden], position
+            request.request_id, [layer[:, slice_from:] for layer in hidden], seed_pos
         )
 
     def _dflash_bind_uid(self, request_id: str, uid: int) -> None:
@@ -6260,6 +6788,9 @@ class Scheduler:
         self._throttle_notified_requests.discard(request_id)
         self._clear_memory_admission_blocker(request_id)
         self._clear_store_cache_admission_blocker(request_id)
+        if getattr(self, "_v41_reservation_queue", None) is not None or request_id in getattr(self, "_v41_req_id_map", {}):
+            self.v41_release_reservation(request_id)
+        self._v41_kv_blocked_sig = None
 
     def _note_memory_admission_progress(self, now: float | None = None) -> None:
         """Restart the memory admission timeout after completed work."""
@@ -6416,23 +6947,36 @@ class Scheduler:
             return False
         return current >= self._memory_limit_bytes
 
-    def _clear_cache(self) -> None:
-        """Clear the Metal pool and account for flat-overhead buffers that may return."""
-        tracker = getattr(self, "_prefill_transient_tracker", None)
-        track = (
-            tracker is not None
-            and Scheduler._prefill_flat_overhead_enabled(self)
-        )
-        # The pool size is exact at clear time. The kernel footprint lags the
-        # release, so a footprint delta read here can miss the whole pool.
-        pooled = int(mx.get_cache_memory())
-        residual = _graphics_residual() if pooled > 0 else None
-        _sync_and_clear_cache(self._stream)
-        if residual is not None:
-            Scheduler._note_pool_release(self, residual)
-        self._prefill_chunk_pool = None
-        if track:
-            tracker.record_flat_reclaim(max(0, pooled))
+    def _clear_cache(self, *, blocking: bool = True) -> bool:
+        """Clear the Metal pool and account for flat-overhead buffers that may return.
+
+        When ``blocking=False`` (used at hard-pressure drain points so a held
+        ``_mx_buffer_access_lock`` never stalls or starves the scheduler loop),
+        returns ``False`` without clearing if the lock is currently busy so the
+        caller can re-arm ``_pending_pressure_clear``.
+        """
+        acquired = _mx_buffer_access_lock.acquire(blocking=blocking)
+        if not acquired:
+            return False
+        try:
+            tracker = getattr(self, "_prefill_transient_tracker", None)
+            track = (
+                tracker is not None
+                and Scheduler._prefill_flat_overhead_enabled(self)
+            )
+            # The pool size is exact at clear time. The kernel footprint lags the
+            # release, so a footprint delta read here can miss the whole pool.
+            pooled = int(mx.get_cache_memory())
+            residual = _graphics_residual() if pooled > 0 else None
+            _sync_and_clear_cache(self._stream)
+            if residual is not None:
+                Scheduler._note_pool_release(self, residual)
+            self._prefill_chunk_pool = None
+            if track:
+                tracker.record_flat_reclaim(max(0, pooled))
+            return True
+        finally:
+            _mx_buffer_access_lock.release()
 
     # Matches ProcessMemoryEnforcer._POOL_RECLAIM_FLOOR.
     _PRE_STORE_POOL_CLEAR_FLOOR_BYTES = 2 * 1024**3
@@ -6555,7 +7099,10 @@ class Scheduler:
         if (
             MemoryMonitor is not None
             and isinstance(monitor, MemoryMonitor)
-            and monitor.uses_flat_overhead_accounting()
+            and (
+                monitor.uses_flat_overhead_accounting()
+                or Scheduler._prefill_flat_overhead_enabled(self)
+            )
         ):
             min_chunk = max(1, self._prefill_min_chunk_tokens)
             representative = n_tokens >= min_chunk and not (
@@ -6675,10 +7222,19 @@ class Scheduler:
             try:
                 call = getattr(type(self.model), "__call__", None)
                 capability = getattr(self.model, "supports_skip_lm_head", None)
+                lm = getattr(self.model, "language_model", None) or getattr(
+                    self.model, "_language_model", None
+                )
+                lm_cap = getattr(lm, "supports_skip_lm_head", None) if lm is not None else None
+                params = inspect.signature(call).parameters if call is not None else {}
                 supported = bool(
                     capability is not False
-                    and call is not None
-                    and "skip_lm_head" in inspect.signature(call).parameters
+                    and (
+                        capability is True
+                        or lm_cap is True
+                        or "skip_lm_head" in params
+                        or "skip_logits" in params
+                    )
                 )
             except Exception:
                 supported = False
@@ -6689,6 +7245,86 @@ class Scheduler:
                     "vocabulary projection deferred to first decode step."
                 )
         return supported
+
+    def _supports_skip_logits(self) -> bool:
+        """Whether the model or its language_model accepts skip_logits directly."""
+        supported = getattr(self, "_skip_logits_supported", None)
+        if supported is None:
+            try:
+                supported = False
+                for target in (
+                    self.model,
+                    getattr(self.model, "language_model", None),
+                    getattr(self.model, "_language_model", None),
+                ):
+                    if target is None:
+                        continue
+                    if getattr(target, "supports_skip_lm_head", None) is True:
+                        supported = True
+                        break
+                    call = getattr(type(target), "__call__", None)
+                    if call is not None:
+                        sig = inspect.signature(call)
+                        if "skip_logits" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            if self._is_deepseek_v41_model():
+                                supported = True
+                                break
+            except Exception:
+                supported = False
+            self._skip_logits_supported = supported
+        return supported
+
+    def _is_deepseek_v41_model(self) -> bool:
+        """Detect DeepSeek-V4.1 model instances for v3 adaptive chunking & MultiSeqMeta."""
+        cached = getattr(self, "_cached_is_deepseek_v41", None)
+        if cached is not None:
+            return cached
+        model = getattr(self, "model", None)
+        mtype = str(
+            getattr(model, "model_type", "")
+            or getattr(getattr(model, "config", None), "model_type", "")
+            or getattr(getattr(model, "args", None), "model_type", "")
+            or ""
+        ).lower()
+        name = str(getattr(getattr(self, "config", None), "model_name", "") or "").lower()
+        result = ("deepseek_v41" in mtype) or ("deepseek-v4.1" in name) or ("deepseek_v41" in name)
+        self._cached_is_deepseek_v41 = result
+        return result
+
+    def _estimate_active_kv_bytes(self) -> int:
+        """Estimate live resident KV bytes across active running/prefilling requests."""
+        monitor = getattr(self, "memory_monitor", None)
+        if monitor is not None and hasattr(monitor, "estimate_resident_kv_bytes"):
+            try:
+                total = 0
+                for req in list(getattr(self, "running", {}).values()):
+                    seq_len = int(getattr(req, "num_tokens", 0) or 0)
+                    if seq_len > 0:
+                        total += int(monitor.estimate_resident_kv_bytes(seq_len))
+                for item in list(getattr(self, "prefilling", []) or []):
+                    req = getattr(item, "request", item)
+                    rid_pf = getattr(req, "request_id", None)
+                    # B-M2: self.prefilling holds Request objects; look up tokens_processed in _prefill_states!
+                    pf_st = (
+                        getattr(self, "_prefill_states", {}).get(rid_pf)
+                        if rid_pf is not None
+                        else None
+                    )
+                    toks_proc = (
+                        int(getattr(pf_st, "tokens_processed", 0) or 0)
+                        if pf_st is not None
+                        else int(getattr(item, "tokens_processed", 0) or 0)
+                    )
+                    seq_len = int(getattr(req, "cached_tokens", 0) or 0) + toks_proc
+                    if seq_len > 0:
+                        total += int(monitor.estimate_resident_kv_bytes(seq_len))
+                return max(0, total)
+            except Exception:
+                pass
+        return 0
 
     def _maybe_record_fixed_state_bytes(self, cache_list: Any) -> None:
         """Measure the GDN/Mamba fixed recurrent-state footprint once.
@@ -6896,8 +7532,14 @@ class Scheduler:
         prefill throughput, so the victim's stall stays ~constant in wall
         time across machines and model sizes. Falls back to a fixed token
         count until the first chunk has been timed.
+
+        UP4-P2 (RT2-D4-12 bypass #4/#11): DeepSeek-V4.1 uses
+        RegimeSplitPrefillInterleaver (1024/512) and MUST NOT be clamped down
+        to legacy M_c -> 256.
         """
         if not self._decode_fairness:
+            return 0
+        if self._is_deepseek_v41_model():
             return 0
         if not self._decode_contention():
             return 0
@@ -6905,15 +7547,17 @@ class Scheduler:
 
     def _contended_chunk_size(self) -> int:
         """Chunk size used while a decode contends with this prefill."""
+        # UP3-P4 (B14): DeepSeek-V4.1 contended chunk floor is 512 (never collapses to 256).
+        floor = 512 if self._is_deepseek_v41_model() else _CONTENDED_CHUNK_FLOOR
         tps = self._prefill_tps_best
         if tps and tps > 0.0:
             cap = int(_DECODE_STALL_TARGET_MS / 1000.0 * tps)
             cap = (cap // _CONTENDED_CHUNK_GRID) * _CONTENDED_CHUNK_GRID
             return max(
-                _CONTENDED_CHUNK_FLOOR,
+                floor,
                 min(cap, self.config.prefill_step_size),
             )
-        return _CONTENDED_PREFILL_CHUNK
+        return max(floor, _CONTENDED_PREFILL_CHUNK)
 
     def _prefill_hold_deadline(self) -> float:
         """Effective hold deadline: own deadline or the shared one.
@@ -6930,18 +7574,49 @@ class Scheduler:
     def _prefill_gate_open(self) -> bool:
         """Whether prefill chunks may advance this step.
 
-        Two repayment channels, one per contention shape:
-        - Own-engine decodes repay ``_decode_time_owed_s`` with measured
-          decode wall time (the decode step runs inside this same loop).
-        - Other engines' decodes repay in real time while this engine
-          holds: ``_prefill_hold_until`` is a wall deadline, because their
-          progress is not observable from here. Capped chunks bound how
-          long each hold has to be, and the deadline is shared process-wide
-          so concurrent prefillers pause together.
-        The debt resets whenever no decode is running anywhere.
-        The measured row rate resets with it, since the next rows may differ.
+        For DeepSeek-V4.1 (UP4-P2 / RT2-D4-11,12), delegates directly to
+        `RegimeSplitPrefillInterleaver` with unit-invariant anti-windup
+        `SymmetricSignedDRR` ([-Q_b, +Q_b], Q_b <= 220 ms, wave_sla_cap_s <= 2.0 s),
+        strictly excluding `self.waiting` from `n_pf` and keeping `perf_counter`
+        and `monotonic` clock domains cleanly separated.
         """
         if not self._decode_fairness:
+            return True
+        if self._is_deepseek_v41_model():
+            if getattr(self, "_v41_q4_fatal", False):
+                return False
+            interleaver = self._get_v41_prefill_interleaver()
+            n_run = len(getattr(self, "running", []) or [])
+            # UP7-P9 Bug #5 & #8: Match v41_decide_interleave_step (prefilling only) and
+            # pass mutate_state=False so read-only probes NEVER flap _wave_started_at!
+            prefilling_reqs = list(getattr(self, "prefilling", []) or [])
+            n_pf = len(prefilling_reqs)
+            # S2-M2: Always enforce _prefill_hold_deadline() even when self.running is empty
+            # (e.g. another engine on this host is decoding via _others_decoding()!).
+            if time.perf_counter() < self._prefill_hold_deadline():
+                return False
+            regime = interleaver.classify_regime(n_run, n_pf, mutate_state=False)
+            if regime == "regime1_cold_wave" or regime == "idle":
+                return True
+            now_ts = time.monotonic()
+            oldest_wait_ms = 0.0
+            prefill_jobs = getattr(self, "_v41_prefill_jobs", {}) or {}
+            for req in prefilling_reqs:
+                rid = getattr(req, "request_id", None)
+                job = prefill_jobs.get(str(rid)) if rid is not None else None
+                last_t = (
+                    (job.last_scheduled_at or job.arrival_time)
+                    if job is not None
+                    else float(getattr(req, "arrival_time", now_ts) or now_ts)
+                )
+                oldest_wait_ms = max(oldest_wait_ms, max(0.0, (now_ts - last_t) * 1000.0))
+            contended = n_run > 0
+            try:
+                can_pf = interleaver.drr.should_run_prefill(oldest_wait_ms, 0.0, contended)
+            except TypeError:
+                can_pf = interleaver.drr.should_run_prefill(oldest_wait_ms)
+            if not can_pf:
+                return False
             return True
         if self.running and self._decode_time_owed_s > 0.0:
             return False
@@ -6950,11 +7625,56 @@ class Scheduler:
             self._row_decode_tps = None
         return time.perf_counter() >= self._prefill_hold_deadline()
 
-    def _accrue_decode_debt(self, chunk_seconds: float) -> None:
+    def _accrue_decode_debt(
+        self,
+        chunk_seconds: float,
+        chunk_tokens: int | None = None,
+    ) -> None:
         if not self._decode_fairness:
             return
         chunk_seconds = max(0.0, chunk_seconds)
         if chunk_seconds <= 0.0:
+            return
+        if self._is_deepseek_v41_model():
+            # UP4-P2 (RT2-D4-11/12 bypass #3/#10): freeze DRR when running == 0 (no solo debt!).
+            others_dec = bool(
+                callable(getattr(self, "_others_decoding", None))
+                and self._others_decoding()
+            )
+            contended = bool(self.running) or others_dec
+            cfg_chunk = int(
+                getattr(getattr(self, "config", None), "prefill_step_size", 0) or 0
+            )
+            eff_m = (
+                int(chunk_tokens)
+                if chunk_tokens is not None and int(chunk_tokens) > 0
+                else max(1, cfg_chunk)
+            )
+            n_rls, n_drr = self._v41_drain_gpu_feedback(
+                mode="prefill",
+                contended=contended,
+                fallback_m_tokens=eff_m,
+            )
+            if n_rls >= 0 and n_drr >= 0:
+                interleaver = self._get_v41_prefill_interleaver()
+                dt_ms = chunk_seconds * 1000.0
+                if n_drr == 0:
+                    interleaver.drr.on_prefill_chunk(dt_ms, bool(contended), False)
+                if n_rls == 0 and dt_ms > 0.0:
+                    from .patches.deepseek_v41.sift_rls_controller import RegimeKey
+
+                    interleaver.rls.observe_slice(
+                        RegimeKey(mode="prefill"),
+                        (0,),
+                        dt_ms,
+                        m_tokens=eff_m,
+                        ctx_tokens=65536,
+                    )
+            if others_dec and not self.running:
+                deadline = time.perf_counter() + chunk_seconds * _DECODE_FAIR_SHARE
+                self._prefill_hold_until = deadline
+                with suppress(Exception):
+                    get_decode_activity().extend_hold(deadline)
             return
         # Another engine's decode rate is not visible here, so it gets the fixed share.
         others_decoding = self._others_decoding()
@@ -6969,7 +7689,41 @@ class Scheduler:
             with suppress(Exception):
                 get_decode_activity().extend_hold(deadline)
 
-    def _repay_decode_debt(self, decode_seconds: float) -> None:
+    def _repay_decode_debt(
+        self,
+        decode_seconds: float,
+        decode_tokens: int | None = None,
+    ) -> None:
+        if self._is_deepseek_v41_model() and decode_seconds > 0.0:
+            # UP4-P2 (RT2-D4-11/12 bypass #10): freeze DRR during solo decode (no active prefill)
+            # so pf_credit_ms_ NEVER winds up to +120s!
+            contended = bool(getattr(self, "prefilling", None))
+            eff_m = (
+                int(decode_tokens)
+                if decode_tokens is not None and int(decode_tokens) > 0
+                else max(1, len(getattr(self, "running", []) or []))
+            )
+            n_rls, n_drr = self._v41_drain_gpu_feedback(
+                mode="decode" if contended else "solo_dec",
+                contended=contended,
+                fallback_m_tokens=eff_m,
+            )
+            if n_rls >= 0 and n_drr >= 0:
+                interleaver = self._get_v41_prefill_interleaver()
+                dt_ms = max(0.0, decode_seconds) * 1000.0
+                if n_drr == 0:
+                    interleaver.drr.on_decode_step(dt_ms, bool(contended), False)
+                if n_rls == 0 and dt_ms > 0.0:
+                    from .patches.deepseek_v41.sift_rls_controller import RegimeKey
+
+                    interleaver.rls.observe_slice(
+                        RegimeKey(mode="decode" if contended else "solo_dec"),
+                        (0,),
+                        dt_ms,
+                        m_tokens=eff_m,
+                        ctx_tokens=65536,
+                    )
+            return
         if self._decode_time_owed_s <= 0.0:
             return
         self._decode_time_owed_s = max(
@@ -7047,23 +7801,24 @@ class Scheduler:
             )
 
     def _should_clear_after_chunk(self) -> bool:
-        """Whether the end-of-chunk Metal pool flush should run.
+        """Whether the end-of-chunk Metal pool flush should run (UP3-P1 / F-PRE-5).
 
-        The flush is process-global (``mx.clear_cache``), so under decode
-        contention it dumps the other engine's warm buffer pool on every
-        chunk. Skip it while contended and comfortably below the soft
-        watermark; the pool legitimately retains reusable chunk transients
-        there (set_cache_limit spans total memory). Crossing soft resumes
-        today's per-chunk clearing, so guard behavior in the caution zone
-        is unchanged.
+        Gated strictly on ``pooled > 2 GiB`` AND one of:
+          1. ``memory_limit_bytes > 0`` and ``usage >= memory_limit_bytes``,
+          2. ``pooled > 16 GiB`` (bounds leaks when limit == 0), or
+          3. ``native_kv >= 400 GiB`` and ``pooled > 8 GiB`` (prevents spikes
+             when native StatePool KV is already near the 512 GiB ceiling).
         """
-        if not self._decode_fairness:
-            return True
-        if not self._decode_contention():
-            return True
-        if self._memory_limit_bytes <= 0:
-            return True
-        return self._current_usage_bytes() >= self._memory_limit_bytes
+        pooled = int(mx.get_cache_memory())
+        if pooled <= self._PRE_STORE_POOL_CLEAR_FLOOR_BYTES:
+            return False
+        usage = int(self._current_usage_bytes())
+        native_kv = int(self._native_v41_resident_bytes())
+        return (
+            (self._memory_limit_bytes > 0 and usage >= self._memory_limit_bytes)
+            or pooled > 16 * 1024**3
+            or (native_kv >= 400 * 1024**3 and pooled > 8 * 1024**3)
+        )
 
     def _prefill_step_size_for_progress(
         self, processed_tokens: int, remaining_tokens: int
@@ -7084,6 +7839,26 @@ class Scheduler:
     def _base_prefill_step_size(
         self, processed_tokens: int, remaining_tokens: int
     ) -> int:
+        # Option 3B v3 (O3B-P5): Regime-Split prefill chunking for DeepSeek-V4.1!
+        if self._is_deepseek_v41_model():
+            n_running = len(getattr(self, "running", []) or [])
+            decode_active = bool(n_running) or (
+                callable(getattr(self, "_others_decoding", None))
+                and self._others_decoding()
+            )
+            active_kv_bytes = self._estimate_active_kv_bytes()
+            n_prefilling = len(getattr(self, "prefilling", []) or [])
+            multi_seq = n_prefilling > 1
+            return compute_v41_adaptive_prefill_chunk(
+                decode_active=decode_active,
+                active_kv_bytes=active_kv_bytes,
+                remaining_tokens=remaining_tokens,
+                multi_seq=multi_seq,
+                prompt_tokens=int(processed_tokens) + int(remaining_tokens),
+                num_running=n_running,
+                num_prefilling=max(1, n_prefilling),
+                mode1_ready=self._v41_mode1_ready(),
+            )
         adaptive_prefill = self._glm_dsa_adaptive_prefill
         if adaptive_prefill is not None:
             from .patches.glm_moe_dsa.generate_patch import (
@@ -7415,6 +8190,8 @@ class Scheduler:
         """Run this Mac's layers on a chunk the helper started, then bring the
         helper's layers to the same offset."""
         helper = state.helper
+        if helper is None:
+            raise RuntimeError("_forward_helper_chunk called without active state.helper")
         session = helper.session
         part, helper.chunk = helper.chunk, None
         if part.layers is not None and part.layers < helper.layers:
@@ -7462,10 +8239,14 @@ class Scheduler:
             **chunk_kwargs,
         )
         # Timed apart: the estimate for this Mac alone counts only its layers.
-        mx.eval(
-            [c.state for c in state.cache[helper.layers :]],
-            [v for _, v in tree_flatten(output) if isinstance(v, mx.array)],
-        )
+        _helper_eval_states = [
+            c.state
+            for c in state.cache[helper.layers :]
+            if not _is_v41_native_resident_cache(c)
+        ]
+        _helper_out_vals = [v for _, v in tree_flatten(output) if isinstance(v, mx.array)]
+        if _helper_eval_states or _helper_out_vals:
+            mx.eval(_helper_eval_states, _helper_out_vals)
         layers_done = time.perf_counter()
         adapter.apply_state(state.cache, helper.layers, part.state)
         adapter.finish_chunk(lm, chunk, output, state.cache)
@@ -7478,7 +8259,11 @@ class Scheduler:
                 ],
                 Scheduler._prefill_start(state) + part.start + capture.start,
             )
-        mx.eval([c.state for c in state.cache])
+        _helper_all_states = [
+            c.state for c in state.cache if not _is_v41_native_resident_cache(c)
+        ]
+        if _helper_all_states:
+            mx.eval(_helper_all_states)
         session.observe(
             helper.layers,
             part.size,
@@ -7682,6 +8467,8 @@ class Scheduler:
         with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
+            elif Scheduler._v41_multiseq_prefill_ready(self):
+                Scheduler._forward_v41_multiseq_prefill_plans(self, plans)
             else:
                 Scheduler._forward_packed_prefill(self, plans)
         _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
@@ -7736,6 +8523,14 @@ class Scheduler:
             total_tokens=head.state.total_length - 1,
             loop_label="chunked_step" if len(plans) == 1 else "packed_step",
         )
+        if Scheduler._v41_multiseq_prefill_ready(self):
+            _v41_lm = getattr(self.model, "language_model", None) or getattr(
+                self.model, "_language_model", None
+            )
+            _v41_eng = getattr(_v41_lm, "_native_metal41_engine", None) if _v41_lm is not None else None
+            _v41_kv_bytes = int(getattr(_v41_eng, "state_pool_kv_bytes", 0)) if _v41_eng is not None else 0
+            _v41_disk_ms = float(getattr(_v41_eng, "last_disk_engram_ms", 0.0)) if _v41_eng is not None else 0.0
+            self._notify_v41_native_kv_pressure(_v41_kv_bytes, disk_engram_ms=_v41_disk_ms)
 
         if self._should_clear_after_chunk():
             Scheduler._clear_cache(self)
@@ -7791,7 +8586,7 @@ class Scheduler:
             rate = total_tokens / chunk_dt
             if self._prefill_tps_best is None or rate > self._prefill_tps_best:
                 self._prefill_tps_best = rate
-        self._accrue_decode_debt(chunk_dt)
+        self._accrue_decode_debt(chunk_dt, chunk_tokens=int(total_tokens))
         done = [plan.state.tokens_remaining.shape[1] == 0 for plan in plans]
         for index, plan in enumerate(plans):
             state = plan.state
@@ -7847,6 +8642,8 @@ class Scheduler:
         chunk_kwargs = {}
         if self._supports_skip_lm_head():
             chunk_kwargs["skip_lm_head"] = True
+        if self._supports_skip_logits():
+            chunk_kwargs["skip_logits"] = True
         if _takes_next_prefill_tokens(prefill_model):
             chunk_kwargs["next_prefill_tokens"] = (
                 Scheduler._next_prefill_chunk_len(self, state, n)
@@ -7860,6 +8657,24 @@ class Scheduler:
             if state.boundary_enabled
             else max(int(getattr(state.request, "cached_tokens", 0) or 0), 0)
         )
+        chunk_end = chunk_start + n
+        total_prompt_len = max(
+            int(getattr(state, "total_length", 0) or 0),
+            chunk_end + int(state.tokens_remaining.shape[1]),
+        )
+        if _takes_ced_snapshot_guard(prefill_model):
+            chunk_kwargs["ced_total_prompt_len"] = total_prompt_len
+            if _has_legacy_ced_full_snapshot_boundary(
+                boundary_enabled=bool(state.boundary_enabled),
+                chunk_start=chunk_start,
+                chunk_end=chunk_end,
+                total_length=total_prompt_len,
+                block_size=int(getattr(state, "block_size", 0) or 0),
+                tail_at=getattr(state, "tail_at", None),
+                system_at=getattr(state, "system_at", None),
+            ):
+                chunk_kwargs["ced_forbid_skip_for_prefix_snapshot"] = True
+                chunk_kwargs["prefix_cache_snapshot"] = True
         if helper_chunk:
             _bind_prefill_prompt_ids(self.model, state.request)
             Scheduler._forward_helper_chunk(
@@ -7874,13 +8689,25 @@ class Scheduler:
             chunk_kwargs,
             first_chunk=state.tokens_processed == 0,
         )
+        if (
+            chunk_kwargs.get("skip_logits")
+            and capture_from is None
+            and not chunk_kwargs.get("return_hidden")
+            and not chunk_kwargs.get("return_final_hidden")
+            and not chunk_kwargs.get("save_verify_state")
+        ):
+            chunk_kwargs["return_hidden_on_skip_logits"] = False
         _bind_prefill_prompt_ids(self.model, state.request)
         prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
         if capture_from is not None:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
             )
-        mx.eval([c.state for c in state.cache])
+        _non_native_chunk_caches = [
+            c.state for c in state.cache if not _is_v41_native_resident_cache(c)
+        ]
+        if _non_native_chunk_caches:
+            mx.eval(_non_native_chunk_caches)
 
     def _forward_packed_prefill(self, plans: list[_PrefillChunkPlan]) -> None:
         rows = []
@@ -7898,7 +8725,14 @@ class Scheduler:
                 )
             )
         run_packed_prefill(self.model, rows)
-        mx.eval([c.state for plan in plans for c in plan.state.cache])
+        _non_native_packed_caches = [
+            c.state
+            for plan in plans
+            for c in plan.state.cache
+            if not _is_v41_native_resident_cache(c)
+        ]
+        if _non_native_packed_caches:
+            mx.eval(_non_native_packed_caches)
 
     def _finish_prefill_row(self, plan: _PrefillChunkPlan) -> None:
         """Advance one row's progress and emit its due boundary snapshot."""
@@ -8061,6 +8895,12 @@ class Scheduler:
             uid = uids[0]
             try:
                 _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
+                if not request.sampling_params.logprobs:
+                    skip_lp = getattr(self.model, "_omlx_skip_logprobs_uids", None)
+                    if skip_lp is None:
+                        skip_lp = set()
+                        self.model._omlx_skip_logprobs_uids = skip_lp
+                    skip_lp.add(uid)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 if hasattr(self.model, "register_rope_delta"):
@@ -8110,6 +8950,11 @@ class Scheduler:
         """Whether in-flight prefills of this model may share one forward."""
         if self._packed_prefill_disabled is not None:
             return False
+        # DeepSeek V4.1 bypasses omlx/prefill/packed.py (PackedRows) permanently in favor
+        # of native Metal 4.1 MultiSeqMeta (zero-bleed per-sequence NgramHash, FP32
+        # Compressor, SWA-128, and win_ring race guard).
+        if self._is_deepseek_v41_model():
+            return False
         model = self.model
         # Block drafters capture one request's hidden states per forward, and
         # expert offload and ANE prefill size their work for one request.
@@ -8148,8 +8993,1626 @@ class Scheduler:
         # Re-check each time: a later patch may replace a wrapped __call__.
         return install_packed_prefill(model)
 
+    def _v41_multiseq_prefill_ready(self) -> bool:
+        """True when DeepSeek V4.1 native Metal 4.1 MultiSeqMeta engine with loaded weights is attached."""
+        # UP3-P4 (B12): Respect self._packed_prefill_disabled latch!
+        if self._packed_prefill_disabled is not None:
+            return False
+        if not self._is_deepseek_v41_model():
+            return False
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        return eng is not None and bool(getattr(eng, "has_loaded_weights", False))
+
+    def _v41_mode1_ready(self) -> bool:
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        return bool(getattr(eng, "mode1_direct_paged_ready", False)) if eng is not None else False
+
+    def _v41_k_pack_cap(self, candidates: list[Request] | None = None) -> int:
+        """UP3-P4 (B3/B17 + Hard MODE1 gate): up to 32 post-MODE1 bounded by max_slots - active_decodes - 2."""
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        max_slots = int(getattr(eng, "max_slots", 64) or 64) if eng is not None else 64
+        active_decodes = len(getattr(self, "running", []) or [])
+        max_ctx = 0
+        for req in candidates or ():
+            st = self._prefill_states.get(req.request_id)
+            if st is not None:
+                max_ctx = max(max_ctx, int(st.base_size + st.total_length))
+        slot_budget = max(1, max_slots - active_decodes - 2)
+        cap = min(32, slot_budget)
+        # Hard MODE1 gate: NO G=4 <= 640 MiB escape hatch for ctx >= 64K pre-MODE1!
+        if max_ctx >= 65536 and not self._v41_mode1_ready():
+            cap = min(cap, 4)
+        return cap
+
+    def _select_v41_zero_wait_tail_policy(
+        self,
+        q_ready: int,
+        *,
+        m_max: int = _V41_MAX_PREFILL_CHUNK,
+        max_prompt_len: int = 4096,
+        offline_batch: bool = False,
+        suffix_64k_plus: bool = False,
+    ):
+        """UP3-P4 zero-wait idle policy (`t_wait = 0` strictly; NEVER hold-at-L30)."""
+        from omlx.patches.deepseek_v41.spec_scheduler import (
+            select_zero_wait_tail_batch_policy,
+        )
+
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        max_slots = int(getattr(eng, "max_slots", 64) or 64) if eng is not None else 64
+        active_decodes = len(getattr(self, "running", []) or [])
+        return select_zero_wait_tail_batch_policy(
+            q_ready,
+            m_max=m_max,
+            max_prompt_len=max_prompt_len,
+            offline_batch=offline_batch,
+            suffix_64k_plus=suffix_64k_plus,
+            mode1_ready=self._v41_mode1_ready(),
+            max_slots=max_slots,
+            active_decodes=active_decodes,
+        )
+
+    def _forward_v41_multiseq_prefill_plans(
+        self, plans: list[_PrefillChunkPlan]
+    ) -> None:
+        """Build canonical MultiSeqMeta for multiple DeepSeek V4.1 chunk plans and dispatch
+        them in ONE single-CB native Metal 4.1 MultiSeqMeta forward (bypassing packed.py!)."""
+        chunks = []
+        seq_lens = []
+        seq_starts = []
+        slot_ids = []
+        emit_mask = []
+        seq_total_prompt_lens: list[int] = []
+        seq_forbid_ced_snapshot: list[bool] = []
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        newly_allocated_slots: list[tuple[object, int]] = []
+        slot_leases: list[object] = []
+        try:
+            for idx, plan in enumerate(plans):
+                state = plan.state
+                n = int(plan.tokens)
+                # UP3-P4 (B9): Advance tokens_remaining (prevents infinite prefill loop!)
+                chunks.append(state.tokens_remaining[:, :n])
+                state.tokens_remaining = state.tokens_remaining[:, n:]
+                req_obj = getattr(state, "request", None)
+                if req_obj is not None:
+                    req_obj.text_positions_proven = True
+                seq_lens.append(n)
+                seq_start = int(state.base_size + state.tokens_processed)
+                seq_starts.append(seq_start)
+                seq_end = seq_start + n
+                total_len_i = max(
+                    int(getattr(state, "total_length", 0) or 0),
+                    seq_end + int(state.tokens_remaining.shape[1]),
+                )
+                seq_total_prompt_lens.append(total_len_i)
+                forbid_snap_i = (
+                    _has_legacy_ced_full_snapshot_boundary(
+                        boundary_enabled=bool(getattr(state, "boundary_enabled", False)),
+                        chunk_start=seq_start,
+                        chunk_end=seq_end,
+                        total_length=total_len_i,
+                        block_size=int(getattr(state, "block_size", 0) or 0),
+                        tail_at=getattr(state, "tail_at", None),
+                        system_at=getattr(state, "system_at", None),
+                    )
+                    if bool(getattr(state, "boundary_enabled", False))
+                    else False
+                )
+                seq_forbid_ced_snapshot.append(forbid_snap_i)
+                slot = None
+                if state.cache and len(state.cache):
+                    # UP3-P4 (B5/B10): Route through _resolve_cache_slots (COW fork + L0..39 bind + lease)
+                    # instead of bare allocate_slot()!
+                    if eng is not None and hasattr(eng, "_resolve_cache_slots"):
+                        resolved = eng._resolve_cache_slots(state.cache, 1)
+                        r_slots = None
+                        if isinstance(resolved, tuple) and len(resolved) >= 1:
+                            if isinstance(resolved[0], (list, tuple)):
+                                r_slots = resolved[0]
+                            if len(resolved) >= 2 and resolved[1] is not None:
+                                slot_leases.append(resolved[1])
+                        elif isinstance(resolved, list):
+                            r_slots = resolved
+                        if r_slots and isinstance(r_slots[0], int):
+                            slot = int(r_slots[0])
+                    if slot is None:
+                        slot = getattr(state.cache[0], "_v41_native_slot_id", None)
+                        if slot is None and eng is not None and hasattr(eng, "allocate_slot"):
+                            alloc_slot = eng.allocate_slot()
+                            if alloc_slot is None or int(alloc_slot) < 0:
+                                raise RuntimeError(
+                                    f"DeepSeek V4.1 MultiSeqMeta prefill plan {idx}: no free native StatePool slots (allocate_slot returned {alloc_slot!r})"
+                                )
+                            slot = int(alloc_slot)
+                            state.cache[0]._v41_native_slot_id = slot
+                            newly_allocated_slots.append((state.cache[0], slot))
+                if slot is None:
+                    raise RuntimeError(
+                        f"DeepSeek V4.1 MultiSeqMeta prefill plan {idx} lacks a cache-allocated native StatePool slot ID"
+                    )
+                if int(slot) < 0:
+                    raise RuntimeError(
+                        f"DeepSeek V4.1 MultiSeqMeta prefill plan {idx} has invalid negative native StatePool slot ID: {slot!r}"
+                    )
+                if n <= 0:
+                    raise RuntimeError(
+                        f"DeepSeek V4.1 MultiSeqMeta prefill plan {idx} has non-positive chunk length: {n}"
+                    )
+                if int(slot) in slot_ids:
+                    raise RuntimeError(
+                        f"DeepSeek V4.1 MultiSeqMeta prefill plan {idx} collides on duplicate StatePool slot ID: {slot!r}"
+                    )
+                slot_ids.append(int(slot))
+                # UP3-P4 (B6/B19): Only emit logits for completing rows needing logits; skip_logits iff sum==0.
+                needs_emit = (
+                    state.tokens_remaining.shape[1] == 0
+                    and bool(getattr(plan, "emit_logits", False))
+                )
+                emit_mask.append(1 if needs_emit else 0)
+            packed_ids = mx.concatenate(chunks, axis=1)
+            skip_logits = sum(emit_mask) == 0
+            # UP3-P4 (B11): Validate and construct canonical MultiSeqMeta via build_v41_multiseq_meta()!
+            meta = build_v41_multiseq_meta(
+                seq_lens,
+                seq_starts,
+                slot_ids,
+                emit_mask,
+                chunk_cap=max(int(sum(seq_lens)), _V41_DEFAULT_PREFILL_CHUNK),
+                skip_logits=skip_logits,
+                has_image_tokens=any(
+                    getattr(p.state.request, "vlm_inputs_embeds", None) is not None
+                    for p in plans
+                ),
+            )
+            # DEV-04: Attach per-sequence CED metadata onto MultiSeqMeta dict so C++ multi-seq CED
+            # (v41_integrated_model_exec.mm:6142, currently falling back with "multi_seq" for
+            # ms_meta.num_seqs != 1u) has per-seq total_prompt_len and prefix-snapshot guards ready
+            # once native V41IntegratedForwardRequest / metal41_engine.py consume per-seq CED arrays.
+            meta["seq_total_prompt_lens"] = seq_total_prompt_lens
+            meta["seq_forbid_ced_snapshot"] = seq_forbid_ced_snapshot
+            self._forward_v41_multiseq_prefill(
+                packed_ids, meta, cache=None, skip_logits=skip_logits
+            )
+        except Exception:
+            for cache_obj, alloc_slot in newly_allocated_slots:
+                freed = False
+                if eng is not None and hasattr(eng, "free_slot"):
+                    try:
+                        freed = bool(eng.free_slot(alloc_slot))
+                    except Exception:
+                        freed = False
+                if freed and getattr(cache_obj, "_v41_native_slot_id", None) == alloc_slot:
+                    try:
+                        delattr(cache_obj, "_v41_native_slot_id")
+                    except AttributeError:
+                        setattr(cache_obj, "_v41_native_slot_id", None)
+            raise
+        finally:
+            for lease in slot_leases:
+                close_fn = getattr(lease, "close", None) or getattr(lease, "release", None)
+                if callable(close_fn):
+                    with suppress(Exception):
+                        close_fn()
+        for plan, n, slot in zip(plans, seq_lens, slot_ids):
+            state = plan.state
+            if state.cache and eng is not None and hasattr(eng, "_advance_cache_offsets"):
+                # UP3-P4 (B20): Always pass explicit slot_ids so _mark_slot_mutated fires!
+                eng._advance_cache_offsets(state.cache, [n], slot_ids=[slot])
+
+    def _forward_v41_multiseq_prefill(
+        self,
+        input_ids,
+        multiseq_meta,
+        cache=None,
+        *,
+        skip_logits: bool = False,
+        image_mask=None,
+        **kwargs,
+    ):
+        """Dispatch DeepSeek V4.1 multi-sequence prefill directly onto native MultiSeqMeta."""
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        if lm is None or not hasattr(lm, "forward_multiseq_prefill"):
+            raise RuntimeError("DeepSeek V4.1 LanguageModel missing forward_multiseq_prefill")
+        return lm.forward_multiseq_prefill(
+            input_ids,
+            multiseq_meta,
+            cache=cache,
+            skip_logits=skip_logits,
+            image_mask=image_mask,
+            **kwargs,
+        )
+
+    def _notify_v41_native_kv_pressure(
+        self,
+        active_kv_bytes: int,
+        *,
+        disk_engram_ms: float = 0.0,
+        bottleneck_threshold_ms: float = 0.5,
+        allow_promote: bool | None = None,
+    ) -> int | None:
+        """Notify attached DeepSeek V4.1 native Metal 4.1 engine of active KV residency pressure.
+
+        By default (`allow_promote=False` unless `OMLX_V41_ENGRAM_AUTO_PROMOTE=1`), only downward
+        `ram_ecf4 -> disk_stream` KV-pressure eviction runs mid-request; explicit `engram_ssd_offload=True`
+        never silently triggers a synchronous `+158 GiB` mid-request ECF4 RAM allocation (DEV-02).
+        """
+        if not self._is_deepseek_v41_model():
+            return None
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        if eng is None or not hasattr(eng, "evaluate_engram_policy"):
+            return None
+        if allow_promote is None:
+            allow_promote = os.environ.get("OMLX_V41_ENGRAM_AUTO_PROMOTE", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+        return int(
+            eng.evaluate_engram_policy(
+                disk_engram_ms=float(disk_engram_ms),
+                bottleneck_threshold_ms=float(bottleneck_threshold_ms),
+                active_kv_gib=float(active_kv_bytes) / float(1 << 30),
+                allow_promote=bool(allow_promote),
+            )
+        )
+
+    def _v41_native_engine(self) -> Any:
+        lm = getattr(self.model, "language_model", None) or getattr(
+            self.model, "_language_model", None
+        )
+        eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+        if eng is None:
+            eng = getattr(self.model, "_metal41_engine", None)
+        return eng
+
+    def _v41_drain_gpu_feedback(
+        self,
+        *,
+        mode: str = "prefill",
+        contended: bool = True,
+        fallback_m_tokens: int | None = None,
+    ) -> tuple[int, int]:
+        """Drain live Metal 4.1 FeedbackRing<1024> samples into SIFt-RLS + SymmetricSignedDRR.
+
+        Returns `(accepted_rls, accepted_drr)`:
+          `(-1, -1)` if q4 entered sticky Q4FaultState::kTimeoutFatal (caller must fail closed),
+          `(0, 0)` if native engine/feedback is unavailable (caller falls back to host timing),
+          otherwise counts of valid live GPU timing samples fed to SIFt-RLS and SymmetricSignedDRR.
+        """
+        if not hasattr(self, "_v41_native_engine") or not hasattr(self, "model"):
+            return (0, 0)
+        eng = self._v41_native_engine()
+        if eng is None:
+            return (0, 0)
+        if hasattr(eng, "q4_fault_state") and int(eng.q4_fault_state()) == 2:
+            self._v41_q4_fatal = True
+            logger.error("DeepSeek-V4.1 q4 quarantined in sticky Q4FaultState::kTimeoutFatal")
+            return (-1, -1)
+        if not hasattr(eng, "drain_commit_feedback"):
+            return (0, 0)
+        samples = eng.drain_commit_feedback()
+        if not samples:
+            return (0, 0)
+        from .patches.deepseek_v41.sift_rls_controller import RegimeKey
+
+        interleaver = self._get_v41_prefill_interleaver()
+        acc_rls, acc_drr = interleaver.observe_feedback_samples(
+            samples,
+            default_key=RegimeKey(mode=mode),
+            fallback_m_tokens=fallback_m_tokens,
+            contended=contended,
+        )
+        return (int(acc_rls), int(acc_drr))
+    def _get_v41_tokenflow_ema(self) -> Any:
+        if getattr(self, "_v41_tokenflow_ema", None) is None:
+            from .patches.deepseek_v41.spec_scheduler import SmoothTokenFlowEMA
+
+            self._v41_tokenflow_ema = SmoothTokenFlowEMA()
+        return self._v41_tokenflow_ema
+
+    def _get_v41_hier_sfq_drr(self) -> Any:
+        if getattr(self, "_v41_hier_sfq_drr", None) is None:
+            from .patches.deepseek_v41.spec_scheduler import HierarchicalSFQDRRScheduler
+
+            self._v41_hier_sfq_drr = HierarchicalSFQDRRScheduler()
+        return self._v41_hier_sfq_drr
+
+    def _v41_update_tokenflow_after_decode(
+        self,
+        responses: list[Any],
+        outputs: list[Any],
+        finished_ids: set[str],
+        decode_dt_s: float,
+        *,
+        spec_step: bool = False,
+    ) -> dict[str, Any]:
+        """Drive live UP4-P8 SmoothTokenFlow_EMA after a V4.1 decode/verify step.
+
+        Invokes `observe_verify_outcome()`, `plan_slot_emit()`, `should_drop_batch_to_r1()`,
+        and `recommended_k_dec()`, and updates `request.tokenflow_mode_p` so
+        `engine_core.py` coordinates `coalesce_egress_outputs()` with Mode-P pacing.
+        """
+        tf = self._get_v41_tokenflow_ema()
+        uid_map = getattr(self, "uid_to_request_id", None) or {}
+        running_map = getattr(self, "running", None)
+        if not isinstance(running_map, dict):
+            running_map = {}
+        slot_map = getattr(self, "_v41_req_slot_map", None)
+        if not isinstance(slot_map, dict):
+            slot_map = {}
+            self._v41_req_slot_map = slot_map
+
+        counts_by_rid: dict[str, int] = {}
+        first_uid_by_rid: dict[str, Any] = {}
+        for resp in responses:
+            rid = uid_map.get(getattr(resp, "uid", None))
+            if rid is None:
+                continue
+            rid_s = str(rid)
+            counts_by_rid[rid_s] = counts_by_rid.get(rid_s, 0) + 1
+            first_uid_by_rid.setdefault(rid_s, getattr(resp, "uid", 0))
+
+        out_flags_by_rid: dict[str, tuple[bool, bool, bool]] = {}
+        for out_item in outputs:
+            o_rid = str(getattr(out_item, "request_id", ""))
+            prev_f, prev_e, prev_t = out_flags_by_rid.get(o_rid, (False, False, False))
+            out_flags_by_rid[o_rid] = (
+                prev_f or bool(getattr(out_item, "finished", False)),
+                prev_e or (getattr(out_item, "error", None) is not None),
+                prev_t or bool(getattr(out_item, "tool_calls", None)),
+            )
+
+        cycle_ms = max(0.0, float(decode_dt_s) * 1000.0)
+        if cycle_ms <= 0.0:
+            eng = self._v41_native_engine() if hasattr(self, "_v41_native_engine") else None
+            tel = getattr(eng, "_last_forward_telemetry", None) if eng is not None else None
+            if isinstance(tel, dict):
+                cycle_ms = max(0.0, float(tel.get("gpu_ms", 0.0) or 0.0))
+
+        now_ms = time.monotonic() * 1000.0
+        active_slots: list[int] = []
+        plans: dict[str, Any] = {}
+        for rid_s, tau in counts_by_rid.items():
+            req = running_map.get(rid_s)
+            if req is None:
+                continue
+            slot_id: int | None = None
+            resolver = getattr(self, "_v41_resolve_request_slot_and_cache", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(req)
+                    if resolved and resolved[0] is not None:
+                        slot_id = int(resolved[0])
+                except Exception:
+                    slot_id = None
+            if slot_id is None:
+                raw_slot = getattr(req, "_v41_native_slot_id", None)
+                if raw_slot is None:
+                    raw_slot = getattr(req, "batch_uid", None)
+                if raw_slot is None:
+                    raw_slot = first_uid_by_rid.get(rid_s, 0)
+                slot_id = int(raw_slot)
+            slot_map[rid_s] = slot_id
+            active_slots.append(slot_id)
+
+            r_used = max(tau, int(getattr(req, "_v41_last_r_used", tf.r_default) or tf.r_default))
+            tf.observe_verify_outcome(slot_id, tau, r_used, cycle_ms=cycle_ms)
+            is_fin, has_err, has_tc = out_flags_by_rid.get(rid_s, (False, False, False))
+            is_fin = is_fin or (rid_s in finished_ids)
+            mode_p_active = bool(spec_step)
+            r_cap = getattr(req, "_v41_r_cap", None)
+            plan = tf.plan_slot_emit(
+                slot_id,
+                new_tokens=tau,
+                now_ms=now_ms,
+                finished=is_fin,
+                error=has_err,
+                has_tool_calls=has_tc,
+                aborted=False,
+                mode_p_active=mode_p_active,
+                r_cap=int(r_cap) if r_cap is not None else None,
+            )
+            req.tokenflow_mode_p = bool(plan.bypass_coalesce)
+            plans[rid_s] = plan
+
+        drop_to_r1 = bool(tf.should_drop_batch_to_r1(active_slots, cycle_ms))
+        sfq = getattr(self, "_v41_hier_sfq_drr", None)
+        pf_quantum_ms = float(getattr(sfq, "min_slice_ms", 500.0)) if sfq is not None else 20.0
+        k_dec = int(
+            tf.recommended_k_dec(
+                active_slots,
+                cycle_ms=cycle_ms,
+                pf_quantum_ms=pf_quantum_ms,
+            )
+        )
+        self._v41_last_tokenflow_drop_to_r1 = drop_to_r1
+        self._v41_last_tokenflow_k_dec = k_dec
+        self._v41_last_tokenflow_plans = plans
+        return {
+            "active_slots": active_slots,
+            "plans": plans,
+            "drop_to_r1": drop_to_r1,
+            "k_dec": k_dec,
+        }
+
+    def _get_v41_prefill_interleaver(self) -> Any:
+        if getattr(self, "_v41_prefill_interleaver", None) is None:
+            from .patches.deepseek_v41.spec_scheduler import (
+                RegimeSplitPrefillInterleaver,
+            )
+
+            # UP4-P2 (RT2-D4-11/12): cap wave_sla_cap_s <= 2.0s & Q_b <= 220ms.
+            self._v41_prefill_interleaver = RegimeSplitPrefillInterleaver(
+                decode_share_target=1.0 / 3.0,
+                t_max_prefill_wait_ms=1500.0,
+                wave_sla_cap_s=2.0,
+                q_b_ms=220.0,
+            )
+        return self._v41_prefill_interleaver
+
+    def _get_v41_reservation_queue(self) -> Any:
+        if getattr(self, "_v41_reservation_queue", None) is None:
+            from .patches.deepseek_v41.spec_scheduler import ReservationFCFSQueue
+
+            total_pages = 655360
+            eng = self._v41_native_engine()
+            if eng is not None and hasattr(eng, "residency_summary"):
+                try:
+                    rs = eng.residency_summary()
+                    cap = int(rs.get("n_kv_pages_cap", 0) or 0)
+                    max_slabs = int(rs.get("max_kv_slabs", 5) or 5)
+                    if cap > 0:
+                        total_pages = max(cap, max_slabs * 131072)
+                except Exception:
+                    pass
+            self._v41_reservation_queue = ReservationFCFSQueue(
+                total_kv_pages=total_pages,
+                watermark_ratio=0.90,
+            )
+        return self._v41_reservation_queue
+
+    def v41_vm_watchdog_min_free_ram_gib(self) -> float:
+        """Option A vm_watchdog free-RAM threshold (32 GiB normal <=2 slabs; 14 GiB 1M burst slabs 4..5)."""
+        eng = self._v41_native_engine()
+        if eng is not None and hasattr(eng, "vm_watchdog_min_free_ram_gib"):
+            return float(eng.vm_watchdog_min_free_ram_gib())
+        from .patches.deepseek_v41.metal41_engine import vm_watchdog_min_free_ram_gib
+
+        return vm_watchdog_min_free_ram_gib(1)
+
+    def v41_decide_interleave_step(
+        self,
+        *,
+        now: float | None = None,
+        mutate_jobs: bool = True,
+        hybrid_request: Any = None,
+    ) -> Any:
+        """Run Option 3B v3 RegimeSplitPrefillInterleaver over active DeepSeek-V4.1 prefill jobs.
+
+        B-H2: Pass `mutate_jobs=False` when probing ordering before chunk execution so
+        `wait_chunks` / `last_scheduled_at` are ONLY mutated once chunks actually execute!
+        UP4-P3: Propagates `hybrid_decision` from `HybridPdArbiter` onto `self._v41_last_hybrid_decision`."""
+        from .patches.deepseek_v41.spec_scheduler import PrefillJob
+
+        interleaver = self._get_v41_prefill_interleaver()
+        ts = time.monotonic() if now is None else float(now)
+        active_jobs: list[PrefillJob] = []
+        live_ids: set[str] = set()
+        for req in list(getattr(self, "prefilling", []) or []):
+            rid = str(getattr(req, "request_id", id(req)))
+            live_ids.add(rid)
+            total_toks = int(getattr(req, "num_prompt_tokens", 0) or 0)
+            st = getattr(self, "_prefill_states", {}).get(rid)
+            computed = int(getattr(st, "tokens_processed", 0) or 0) if st is not None else 0
+            job = self._v41_prefill_jobs.get(rid)
+            if job is None:
+                job = PrefillJob(
+                    request_id=rid,
+                    total_prompt_tokens=max(1, total_toks),
+                    computed_tokens=computed,
+                    arrival_time=ts,
+                )
+                self._v41_prefill_jobs[rid] = job
+            else:
+                job.total_prompt_tokens = max(job.total_prompt_tokens, total_toks)
+                job.computed_tokens = computed
+            if mutate_jobs:
+                active_jobs.append(job)
+            else:
+                active_jobs.append(
+                    PrefillJob(
+                        request_id=job.request_id,
+                        total_prompt_tokens=job.total_prompt_tokens,
+                        computed_tokens=job.computed_tokens,
+                        arrival_time=job.arrival_time,
+                        wait_chunks=job.wait_chunks,
+                        last_scheduled_at=job.last_scheduled_at,
+                    )
+                )
+        for stale in list(self._v41_prefill_jobs):
+            if stale not in live_ids:
+                self._v41_prefill_jobs.pop(stale, None)
+        n_run = len(getattr(self, "running", []) or [])
+        others_dec = bool(
+            callable(getattr(self, "_others_decoding", None))
+            and self._others_decoding()
+        )
+        eff_run = max(n_run, 1 if others_dec else 0)
+        # UP4-P8: Keep HierarchicalSFQDRRScheduler synchronized with live prefill jobs.
+        sfq = Scheduler._get_v41_hier_sfq_drr(self)
+        for req in list(getattr(self, "prefilling", []) or []):
+            rid = str(getattr(req, "request_id", id(req)))
+            total_toks = int(getattr(req, "num_prompt_tokens", 0) or 0)
+            st = getattr(self, "_prefill_states", {}).get(rid)
+            computed = int(getattr(st, "tokens_processed", 0) or 0) if st is not None else 0
+            tr = getattr(st, "tokens_remaining", None) if st is not None else None
+            uncached_rem = (
+                int(tr.shape[1])
+                if (tr is not None and hasattr(tr, "shape") and len(tr.shape) >= 2)
+                else max(0, max(1, total_toks) - computed)
+            )
+            sfq.upsert_job(rid, uncached_rem, now_s=ts)
+        for stale_sfq in list(getattr(sfq, "_jobs", {}).keys()):
+            if stale_sfq not in live_ids:
+                sfq.remove_job(stale_sfq)
+        if live_ids:
+            if not mutate_jobs:
+                saved_def = (
+                    sfq._qs_deficit_ms,
+                    sfq._qml_deficit_ms,
+                    sfq._last_qs_share,
+                    sfq._last_qml_share,
+                )
+                saved_waits = {
+                    j_id: j_obj.wait_ms for j_id, j_obj in sfq._jobs.items()
+                }
+                self._v41_last_hier_sfq_decision = sfq.select_next(now_s=ts)
+                (
+                    sfq._qs_deficit_ms,
+                    sfq._qml_deficit_ms,
+                    sfq._last_qs_share,
+                    sfq._last_qml_share,
+                ) = saved_def
+                for j_id, w_ms in saved_waits.items():
+                    if j_id in sfq._jobs:
+                        sfq._jobs[j_id].wait_ms = w_ms
+            else:
+                self._v41_last_hier_sfq_decision = sfq.select_next(now_s=ts)
+        try:
+            dec = interleaver.decide_step(
+                active_jobs,
+                eff_run,
+                now=ts,
+                mutate_state=mutate_jobs,
+                hybrid_request=hybrid_request,
+            )
+        except TypeError:
+            try:
+                dec = interleaver.decide_step(
+                    active_jobs,
+                    eff_run,
+                    now=ts,
+                    hybrid_request=hybrid_request,
+                )
+            except TypeError:
+                dec = interleaver.decide_step(
+                    active_jobs,
+                    eff_run,
+                    now=ts,
+                )
+        self._v41_last_hybrid_decision = getattr(dec, "hybrid_decision", None)
+        return dec
+
+    def v41_observe_hybrid_pd_step(
+        self,
+        t_gpu_ms: float,
+        t_dec_hat_ms: float,
+        *,
+        e_add: float | None = None,
+    ) -> tuple[float, float]:
+        """Forward conservation-safe Hybrid P+D DRR credits and E_add EWMA to the live interleaver."""
+        interleaver = self._get_v41_prefill_interleaver()
+        return interleaver.observe_hybrid_pd_step(
+            t_gpu_ms,
+            t_dec_hat_ms,
+            e_add=e_add,
+        )
+
+    def _v41_iter_requests(self, container: Any) -> list[Any]:
+        """Safely iterate Request objects whether container is dict[str, Request] (self.running) or deque/list."""
+        if container is None:
+            return []
+        if isinstance(container, dict):
+            return list(container.values())
+        return list(container)
+
+    def _v41_mark_prefill_chunks_executed(self, executed_rids: list[str]) -> None:
+        """S2-H1: Update last_scheduled_at + wait_chunks aging on every executed prefill chunk."""
+        if not executed_rids:
+            return
+        now_ts = time.monotonic()
+        exec_set = {str(r) for r in executed_rids}
+        for rid, job in list(self._v41_prefill_jobs.items()):
+            if rid in exec_set:
+                job.last_scheduled_at = now_ts
+                job.wait_chunks = 0
+            else:
+                job.wait_chunks = int(getattr(job, "wait_chunks", 0)) + 1
+
+    def v41_try_admit_request(
+        self,
+        request: Any,
+        *,
+        available_free_ram_gib: float | None = None,
+        allow_easy_backfill: bool = False,
+    ) -> tuple[bool, str]:
+        """ReservationFCFS + Easy Backfill + Option A vm_watchdog admission for DeepSeek-V4.1 (O3B-P6).
+
+        Prioritizes strictly lossless token decode over over-committing 32x1M concurrently
+        (PREFERENCES_LOCKED_v13): when KV pages are full or Option A vm_watchdog blocks slab
+        growth, queues cleanly (HTTP 200 + `: queued\\n\\n` SSE keepalive — NEVER HTTP 400!).
+        """
+        from .patches.deepseek_v41.spec_scheduler import (
+            KV_LEASE_PAGES_PER_2048_TOK,
+            kv_pages_for_tokens,
+        )
+
+        rid = str(getattr(request, "request_id", id(request)))
+        prompt_tokens = int(getattr(request, "num_prompt_tokens", 0) or 0)
+        prompt_pages = kv_pages_for_tokens(prompt_tokens)
+        req_pages = prompt_pages + KV_LEASE_PAGES_PER_2048_TOK
+
+        q = self._get_v41_reservation_queue()
+        eng = self._v41_native_engine()
+
+        if eng is not None and hasattr(eng, "reservation_fcfs_stats") and eng.is_ready():
+            fstats = eng.reservation_fcfs_stats()
+            avail_pages = int(fstats.get("available_admission_pages", 0))
+            if avail_pages < req_pages and hasattr(eng, "grow_kv_slab_if_needed"):
+                grow = eng.grow_kv_slab_if_needed(
+                    force=True, available_free_ram_gib=available_free_ram_gib
+                )
+                if grow.get("grew", False):
+                    fstats = eng.reservation_fcfs_stats()
+                    avail_pages = int(fstats.get("available_admission_pages", 0))
+                    new_cap = int(grow.get("n_kv_pages_cap", q.total_kv_pages) or q.total_kv_pages)
+                    if new_cap > q.total_kv_pages:
+                        q.total_kv_pages = new_cap
+            native_id = self._v41_req_id_map.get(rid)
+            if native_id is None:
+                native_id = self._v41_next_native_req_id
+                self._v41_next_native_req_id += 1
+                self._v41_req_id_map[rid] = native_id
+                eng.reservation_fcfs_enqueue(
+                    native_id, prompt_pages, decode_lease_pages=KV_LEASE_PAGES_PER_2048_TOK
+                )
+            # S2-H2: Default allow_easy_backfill=False for single-request probe so another
+            # waiting request's native_id can NEVER be popped & leaked!
+            adm = eng.reservation_fcfs_try_admit(allow_easy_backfill=bool(allow_easy_backfill))
+            if adm.get("admitted", False):
+                adm_nid = int(adm.get("req_id", 0))
+                if adm_nid == native_id:
+                    q.remove(rid)
+                    self._v41_queued_for_kv.discard(rid)
+                    return True, "admitted_native_fcfs"
+                # Defensive: if allow_easy_backfill=True admitted a different native_id, release
+                # it so it is never leaked (use v41_select_waiting_index for batch backfill!).
+                with suppress(Exception):
+                    eng.reservation_fcfs_release(adm_nid)
+                for k_rid, k_nid in list(self._v41_req_id_map.items()):
+                    if k_nid == adm_nid:
+                        self._v41_req_id_map.pop(k_rid, None)
+                        break
+            # Not admitted yet: ensure queued in ReservationFCFSQueue for `: queued\n\n` keepalive
+            if not q.has_pending(rid):
+                q.enqueue(rid, prompt_tokens)
+            self._v41_queued_for_kv.add(rid)
+            return False, "kv_full_queued"
+
+        # Python ReservationFCFSQueue fallback when native engine is not attached (e.g. unit tests)
+        if not q.has_pending(rid):
+            q.enqueue(rid, prompt_tokens)
+        used_pages = 0
+        # S2-C2: self.running is dict[str, Request] — MUST iterate values(), never string keys!
+        # UP7-P9 Bug #2 & #3: Use real Request.num_output_tokens and dynamic 40-pg/2048-tok lease!
+        from .patches.deepseek_v41.spec_scheduler import lease_pages_for_output_tokens
+        for r in self._v41_iter_requests(getattr(self, "running", None)) + self._v41_iter_requests(
+            getattr(self, "prefilling", None)
+        ):
+            r_out = int(getattr(r, "num_output_tokens", 0) or 0)
+            r_toks = int(getattr(r, "num_prompt_tokens", 0) or 0) + r_out
+            used_pages += kv_pages_for_tokens(r_toks) + lease_pages_for_output_tokens(r_out)
+        # UP7-P9 Bug #9: max_admit=1 prevents popping & silently leaking other waiting items!
+        admitted = q.admit_ready(used_kv_pages=used_pages, max_admit=1)
+        if any(item.request_id == rid for item in admitted):
+            self._v41_queued_for_kv.discard(rid)
+            return True, "admitted_fcfs"
+        self._v41_queued_for_kv.add(rid)
+        return False, "kv_full_queued"
+
+    def v41_select_waiting_index(
+        self, *, available_free_ram_gib: float | None = None
+    ) -> tuple[int | None, str]:
+        """S2-H2: Select the exact waiting request index admitted by native/Python ReservationFCFS
+        + Easy Backfill so a backfilled request is promoted cleanly and NEVER leaked!"""
+        from .patches.deepseek_v41.spec_scheduler import (
+            KV_LEASE_PAGES_PER_2048_TOK,
+            kv_pages_for_tokens,
+        )
+
+        waiting_list = list(getattr(self, "waiting", []) or [])
+        if not waiting_list:
+            return None, "empty"
+
+        q = self._get_v41_reservation_queue()
+        eng = self._v41_native_engine()
+
+        if (
+            eng is not None
+            and getattr(eng, "has_loaded_weights", True)
+            and hasattr(eng, "reservation_fcfs_stats")
+            and eng.is_ready()
+        ):
+            if hasattr(self, "v41_reconcile_reservation_queue"):
+                self.v41_reconcile_reservation_queue()
+            # Enqueue all waiting requests into native ReservationFCFS so C++ can Easy-Backfill!
+            fstats = eng.reservation_fcfs_stats()
+            avail_pages = int(fstats.get("available_admission_pages", 0))
+            head_toks = int(getattr(waiting_list[0], "num_prompt_tokens", 0) or 0)
+            head_req_pages = kv_pages_for_tokens(head_toks) + KV_LEASE_PAGES_PER_2048_TOK
+            if avail_pages < head_req_pages and hasattr(eng, "reclaim_v41_gpu_pins"):
+                with suppress(Exception):
+                    if eng.reclaim_v41_gpu_pins(head_req_pages - avail_pages) > 0:
+                        fstats = eng.reservation_fcfs_stats()
+                        avail_pages = int(fstats.get("available_admission_pages", 0))
+            if avail_pages < head_req_pages and hasattr(eng, "grow_kv_slab_if_needed"):
+                grow = eng.grow_kv_slab_if_needed(
+                    force=True, available_free_ram_gib=available_free_ram_gib
+                )
+                if grow.get("grew", False):
+                    new_cap = int(grow.get("n_kv_pages_cap", q.total_kv_pages) or q.total_kv_pages)
+                    if new_cap > q.total_kv_pages:
+                        q.total_kv_pages = new_cap
+
+            nid_to_idx: dict[int, int] = {}
+            for idx, req in enumerate(waiting_list):
+                rid = str(getattr(req, "request_id", id(req)))
+                ptoks = int(getattr(req, "num_prompt_tokens", 0) or 0)
+                ppages = kv_pages_for_tokens(ptoks)
+                nid = self._v41_req_id_map.get(rid)
+                if nid is None:
+                    nid = self._v41_next_native_req_id
+                    self._v41_next_native_req_id += 1
+                    self._v41_req_id_map[rid] = nid
+                    eng.reservation_fcfs_enqueue(
+                        nid, ppages, decode_lease_pages=KV_LEASE_PAGES_PER_2048_TOK
+                    )
+                nid_to_idx[nid] = idx
+
+            # UP7-P6: evaluate UnifiedPinAccountant monotonic r_head deficit + DLPM-PEEK ordering.
+            head_req = waiting_list[0]
+            head_rid_str = str(getattr(head_req, "request_id", id(head_req)))
+            head_nid_val = int(self._v41_req_id_map.get(head_rid_str, 0) or 0)
+            head_wait_ms = float(getattr(head_req, "wait_elapsed_ms", 0.0) or 0.0)
+            has_victim = bool(getattr(self, "running", None))
+            accountant = getattr(self, "_pin_accountant", None)
+            if accountant is not None and head_nid_val > 0:
+                accountant.evaluate_head(
+                    head_nid_val,
+                    head_req_pages,
+                    head_wait_ms,
+                    has_victim,
+                )
+
+            # B-M3: Purge stale/orphan native_ids and retry bounded by len(waiting) + 4!
+            max_probes = len(waiting_list) + 4
+            for _probe in range(max_probes):
+                allow_bf = True
+                if accountant is not None and len(waiting_list) > 1:
+                    bf_order = sorted(
+                        range(1, len(waiting_list)),
+                        key=lambda i: self._dlpm_peek_wait_key(
+                            compat_sig=str(getattr(waiting_list[i], "tenant_id", "") or ""),
+                            is_vlm=bool(getattr(waiting_list[i], "is_vlm", False)),
+                            prefix_hit_blocks=int(getattr(waiting_list[i], "shared_prefix_blocks", 0) or 0),
+                            cluster_size=1,
+                            arrival_seq=i,
+                        ).sort_tuple(),
+                    )
+                    bf_toks = int(getattr(waiting_list[bf_order[0]], "num_prompt_tokens", 0) or 0)
+                    bf_pages = kv_pages_for_tokens(bf_toks) + KV_LEASE_PAGES_PER_2048_TOK
+                    allow_bf = accountant.allow_backfill(bf_pages)
+                adm = eng.reservation_fcfs_try_admit(allow_easy_backfill=allow_bf)
+                if not adm.get("admitted", False):
+                    break
+                adm_nid = int(adm.get("req_id", 0))
+                if adm_nid in nid_to_idx:
+                    win_idx = nid_to_idx[adm_nid]
+                    win_rid = str(getattr(waiting_list[win_idx], "request_id", id(waiting_list[win_idx])))
+                    q.remove(win_rid)
+                    self._v41_queued_for_kv.discard(win_rid)
+                    if accountant is not None and win_idx == 0:
+                        accountant.clear_head_reservation(adm_nid)
+                    return win_idx, ("admitted_native_backfill" if win_idx > 0 else "admitted_native_fcfs")
+                # Orphan native_id not in self.waiting — release & purge map, then retry immediately!
+                with suppress(Exception):
+                    eng.reservation_fcfs_release(adm_nid)
+                for k_rid, k_nid in list(self._v41_req_id_map.items()):
+                    if k_nid == adm_nid:
+                        self._v41_req_id_map.pop(k_rid, None)
+                        break
+
+            for req in waiting_list:
+                rid = str(getattr(req, "request_id", id(req)))
+                ptoks = int(getattr(req, "num_prompt_tokens", 0) or 0)
+                if not (q.has_pending(rid) if hasattr(q, "has_pending") else (rid in q.pending_ids())):
+                    q.enqueue(rid, ptoks)
+                self._v41_queued_for_kv.add(rid)
+            return None, "kv_full_queued"
+
+        # Python ReservationFCFSQueue path
+        from .patches.deepseek_v41.spec_scheduler import compute_soft_cot_headroom_pages
+
+        rid_to_idx: dict[str, int] = {}
+        for idx, req in enumerate(waiting_list):
+            rid = str(getattr(req, "request_id", id(req)))
+            rid_to_idx[rid] = idx
+            if not (q.has_pending(rid) if hasattr(q, "has_pending") else (rid in q.pending_ids())):
+                q.enqueue(rid, int(getattr(req, "num_prompt_tokens", 0) or 0))
+        used_pages = 0
+        from .patches.deepseek_v41.spec_scheduler import lease_pages_for_output_tokens
+        for r in self._v41_iter_requests(getattr(self, "running", None)) + self._v41_iter_requests(
+            getattr(self, "prefilling", None)
+        ):
+            r_out = int(getattr(r, "num_output_tokens", 0) or 0)
+            r_toks = int(getattr(r, "num_prompt_tokens", 0) or 0) + r_out
+            used_pages += kv_pages_for_tokens(r_toks) + lease_pages_for_output_tokens(r_out)
+        admitted = q.admit_ready(used_kv_pages=used_pages, max_admit=1)
+        if admitted:
+            win_rid = admitted[0].request_id
+            if win_rid in rid_to_idx:
+                self._v41_queued_for_kv.discard(win_rid)
+                win_idx = rid_to_idx[win_rid]
+                return win_idx, ("admitted_backfill" if win_idx > 0 else "admitted_fcfs")
+        for req in waiting_list:
+            self._v41_queued_for_kv.add(str(getattr(req, "request_id", id(req))))
+        return None, "kv_full_queued"
+
+    def _v41_compute_kv_blocked_sig(self) -> tuple[Any, ...]:
+        """B-M4: Include head waiting request_id & native available_admission_pages in blocked sig."""
+        waiting = getattr(self, "waiting", None)
+        head_rid = str(waiting[0].request_id) if waiting else None
+        avail_pages = -1
+        eng = self._v41_native_engine()
+        if eng is not None and hasattr(eng, "reservation_fcfs_stats") and eng.is_ready():
+            with suppress(Exception):
+                avail_pages = int(eng.reservation_fcfs_stats().get("available_admission_pages", -1))
+        return (
+            len(getattr(self, "running", []) or []),
+            len(getattr(self, "prefilling", []) or []),
+            len(waiting or []),
+            head_rid,
+            avail_pages,
+        )
+
+    def _v41_defer_back_to_waiting(self, request: Any, orig_idx: int = 0) -> None:
+        """B-C1: Release native ReservationFCFS on EVERY post-admission deferral back to waiting,
+        clear blocked signature, and preserve queue position for Easy Backfill deferrals!"""
+        rid = str(getattr(request, "request_id", ""))
+        if rid and (
+            self._is_deepseek_v41_model()
+            or rid in getattr(self, "_v41_req_id_map", {})
+        ):
+            # UP7-P9 Bug #4: Preserve _v41_prefill_jobs wait_chunks aging across deferral!
+            self.v41_release_reservation(rid, preserve_prefill_job=True)
+        self._v41_kv_blocked_sig = None
+        if orig_idx <= 0 or not self.waiting:
+            self.waiting.appendleft(request)
+        else:
+            ins_at = min(int(orig_idx), len(self.waiting))
+            if hasattr(self.waiting, "insert"):
+                self.waiting.insert(ins_at, request)
+            else:
+                self.waiting.appendleft(request)
+
+    def _v41_resolve_request_slot_and_cache(self, request: Any) -> tuple[int | None, Any]:
+        """B-H1: Resolve live native GPU slot_id from DeepseekV41Cache (or BatchGenerator row cache)."""
+        rid = str(getattr(request, "request_id", ""))
+        # 1. Request's own prompt_cache (DeepseekV41Cache layers)
+        pc = getattr(request, "prompt_cache", None)
+        if pc and isinstance(pc, (list, tuple)):
+            sid = getattr(pc[0], "_v41_native_slot_id", None)
+            if sid is not None:
+                return int(sid), pc
+        # 2. Active BatchGenerator generation_batch row cache matching request_id_to_uid
+        bg = getattr(self, "batch_generator", None)
+        gb = getattr(bg, "_generation_batch", None) if bg is not None else None
+        uid_map = getattr(self, "request_id_to_uid", None)
+        if gb is not None and isinstance(uid_map, dict) and rid in uid_map:
+            uid = uid_map[rid]
+            gb_uids = list(getattr(gb, "uids", ()) or ())
+            if uid in gb_uids:
+                r_idx = gb_uids.index(uid)
+                gb_pc = getattr(gb, "prompt_cache", None)
+                if gb_pc and isinstance(gb_pc, (list, tuple)):
+                    c0 = gb_pc[0]
+                    rows = getattr(c0, "_rows", None)
+                    if rows is not None and r_idx < len(rows):
+                        row_cache = [layer._rows[r_idx] for layer in gb_pc]
+                        sid = getattr(row_cache[0], "_v41_native_slot_id", None)
+                        if sid is not None:
+                            return int(sid), row_cache
+                    elif len(gb_uids) == 1:
+                        sid = getattr(c0, "_v41_native_slot_id", None)
+                        if sid is not None:
+                            return int(sid), gb_pc
+        # 3. Direct attribute fallback (unit-test override)
+        direct_sid = getattr(request, "_v41_native_slot_id", None)
+        if direct_sid is not None:
+            return int(direct_sid), pc
+        return None, pc
+
+    def _v41_remove_running_request(self, request_id: str) -> None:
+        """Remove ``request_id`` from ``self.running`` whether dict or list (UP7-P5)."""
+        running = getattr(self, "running", None)
+        if isinstance(running, dict):
+            running.pop(request_id, None)
+        elif isinstance(running, list):
+            for idx in range(len(running) - 1, -1, -1):
+                if str(getattr(running[idx], "request_id", "")) == request_id:
+                    running.pop(idx)
+
+    def _v41_requeue_waiting_unique(self, req_obj: Any, request_id: str) -> None:
+        """Prepend ``req_obj`` to ``self.waiting`` only if not already queued."""
+        waiting = getattr(self, "waiting", None)
+        if waiting is None:
+            return
+        if any(str(getattr(item, "request_id", "")) == request_id for item in waiting):
+            return
+        waiting.appendleft(req_obj)
+
+    @staticmethod
+    def _v41_detach_cache_leases(v_cache: Any) -> None:
+        """Detach stale slot leases on cache layers without double-freeing."""
+        if not v_cache or not isinstance(v_cache, (list, tuple)):
+            return
+        for layer_c in v_cache:
+            old_ls = getattr(layer_c, "_v41_native_slot_lease", None)
+            if old_ls is not None and callable(
+                getattr(old_ls, "detach_without_free", None)
+            ):
+                old_ls.detach_without_free()
+            layer_c._v41_native_slot_lease = None
+            layer_c._v41_native_slot_id = None
+
+    def _v41_drop_preempted_tracking(self, request_id: str) -> None:
+        """Clear host preemption bookkeeping for an aborted/finished request."""
+        snaps = getattr(self, "_v41_preempted_snapshots", None)
+        if snaps is not None:
+            snaps.pop(request_id, None)
+        reqs = getattr(self, "_v41_preempted_requests", None)
+        if reqs is not None:
+            reqs.pop(request_id, None)
+        pages = getattr(self, "_v41_preempted_page_counts", None)
+        if pages is not None:
+            pages.pop(request_id, None)
+
+    def _v41_is_slot_preemptible(self, req_obj: Any) -> bool:
+        """Skip slots currently in PRE_STAGING, FROZEN_COMMITTING, or DRAINING_TO_FREE."""
+        rid = str(getattr(req_obj, "request_id", ""))
+        if not rid:
+            return False
+        state = getattr(req_obj, "_v41_slot_lifecycle_state", None)
+        return state not in (
+            "PRE_STAGING",
+            "READY_TO_ADMIT",
+            "FROZEN_COMMITTING",
+            "DRAINING_TO_FREE",
+        )
+
+    def v41_reclaim_or_restore_if_needed(
+        self,
+        *,
+        available_free_ram_gib: float | None = None,
+        kv_exhausted: bool = False,
+    ) -> dict[str, Any]:
+        """S2-H3 / B-H1 / O3B-P6 / UP7-P5: Live Option A vm_watchdog & slot preemption/restoration.
+
+        Fixes all 7 audited defects:
+          1. Uses actual snapshot required_pages (never hardcoded 256).
+          2. Requires eng.rebind_cache_slot() success (no silent setattr bypass!).
+          3. Cleans orphaned snapshots and deduplicates self.waiting requeues.
+          4. Allows victim preemption when len(running) >= 1 under severe pressure
+             while skipping PRE_STAGING / FROZEN_COMMITTING / DRAINING_TO_FREE slots.
+          5. Aborts preemption if _remove_uid_from_active_batch is missing/non-callable
+             or raises (never pretends a live GPU slot was detached!).
+          6. Removes victim from self.running whether dict or list (both paths).
+          7. Detaches stale slot leases cleanly on success AND requeue-on-fail paths.
+        """
+        eng = self._v41_native_engine()
+        if eng is None or not eng.is_ready():
+            return {"action": "noop", "reason": "no_native_engine"}
+        from .patches.deepseek_v41.metal41_engine import query_system_free_ram_gib
+
+        if not hasattr(self, "_v41_preempted_requests"):
+            self._v41_preempted_requests = {}
+        if not hasattr(self, "_v41_preempted_page_counts"):
+            self._v41_preempted_page_counts: dict[str, int] = {}
+        min_free = self.v41_vm_watchdog_min_free_ram_gib()
+        free_gib = (
+            float(available_free_ram_gib)
+            if available_free_ram_gib is not None
+            else self._get_cached_free_ram_gib()
+        )
+        # 1. Restore host-preempted slots once free RAM recovers with >= 4 GiB hysteresis
+        if (
+            self._v41_preempted_snapshots
+            and free_gib is not None
+            and free_gib >= min_free + 4.0
+        ):
+            from .patches.deepseek_v41.spec_scheduler import (
+                KV_LEASE_PAGES_PER_2048_TOK,
+                kv_pages_for_tokens,
+            )
+            fstats = (
+                eng.reservation_fcfs_stats()
+                if hasattr(eng, "reservation_fcfs_stats")
+                else {}
+            )
+            free_kv_pages = int(fstats.get("free_kv_pages", 0))
+            for req_id in list(self._v41_preempted_snapshots.keys()):
+                if req_id not in self._v41_preempted_requests:
+                    # Drop orphan snapshot whose request object is gone (prevents permanent wedge).
+                    if callable(getattr(self, "_v41_drop_preempted_tracking", None)):
+                        self._v41_drop_preempted_tracking(req_id)
+                    else:
+                        self._v41_preempted_snapshots.pop(req_id, None)
+                        self._v41_preempted_requests.pop(req_id, None)
+                        if hasattr(self, "_v41_preempted_page_counts"):
+                            self._v41_preempted_page_counts.pop(req_id, None)
+                    continue
+                snap = self._v41_preempted_snapshots.get(req_id)
+                saved_pair = self._v41_preempted_requests.get(req_id)
+                if isinstance(snap, tuple) and len(snap) == 2:
+                    snap_pages = int(snap[1] or 0)
+                else:
+                    snap_pages = int(self._v41_preempted_page_counts.get(req_id, 0) or 0)
+                if snap_pages <= 0 and saved_pair is not None:
+                    s_req = saved_pair[0]
+                    snap_pages = (
+                        kv_pages_for_tokens(
+                            int(getattr(s_req, "num_prompt_tokens", 0) or 0)
+                            + int(getattr(s_req, "num_output_tokens", 0) or 0)
+                        )
+                        + KV_LEASE_PAGES_PER_2048_TOK
+                    )
+                if snap_pages <= 0:
+                    snap_pages = KV_LEASE_PAGES_PER_2048_TOK
+                snap_pages = max(1, snap_pages)
+                if free_kv_pages < snap_pages:
+                    continue
+                alloc_fn = getattr(eng, "allocate_slot", None) or getattr(
+                    eng, "alloc_slot", None
+                )
+                if not callable(alloc_fn):
+                    return {"action": "noop", "reason": "no_slot_allocator"}
+                try:
+                    dst_slot = int(alloc_fn())
+                except RuntimeError:
+                    dst_slot = -1
+                if dst_slot < 0:
+                    continue
+                saved_snap_id = self._v41_preempted_snapshots.get(req_id)
+                saved_pages = self._v41_preempted_page_counts.get(req_id)
+                res = self.v41_restore_preempted_slot(req_id, dst_slot)
+                if res.get("ok"):
+                    saved = self._v41_preempted_requests.get(req_id)
+                    if saved is None:
+                        if callable(getattr(self, "_v41_drop_preempted_tracking", None)):
+                            self._v41_drop_preempted_tracking(req_id)
+                        else:
+                            self._v41_preempted_snapshots.pop(req_id, None)
+                            self._v41_preempted_requests.pop(req_id, None)
+                            if hasattr(self, "_v41_preempted_page_counts"):
+                                self._v41_preempted_page_counts.pop(req_id, None)
+                        with suppress(Exception):
+                            eng.free_slot(dst_slot)
+                        continue
+                    req_obj, req_cache = saved
+                    if req_cache and isinstance(req_cache, (list, tuple)):
+                        rebind_fn = getattr(eng, "rebind_cache_slot", None)
+                        if not callable(rebind_fn):
+                            # FIXABLE-07: Restore snapshot tracking on failure; refusing unsafe setattr slot rebind bypass!
+                            if saved_snap_id is not None:
+                                self._v41_preempted_snapshots[req_id] = saved_snap_id
+                            if saved_pages is not None:
+                                self._v41_preempted_page_counts[req_id] = saved_pages
+                            with suppress(Exception):
+                                eng.free_slot(dst_slot)
+                            return {
+                                "action": "noop",
+                                "reason": "missing_rebind_cache_slot",
+                            }
+                        bg = getattr(self, "batch_generator", None)
+                        gb = getattr(bg, "_generation_batch", None)
+                        spec_st = getattr(gb, "_omlx_native_m41_spec_state", None)
+                        req_uid = getattr(req_obj, "batch_uid", None)
+                        try:
+                            rebind_ok = rebind_fn(
+                                req_cache,
+                                dst_slot,
+                                spec_state=spec_st,
+                                uid=req_uid,
+                            )
+                        except Exception:
+                            # FIXABLE-07: Restore snapshot tracking & free slot on ANY exception!
+                            if saved_snap_id is not None:
+                                self._v41_preempted_snapshots[req_id] = saved_snap_id
+                            if saved_pages is not None:
+                                self._v41_preempted_page_counts[req_id] = saved_pages
+                            with suppress(Exception):
+                                eng.free_slot(dst_slot)
+                            return {
+                                "action": "noop",
+                                "reason": "rebind_cache_slot_error",
+                            }
+                        if rebind_ok is False:
+                            # FIXABLE-07: Restore snapshot tracking on failure so it is never lost!
+                            if saved_snap_id is not None:
+                                self._v41_preempted_snapshots[req_id] = saved_snap_id
+                            if saved_pages is not None:
+                                self._v41_preempted_page_counts[req_id] = saved_pages
+                            with suppress(Exception):
+                                eng.free_slot(dst_slot)
+                            return {
+                                "action": "noop",
+                                "reason": "rebind_cache_slot_failed",
+                            }
+                        req_obj.prompt_cache = req_cache
+                    self._v41_preempted_requests.pop(req_id, None)
+                    self._v41_preempted_page_counts.pop(req_id, None)
+                    self._v41_preempted_snapshots.pop(req_id, None)
+                    self._invalidate_free_ram_cache()
+                    req_obj._v41_native_slot_id = dst_slot
+                    req_obj.status = RequestStatus.WAITING
+                    req_obj.batch_uid = None
+                    if callable(getattr(self, "_v41_requeue_waiting_unique", None)):
+                        self._v41_requeue_waiting_unique(req_obj, req_id)
+                    else:
+                        waiting_q = getattr(self, "waiting", None)
+                        if waiting_q is not None and not any(
+                            str(getattr(r, "request_id", "")) == str(req_id) for r in waiting_q
+                        ):
+                            waiting_q.appendleft(req_obj)
+                    self._v41_kv_blocked_sig = None
+                    return {
+                        "action": "restored",
+                        "request_id": req_id,
+                        "dst_slot": dst_slot,
+                        "free_ram_gib": free_gib,
+                        "min_free_ram_gib": min_free,
+                    }
+                with suppress(Exception):
+                    eng.free_slot(dst_slot)
+            return {"action": "noop", "reason": "no_free_slot_for_restore"}
+
+        # 2. Under Option A vm_watchdog RAM pressure OR explicit KV exhaustion, preempt a V4.1 victim slot
+        if kv_exhausted or (free_gib is not None and free_gib < min_free):
+            running_reqs = self._v41_iter_requests(getattr(self, "running", None))
+            preemptible_fn = getattr(self, "_v41_is_slot_preemptible", None)
+            candidates = [
+                r
+                for r in running_reqs
+                if (
+                    preemptible_fn(r)
+                    if callable(preemptible_fn)
+                    else (
+                        bool(str(getattr(r, "request_id", "")))
+                        and getattr(r, "_v41_slot_lifecycle_state", None)
+                        not in (
+                            "PRE_STAGING",
+                            "READY_TO_ADMIT",
+                            "FROZEN_COMMITTING",
+                            "DRAINING_TO_FREE",
+                        )
+                    )
+                )
+            ]
+            if len(candidates) >= 1 and (
+                kv_exhausted
+                or len(running_reqs) > 1
+                or (free_gib is not None and free_gib < max(0.0, min_free - 2.0))
+            ):
+                if kv_exhausted:
+                    from .patches.deepseek_v41.spec_scheduler import (
+                        select_kv_eviction_victim,
+                    )
+
+                    picked = select_kv_eviction_victim(candidates)
+                    victim = picked if picked is not None else candidates[-1]
+                else:
+                    victim = candidates[-1]
+                v_rid = str(getattr(victim, "request_id", ""))
+                v_slot, v_cache = self._v41_resolve_request_slot_and_cache(victim)
+                if (
+                    v_slot is not None
+                    and v_rid
+                    and v_rid not in self._v41_preempted_snapshots
+                ):
+                    # B-H1 / UP7-P5: Detach victim from active BatchGenerator FIRST; if detach
+                    # function is missing or raises, abort preemption so we NEVER preempt a live
+                    # GPU slot that BatchGenerator still executes!
+                    uid_map = getattr(self, "request_id_to_uid", None)
+                    detached_uid = None
+                    if isinstance(uid_map, dict) and v_rid in uid_map:
+                        v_uid = uid_map[v_rid]
+                        rem_fn = getattr(self, "_remove_uid_from_active_batch", None)
+                        if not callable(rem_fn):
+                            return {
+                                "action": "noop",
+                                "reason": "missing_detach_fn",
+                            }
+                        try:
+                            rem_fn(v_uid)
+                        except Exception:
+                            logger.warning(
+                                "Aborting DeepSeek-V4.1 preemption for %s: failed to detach uid %s from active batch",
+                                v_rid,
+                                v_uid,
+                                exc_info=True,
+                            )
+                            return {"action": "noop", "reason": "detach_failed"}
+                        detached_uid = v_uid
+                    res = self.v41_preempt_victim_slot(v_rid, int(v_slot))
+                    if res.get("ok"):
+                        if detached_uid is not None and isinstance(uid_map, dict):
+                            uid_map.pop(v_rid, None)
+                            if hasattr(self, "uid_to_request_id"):
+                                self.uid_to_request_id.pop(detached_uid, None)
+                        if callable(getattr(self, "_v41_remove_running_request", None)):
+                            self._v41_remove_running_request(v_rid)
+                        else:
+                            run_c = getattr(self, "running", None)
+                            if isinstance(run_c, dict):
+                                run_c.pop(v_rid, None)
+                            elif isinstance(run_c, list):
+                                run_c[:] = [
+                                    r for r in run_c if str(getattr(r, "request_id", "")) != v_rid
+                                ]
+                        if callable(getattr(self, "_v41_detach_cache_leases", None)):
+                            self._v41_detach_cache_leases(v_cache)
+                        elif v_cache and isinstance(v_cache, (list, tuple)):
+                            for _lc in v_cache:
+                                _ls = getattr(_lc, "_v41_native_slot_lease", None)
+                                if _ls is not None and callable(getattr(_ls, "detach_without_free", None)):
+                                    _ls.detach_without_free()
+                                _lc._v41_native_slot_lease = None
+                                _lc._v41_native_slot_id = None
+                        # W7-07: Free preempted slot once after detaching cache leases so 40+ cycles never leak!
+                        with suppress(Exception):
+                            eng.free_slot(int(v_slot))
+                        self._v41_preempted_requests[v_rid] = (victim, v_cache)
+                        self._v41_preempted_page_counts[v_rid] = max(
+                            1,
+                            int(
+                                res.get(
+                                    "required_pages",
+                                    res.get("pages_freed", 256),
+                                )
+                            ),
+                        )
+                        self.v41_release_reservation(v_rid)
+                        # Restore tracking dropped by v41_release_reservation (active preemption!)
+                        self._v41_preempted_snapshots[v_rid] = int(res.get("snapshot_id", 0))
+                        self._v41_preempted_requests[v_rid] = (victim, v_cache)
+                        self._v41_preempted_page_counts[v_rid] = max(
+                            1,
+                            int(
+                                res.get(
+                                    "required_pages",
+                                    res.get("pages_freed", 256),
+                                )
+                            ),
+                        )
+                        self._v41_kv_blocked_sig = None
+                        return {
+                            "action": "preempted",
+                            "request_id": v_rid,
+                            "slot_id": int(v_slot),
+                            "free_ram_gib": free_gib,
+                            "min_free_ram_gib": min_free,
+                        }
+                    if detached_uid is not None:
+                        # HIGH-2 / UP7-P5: Victim was already detached from batch_generator, so
+                        # never leave it as a zombie in self.running — detach stale lease and
+                        # requeue cleanly onto self.waiting (deduplicated!).
+                        if isinstance(uid_map, dict):
+                            uid_map.pop(v_rid, None)
+                        if hasattr(self, "uid_to_request_id"):
+                            self.uid_to_request_id.pop(detached_uid, None)
+                        if callable(getattr(self, "_v41_remove_running_request", None)):
+                            self._v41_remove_running_request(v_rid)
+                        else:
+                            run_c = getattr(self, "running", None)
+                            if isinstance(run_c, dict):
+                                run_c.pop(v_rid, None)
+                            elif isinstance(run_c, list):
+                                run_c[:] = [
+                                    r for r in run_c if str(getattr(r, "request_id", "")) != v_rid
+                                ]
+                        if callable(getattr(self, "_v41_detach_cache_leases", None)):
+                            self._v41_detach_cache_leases(v_cache)
+                        elif v_cache and isinstance(v_cache, (list, tuple)):
+                            for _lc in v_cache:
+                                _ls = getattr(_lc, "_v41_native_slot_lease", None)
+                                if _ls is not None and callable(getattr(_ls, "detach_without_free", None)):
+                                    _ls.detach_without_free()
+                                _lc._v41_native_slot_lease = None
+                                _lc._v41_native_slot_id = None
+                        self.v41_release_reservation(v_rid)
+                        self._v41_kv_blocked_sig = None
+                        victim.status = RequestStatus.WAITING
+                        victim.batch_uid = None
+                        if callable(getattr(self, "_v41_requeue_waiting_unique", None)):
+                            self._v41_requeue_waiting_unique(victim, v_rid)
+                        else:
+                            waiting_q = getattr(self, "waiting", None)
+                            if waiting_q is not None and not any(
+                                str(getattr(r, "request_id", "")) == str(v_rid) for r in waiting_q
+                            ):
+                                waiting_q.appendleft(victim)
+                        return {
+                            "action": "requeued_on_preempt_fail",
+                            "request_id": v_rid,
+                            "slot_id": int(v_slot),
+                            "free_ram_gib": free_gib,
+                            "min_free_ram_gib": min_free,
+                        }
+        return {
+            "action": "noop",
+            "free_ram_gib": free_gib,
+            "min_free_ram_gib": min_free,
+        }
+
+    def v41_reconcile_reservation_queue(self) -> int:
+        """[W6-09] Reconcile native FCFS reservation queue against live scheduler queues on inversion."""
+        eng = self._v41_native_engine()
+        if eng is None or not hasattr(eng, "reservation_fcfs_release"):
+            return 0
+        live_rids: set[str] = set()
+        for container in (
+            getattr(self, "waiting", None),
+            getattr(self, "prefilling", None),
+            getattr(self, "running", None),
+        ):
+            for req in self._v41_iter_requests(container):
+                live_rids.add(str(getattr(req, "request_id", id(req))))
+        reconciled = 0
+        for rid, native_id in list(self._v41_req_id_map.items()):
+            if rid not in live_rids:
+                self._v41_req_id_map.pop(rid, None)
+                self._v41_queued_for_kv.discard(rid)
+                if getattr(self, "_v41_reservation_queue", None) is not None:
+                    self._v41_reservation_queue.remove(rid)
+                with suppress(Exception):
+                    eng.reservation_fcfs_release(int(native_id))
+                reconciled += 1
+        return reconciled
+
+    def v41_consume_reservation(self, request_id: str, pages_allocated: int) -> bool:
+        """[W6-13] Consume native FCFS reservation once KV pages are allocated to prevent double-charging."""
+        rid = str(request_id)
+        req_id_map = getattr(self, "_v41_req_id_map", None)
+        if not req_id_map:
+            return False
+        native_id = req_id_map.get(rid)
+        if native_id is None:
+            return False
+        eng = self._v41_native_engine()
+        if eng is None or not hasattr(eng, "reservation_fcfs_consume"):
+            return False
+        with suppress(Exception):
+            return bool(
+                eng.reservation_fcfs_consume(int(native_id), max(0, int(pages_allocated)))
+            )
+        return False
+
+    def v41_maybe_reserve_decode_lease(self, request: Any) -> bool:
+        """UP7-P9 Bug #10: Wire native reserve_decode_lease() every 2,048 decoded tokens."""
+        from .patches.deepseek_v41.spec_scheduler import KV_LEASE_PAGES_PER_2048_TOK
+
+        rid = str(getattr(request, "request_id", ""))
+        if not rid:
+            return True
+        out_toks = int(getattr(request, "num_output_tokens", 0) or 0)
+        lease_epoch = out_toks // 2048
+        epochs = getattr(self, "_v41_decode_lease_epochs", None)
+        if epochs is None:
+            epochs = {}
+            self._v41_decode_lease_epochs = epochs
+        last_epoch = int(epochs.get(rid, 0))
+        if lease_epoch <= last_epoch:
+            return True
+        native_id = self._v41_req_id_map.get(rid)
+        eng = self._v41_native_engine()
+        if native_id is None or eng is None or not hasattr(eng, "reserve_decode_lease"):
+            epochs[rid] = lease_epoch
+            return True
+        delta_pages = (lease_epoch - last_epoch) * KV_LEASE_PAGES_PER_2048_TOK
+        ok = bool(eng.reserve_decode_lease(native_id, delta_pages))
+        if ok:
+            epochs[rid] = lease_epoch
+        return ok
+
+    def v41_release_reservation(
+        self, request_id: str, *, preserve_prefill_job: bool = False
+    ) -> None:
+        rid = str(request_id)
+        self._v41_queued_for_kv.discard(rid)
+        if not preserve_prefill_job:
+            self._v41_prefill_jobs.pop(rid, None)
+            sfq = getattr(self, "_v41_hier_sfq_drr", None)
+            if sfq is not None:
+                if hasattr(sfq, "remove_job"):
+                    sfq.remove_job(rid)
+                elif hasattr(sfq, "complete_job"):
+                    sfq.complete_job(rid)
+            epochs = getattr(self, "_v41_decode_lease_epochs", None)
+            if epochs is not None:
+                epochs.pop(rid, None)
+        if getattr(self, "_v41_reservation_queue", None) is not None:
+            self._v41_reservation_queue.remove(rid)
+        if getattr(self, "_v41_req_slot_map", None) is not None:
+            rel_sid = self._v41_req_slot_map.pop(rid, None)
+            if rel_sid is not None and getattr(self, "_v41_tokenflow_ema", None) is not None:
+                with suppress(Exception):
+                    self._v41_tokenflow_ema.release_slot(int(rel_sid))
+        Scheduler._v41_drop_preempted_tracking(self, rid)
+        native_id = self._v41_req_id_map.pop(rid, None)
+        if native_id is not None:
+            eng = self._v41_native_engine()
+            if eng is not None and hasattr(eng, "reservation_fcfs_release"):
+                with suppress(Exception):
+                    eng.reservation_fcfs_release(native_id)
+
+    def poll_v41_queued_keepalives(
+        self, *, now: float | None = None
+    ) -> list[tuple[str, str]]:
+        """Emit `: queued\\n\\n` SSE keepalive frames for KV-full queued DeepSeek-V4.1 requests (HTTP 200!)."""
+        if getattr(self, "_v41_reservation_queue", None) is None:
+            return []
+        return self._v41_reservation_queue.poll_keepalives(now=now)
+
+    def v41_preempt_victim_slot(self, request_id: str, slot_id: int) -> dict[str, Any]:
+        """Preempt a running DeepSeek-V4.1 slot to host RAM to reclaim KV pages for active decode (O3B-P6)."""
+        eng = self._v41_native_engine()
+        if eng is None or not hasattr(eng, "preempt_slot_to_host"):
+            return {"ok": False, "error": "native metal41 engine not attached"}
+        res = eng.preempt_slot_to_host(int(slot_id))
+        if res.get("ok"):
+            rid = str(request_id)
+            pages_need = max(
+                1, int(res.get("required_pages", res.get("pages_freed", 256)) or 256)
+            )
+            self._v41_preempted_snapshots[rid] = (int(res["snapshot_id"]), pages_need)
+            if not hasattr(self, "_v41_preempted_page_counts"):
+                self._v41_preempted_page_counts = {}
+            self._v41_preempted_page_counts[rid] = pages_need
+        return res
+
+    def v41_restore_preempted_slot(self, request_id: str, dst_slot: int) -> dict[str, Any]:
+        """Restore a host-preempted DeepSeek-V4.1 slot bit-identically into `dst_slot`."""
+        eng = self._v41_native_engine()
+        rid = str(request_id)
+        snap_entry = self._v41_preempted_snapshots.get(rid)
+        snap_id = snap_entry[0] if isinstance(snap_entry, tuple) else snap_entry
+        if eng is None or snap_id is None or not hasattr(eng, "restore_preempted_slot"):
+            return {"ok": False, "error": "no preempted snapshot for request"}
+        res = eng.restore_preempted_slot(int(dst_slot), int(snap_id))
+        if res.get("ok"):
+            self._v41_preempted_snapshots.pop(rid, None)
+            if hasattr(self, "_v41_preempted_page_counts"):
+                self._v41_preempted_page_counts.pop(rid, None)
+        return res
+
+    def v41_pre_stage_and_wait_host_fence(
+        self,
+        request: Any,
+        target_pages: list[int],
+        *,
+        pread_fn: Any = None,
+        alloc_ev_seq_fn: Any = None,
+        retire_cb_seq_fn: Any = None,
+        event_wait_fn: Any = None,
+    ) -> dict[str, Any]:
+        """UP7-P5 PRE_STAGING -> READY_TO_ADMIT FSM + Read-Before-Write + CPU host-wait fence.
+
+        Enforces alloc_ev.signaledValue >= max(retire_cb_seq[p]) on CPU (ZERO mx.*)
+        strictly BEFORE any POSIX pread() writes into UMA KV/Idx slabs (vllm#59768).
+        """
+        eng = self._v41_native_engine()
+        slot_id = -1
+        if eng is not None and hasattr(eng, "begin_pre_staging"):
+            slot_id = int(eng.begin_pre_staging(list(target_pages)))
+            if slot_id < 0:
+                return {"ok": False, "state": "FREE", "reason": "prestage_cap_exhausted"}
+        if not hasattr(self, "_v41_active_preads"):
+            self._v41_active_preads = 0
+        self._v41_active_preads += 1
+        request._v41_slot_lifecycle_state = "PRE_STAGING"
+        try:
+            target_seq = 0
+            if callable(retire_cb_seq_fn):
+                for p in target_pages:
+                    target_seq = max(target_seq, int(retire_cb_seq_fn(int(p))))
+            cur_ev = int(alloc_ev_seq_fn()) if callable(alloc_ev_seq_fn) else target_seq
+            if cur_ev < target_seq and (
+                not callable(event_wait_fn) or not bool(event_wait_fn(target_seq))
+            ):
+                if eng is not None and slot_id >= 0 and hasattr(eng, "abort_pre_staging"):
+                    eng.abort_pre_staging(slot_id)
+                request._v41_slot_lifecycle_state = "FREE"
+                return {
+                    "ok": False,
+                    "state": "FREE",
+                    "reason": "host_fence_wait_failed",
+                    "target_seq": target_seq,
+                }
+            if callable(pread_fn):
+                pread_fn(slot_id, list(target_pages))
+            if eng is not None and slot_id >= 0 and hasattr(eng, "mark_ready_to_admit"):
+                eng.mark_ready_to_admit(slot_id)
+            request._v41_slot_lifecycle_state = "READY_TO_ADMIT"
+            return {
+                "ok": True,
+                "state": "READY_TO_ADMIT",
+                "slot_id": slot_id,
+                "target_seq": target_seq,
+            }
+        except BaseException:
+            if eng is not None and slot_id >= 0 and hasattr(eng, "abort_pre_staging"):
+                with suppress(Exception):
+                    eng.abort_pre_staging(slot_id)
+            request._v41_slot_lifecycle_state = "FREE"
+            raise
+        finally:
+            self._v41_active_preads = max(0, self._v41_active_preads - 1)
+
+    def v41_writers_must_yield(self) -> bool:
+        """Read-Before-Write NVMe gate: background writers yield while demand preads are active."""
+        if getattr(self, "_v41_active_preads", 0) > 0:
+            return True
+        eng = self._v41_native_engine()
+        if eng is not None and hasattr(eng, "writers_must_yield"):
+            return bool(eng.writers_must_yield())
+        return False
+
     def _packing_fits_contended_cap(self) -> bool:
         """Whether a contended chunk can hold the head and one more packable row."""
+        if self._is_deepseek_v41_model():
+            # UP4-P2 (RT2-D4-12 bypass #7): V4.1 packing is governed by RegimeSplitPrefillInterleaver.
+            return True
         cap = Scheduler._contended_prefill_cap(self)
         if not cap:
             return True
@@ -8203,8 +10666,24 @@ class Scheduler:
         if state.request.packed_prefill_excluded:
             candidates = []
         companions = []
+        is_v41 = self._is_deepseek_v41_model()
+        max_pack_rows = self._v41_k_pack_cap(candidates) if is_v41 else _PACKED_PREFILL_MAX_ROWS
+        head_bucket: str | None = None
+        classify_bucket = None
+        if is_v41:
+            from omlx.patches.deepseek_v41.spec_scheduler import (
+                classify_v41_homogeneous_bucket,
+            )
+
+            classify_bucket = classify_v41_homogeneous_bucket
+            head_bucket = classify_bucket(
+                is_vlm=(getattr(state.request, "vlm_inputs_embeds", None) is not None),
+                has_cache=(int(state.base_size) > 0),
+                ced_20l=bool(getattr(state.request, "ced_20l", False)),
+                is_wedge=bool(getattr(state.request, "is_wedge", False)),
+            )
         for request in candidates:
-            if len(companions) + 1 >= _PACKED_PREFILL_MAX_ROWS:
+            if len(companions) + 1 >= max_pack_rows:
                 break
             companion = self._prefill_states.get(request.request_id)
             if (
@@ -8214,6 +10693,17 @@ class Scheduler:
                 and not request.packed_prefill_excluded
                 and request.request_id not in self._pending_abort_ids
             ):
+                # UP3-P4 (B2/B7/B21c): Homogeneous bucket isolation — never mix VLM,
+                # CED 20L, wedge, suffix 40L, and cold 40L sequences in one super-chunk!
+                if is_v41 and classify_bucket is not None:
+                    comp_bucket = classify_bucket(
+                        is_vlm=(getattr(request, "vlm_inputs_embeds", None) is not None),
+                        has_cache=(int(companion.base_size) > 0),
+                        ced_20l=bool(getattr(request, "ced_20l", False)),
+                        is_wedge=bool(getattr(request, "is_wedge", False)),
+                    )
+                    if comp_bucket != head_bucket:
+                        continue
                 companions.append(companion)
         cap = Scheduler._contended_prefill_cap(self) if companions else 0
         row_min = self._packed_min_row_tokens or 1
@@ -8248,13 +10738,55 @@ class Scheduler:
             if finishing_tokens and limits[0] - floor > finishing_tokens:
                 # Rows that finish here do not wait for a longer head chunk.
                 limits[0] = floor
-        head = self._plan_prefill_chunk(state, limit=limits.get(0))
+        v41_budgets: dict[str, int] = getattr(self, "_v41_step_chunk_budgets", None) or {}
+        head_limit = limits.get(0)
+        if v41_budgets:
+            b_head = v41_budgets.get(str(state.request.request_id))
+            if b_head is not None and b_head > 0:
+                head_limit = min(head_limit, b_head) if head_limit is not None else b_head
+        head = self._plan_prefill_chunk(state, limit=head_limit)
         plans = [head]
         if head.throttled or not companions or head.tokens < row_min:
             return plans
-        budget = (cap or head.requested_step) - head.tokens
+        # UP3-P4 (B13) + UP7-P9: Honor explicit _v41_step_m_total_budget when set;
+        # otherwise uncontended V4.1 packing uses cap_multi_seq (8192 post-MODE1, else 4096)
+        # instead of head.requested_step (which gave budget=0 for all prompts >= 4,096!).
+        v41_m_cap = int(getattr(self, "_v41_step_m_total_budget", 0) or 0)
+        if v41_m_cap > 0:
+            budget = v41_m_cap - head.tokens
+        elif is_v41 and not cap:
+            decode_active = bool(getattr(self, "running", None))
+            mode1_ok = self._v41_mode1_ready()
+            if not decode_active:
+                max_prompt_len = max(
+                    [int(state.base_size + state.total_length)]
+                    + [
+                        int(c.base_size + c.total_length)
+                        for c in companions
+                    ]
+                )
+                tail_dec = self._select_v41_zero_wait_tail_policy(
+                    len(companions) + 1,
+                    m_max=_V41_MAX_PREFILL_CHUNK if mode1_ok else _V41_DEFAULT_PREFILL_CHUNK,
+                    max_prompt_len=max_prompt_len,
+                    suffix_64k_plus=(
+                        max_prompt_len >= 65536
+                        and state.base_size > 0
+                        and all(c.base_size > 0 for c in companions)
+                    ),
+                )
+                cap_multi_seq = int(tail_dec.m_cap)
+            else:
+                cap_multi_seq = _V41_DEFAULT_PREFILL_CHUNK
+            budget = cap_multi_seq - head.tokens
+        else:
+            budget = (cap or head.requested_step) - head.tokens
         for index, companion in enumerate(companions, start=1):
             limit = min(budget, limits[index]) if cap else None
+            if v41_budgets:
+                b_comp = v41_budgets.get(str(companion.request.request_id))
+                if b_comp is not None and b_comp > 0:
+                    limit = min(limit, b_comp) if limit is not None else b_comp
             if budget <= 0 or limit == 0:
                 continue
             try:
@@ -8275,7 +10807,22 @@ class Scheduler:
 
     def _teardown_prefill_request(self, rid: str) -> None:
         """Release every scheduler resource of an in-flight prefill."""
-        self._prefill_states.pop(rid, None)
+        state = self._prefill_states.pop(rid, None)
+        # UP3-P4 (B12): Release any native Metal 4.1 StatePool slot bound to this prefill request.
+        if state is not None and state.cache and self._is_deepseek_v41_model():
+            lm = getattr(self.model, "language_model", None) or getattr(
+                self.model, "_language_model", None
+            )
+            eng = getattr(lm, "_native_metal41_engine", None) if lm is not None else None
+            if eng is not None and hasattr(eng, "free_cache_slots"):
+                with suppress(Exception):
+                    eng.free_cache_slots(state.cache)
+            else:
+                slot = getattr(state.cache[0], "_v41_native_slot_id", None)
+                if slot is not None and eng is not None and hasattr(eng, "free_slot"):
+                    with suppress(Exception):
+                        if eng.free_slot(int(slot)):
+                            delattr(state.cache[0], "_v41_native_slot_id")
         self._release_paged_cache_for_request(rid)
         self._drop_boundary_snapshots_for_request(rid)
         self.requests.pop(rid, None)
@@ -8394,8 +10941,9 @@ class Scheduler:
 
         pending_prefills = list(self.prefilling)
         still_prefilling: deque[Request] = deque()
-        if Scheduler._packed_prefill_ready(
-            self
+        if (
+            Scheduler._packed_prefill_ready(self)
+            or Scheduler._v41_multiseq_prefill_ready(self)
         ) and Scheduler._packing_fits_contended_cap(self):
             row_min = self._packed_min_row_tokens or 1
 
@@ -8408,8 +10956,53 @@ class Scheduler:
             # These chunks finish their requests; behind a longer head they
             # would wait for its whole prefill, so they run first.
             pending_prefills.sort(key=lambda request: not too_short_to_pack(request))
-        if first:
-            pending_prefills.sort(key=lambda request: request.request_id not in first)
+        # S2-H1 / B-H2 / UP7-P9 Bugs #7, #8, #12: Check _prefill_gate_open() BEFORE calling
+        # v41_decide_interleave_step(mutate_jobs=False); honor action=="decode" (NO DRR bypass!);
+        # and ensure `first` NEVER jumps ahead of `aged` (wait_chunks >= max_wait_chunks)!
+        v41_aged_ids: set[str] = set()
+        self._v41_step_chunk_budgets = {}
+        if self._is_deepseek_v41_model() and pending_prefills and self._prefill_gate_open():
+            v41_dec = self.v41_decide_interleave_step(mutate_jobs=False)
+            if getattr(v41_dec, "action", None) == "decode":
+                still_prefilling.extendleft(reversed(pending_prefills))
+                pending_prefills = []
+            elif getattr(v41_dec, "prefill_chunks", None):
+                self._v41_step_chunk_budgets = {
+                    str(c_rid): int(c_toks)
+                    for c_rid, c_toks in v41_dec.prefill_chunks
+                    if int(c_toks) > 0
+                }
+                order_map = {
+                    str(c_rid): idx
+                    for idx, (c_rid, _c_toks) in enumerate(v41_dec.prefill_chunks)
+                }
+                interleaver = self._get_v41_prefill_interleaver()
+                max_wc = int(getattr(interleaver, "max_wait_chunks", 4))
+                for c_rid, job in getattr(self, "_v41_prefill_jobs", {}).items():
+                    if int(getattr(job, "wait_chunks", 0) or 0) >= max_wc:
+                        v41_aged_ids.add(str(c_rid))
+                pending_prefills.sort(
+                    key=lambda request: order_map.get(str(request.request_id), len(order_map))
+                )
+            if getattr(v41_dec, "action", None) != "decode" and pending_prefills:
+                # UP4-P8: Schedule chunked prefills using HierarchicalSFQDRRScheduler decision.
+                _sfq_sched = Scheduler._get_v41_hier_sfq_drr(self)
+                _sfq_pick = _sfq_sched.select_next(now_s=time.monotonic())
+                if _sfq_pick is not None:
+                    self._v41_last_hier_sfq_decision = _sfq_pick
+                    pending_prefills.sort(
+                        key=lambda request: (
+                            0 if str(request.request_id) in v41_aged_ids else 1,
+                            0 if str(request.request_id) == _sfq_pick.request_id else 1,
+                        )
+                    )
+        if first and pending_prefills:
+            pending_prefills.sort(
+                key=lambda request: (
+                    0 if str(request.request_id) in v41_aged_ids else 1,
+                    0 if request.request_id in first else 1,
+                )
+            )
 
         for index, request in enumerate(pending_prefills):
             rid = request.request_id
@@ -8427,15 +11020,44 @@ class Scheduler:
                 still_prefilling.append(request)
                 continue
             # Without room for two packable rows, prefills run unpacked.
-            packing = Scheduler._packed_prefill_ready(
-                self
+            packing = (
+                Scheduler._packed_prefill_ready(self)
+                or Scheduler._v41_multiseq_prefill_ready(self)
             ) and Scheduler._packing_fits_contended_cap(self)
-            contended = packing and bool(Scheduler._contended_prefill_cap(self))
+            contended = (
+                self._is_deepseek_v41_model() and self._decode_contention()
+            ) or (packing and bool(Scheduler._contended_prefill_cap(self)))
 
             plans: list[_PrefillChunkPlan] = []
+            _is_v41_pf = self._is_deepseek_v41_model()
+            _sfq_t_start = time.perf_counter() if _is_v41_pf else 0.0
+            _sfq_rem_before = (
+                int(state.tokens_remaining.shape[1])
+                if (
+                    _is_v41_pf
+                    and getattr(state, "tokens_remaining", None) is not None
+                    and hasattr(state.tokens_remaining, "shape")
+                )
+                else 0
+            )
             try:
                 if not packing or state.helper is not None:
-                    done = [self._step_prefill_chunk(state)]
+                    _b_map = getattr(self, "_v41_step_chunk_budgets", None) or {}
+                    _lim = (
+                        _b_map.get(str(rid))
+                        if self._is_deepseek_v41_model() and state.helper is None
+                        else None
+                    )
+                    if _lim is not None and _lim > 0:
+                        if state.tokens_remaining.shape[1] == 0:
+                            done = [True]
+                        else:
+                            done = Scheduler._run_prefill_chunks(
+                                self,
+                                [Scheduler._plan_prefill_chunk(self, state, limit=_lim)],
+                            )
+                    else:
+                        done = [self._step_prefill_chunk(state)]
                 else:
                     plans = self._plan_prefill_rows(
                         state, pending_prefills[index + 1 :]
@@ -8503,6 +11125,42 @@ class Scheduler:
                 continue
 
             packed = len(plans) > 1
+            if _is_v41_pf:
+                exec_rids = (
+                    [str(p.state.request.request_id) for p in plans]
+                    if plans
+                    else [str(rid)]
+                )
+                self._v41_mark_prefill_chunks_executed(exec_rids)
+                _sfq_wall_ms = max(0.0, (time.perf_counter() - _sfq_t_start) * 1000.0)
+                _sfq_live = self._get_v41_hier_sfq_drr()
+                if plans:
+                    _share_ms = _sfq_wall_ms / float(len(plans))
+                    for _p, _p_done in zip(plans, done):
+                        _p_rid = str(_p.state.request.request_id)
+                        _sfq_live.charge_slice(
+                            _p_rid,
+                            _share_ms,
+                            tokens_processed=int(_p.tokens),
+                        )
+                        if _p_done:
+                            _sfq_live.remove_job(_p_rid)
+                else:
+                    _rem_after = (
+                        int(state.tokens_remaining.shape[1])
+                        if (
+                            getattr(state, "tokens_remaining", None) is not None
+                            and hasattr(state.tokens_remaining, "shape")
+                        )
+                        else 0
+                    )
+                    _sfq_live.charge_slice(
+                        str(rid),
+                        _sfq_wall_ms,
+                        tokens_processed=max(0, _sfq_rem_before - _rem_after),
+                    )
+                    if done[0]:
+                        _sfq_live.remove_job(str(rid))
             if not done[0]:
                 still_prefilling.append(request)
             else:
@@ -8518,8 +11176,9 @@ class Scheduler:
                 if finished:
                     companion = plan.state.request
                     _mtp_priming.activate_request(self.model, companion.request_id)
+                    # UP3-P4 (B23): Pass still_prefilling so companions are never silently dropped!
                     self._complete_chunked_prefill(
-                        companion, plan.state, scheduled, None
+                        companion, plan.state, scheduled, still_prefilling
                     )
             if packed or contended:
                 # One forward per step after a pack or a contended chunk, so
@@ -8528,6 +11187,8 @@ class Scheduler:
                 still_prefilling.extend(pending_prefills[index + 1 :])
                 break
 
+        self._v41_step_chunk_budgets = {}
+        self._v41_step_m_total_budget = 0
         self.prefilling = deque(
             request
             for request in still_prefilling
@@ -8567,10 +11228,11 @@ class Scheduler:
         for stop_str in request.sampling_params.stop or []:
             if not isinstance(stop_str, str) or not stop_str:
                 continue
-            try:
-                seq = self.tokenizer.encode(stop_str, add_special_tokens=False)
-            except TypeError:
-                seq = self.tokenizer.encode(stop_str)
+            with self._checkout_tokenizer() as tok:
+                try:
+                    seq = tok.encode(stop_str, add_special_tokens=False)
+                except TypeError:
+                    seq = tok.encode(stop_str)
             if seq:
                 token_sequence = tuple(int(token) for token in seq)
                 string_sequences.append(list(token_sequence))
@@ -8584,7 +11246,8 @@ class Scheduler:
 
         # Response-side buffering is request-local so normal completion,
         # retry, and cleanup paths do not need any new scheduler lifecycle.
-        request._stop_output_state = _StopOutputState(  # type: ignore[attr-defined]
+        request_target: Any = request
+        request_target._stop_output_state = _StopOutputState(
             strings=stop_sequence_strings,
             think=copy.copy(think) if think is not None else None,
         )
@@ -8809,16 +11472,25 @@ class Scheduler:
             ),
         )
 
-    def _resolve_generation_prompt_start(self, request: "Request") -> None:
+    def _resolve_generation_prompt_start(
+        self, request: "Request", *, tokenizer: Any = None
+    ) -> None:
         """Locate the generation prompt; accept it only if its tokens end the prompt."""
         suffix = getattr(request, "generation_prompt_text", None)
         token_ids = getattr(request, "prompt_token_ids", None)
         if not suffix or not token_ids:
             return
-        try:
-            suffix_ids = self.tokenizer.encode(suffix, add_special_tokens=False)
-        except TypeError:
-            suffix_ids = self.tokenizer.encode(suffix)
+        if tokenizer is not None:
+            try:
+                suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
+            except TypeError:
+                suffix_ids = tokenizer.encode(suffix)
+        else:
+            with self._checkout_tokenizer() as tok:
+                try:
+                    suffix_ids = tok.encode(suffix, add_special_tokens=False)
+                except TypeError:
+                    suffix_ids = tok.encode(suffix)
         n = len(suffix_ids)
         if 0 < n < len(token_ids) and list(token_ids[-n:]) == list(suffix_ids):
             request.generation_prompt_start = len(token_ids) - n
@@ -9123,12 +11795,11 @@ class Scheduler:
     def _encode_thinking_marker(self, text: str) -> list[int] | None:
         """Encode a parser/tokenizer thinking marker into token IDs."""
         try:
-            ids = self.tokenizer.encode(text, add_special_tokens=False)
-        except TypeError:
-            try:
-                ids = self.tokenizer.encode(text)
-            except Exception:
-                return None
+            with self._checkout_tokenizer() as tok:
+                try:
+                    ids = tok.encode(text, add_special_tokens=False)
+                except TypeError:
+                    ids = tok.encode(text)
         except Exception:
             return None
 
@@ -9206,11 +11877,12 @@ class Scheduler:
         # Tier 2: encode the think_end string
         think_end_str = getattr(self.tokenizer, "think_end", "</think>")
         try:
-            ids = self.tokenizer.encode(think_end_str, add_special_tokens=False)
+            with self._checkout_tokenizer() as tok:
+                ids = tok.encode(think_end_str, add_special_tokens=False)
             if ids:
                 return list(ids)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to encode think_end marker: %s", exc)
 
         # Tier 3: direct token lookup
         try:
@@ -9276,18 +11948,20 @@ class Scheduler:
         trailing_ids = None
         if raw_leading:
             try:
-                ids = self.tokenizer.encode(raw_leading, add_special_tokens=False)
+                with self._checkout_tokenizer() as tok:
+                    ids = tok.encode(raw_leading, add_special_tokens=False)
                 if ids:
                     leading_ids = list(ids)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to encode leading marker: %s", exc)
         if raw_trailing:
             try:
-                ids = self.tokenizer.encode(raw_trailing, add_special_tokens=False)
+                with self._checkout_tokenizer() as tok:
+                    ids = tok.encode(raw_trailing, add_special_tokens=False)
                 if ids:
                     trailing_ids = list(ids)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to encode trailing marker: %s", exc)
 
         return leading_ids, trailing_ids
 
@@ -9605,6 +12279,19 @@ class Scheduler:
 
         self._boundary_snapshot_required = True
         self._enable_mtp_boundary_alignment()
+        engram_hist_nm1 = getattr(snapshot_cache, "engram_hist_nm1", None)
+        if (
+            token_count >= 2
+            and hasattr(self, "_record_exact_undo_nm1_sidecar")
+            and engram_hist_nm1 is not None
+        ):
+            self._record_exact_undo_nm1_sidecar(
+                request_id,
+                token_count,
+                engram_hist_nm1,
+                evicted_row=getattr(snapshot_cache, "evicted_win_row", b""),
+                odd_partials=getattr(snapshot_cache, "odd_partials_bytes", b""),
+            )
         self._boundary_snapshot_diagnostics.record(
             "capture_success",
             request_id=request_id,
@@ -11082,14 +13769,15 @@ class Scheduler:
                                 )
                                 return [], None  # Return empty - cache is corrupted
 
-                        extracted.append(
-                            {
-                                "state": tuple(state),
-                                "meta_state": meta,
-                                "class_name": class_name,
-                                "cache_type": cache_type_name,
-                            }
-                        )
+                        extracted_entry = {
+                            "state": tuple(state),
+                            "meta_state": meta,
+                            "class_name": class_name,
+                            "cache_type": cache_type_name,
+                        }
+                        if class_name == "DeepseekV41Cache":
+                            extracted_entry["cache_obj"] = layer_cache
+                        extracted.append(extracted_entry)
                     else:
                         # Unexpected state format (e.g. a non-tuple scalar).
                         logger.debug(
@@ -11148,11 +13836,7 @@ class Scheduler:
 
     @staticmethod
     def _common_prefix_len(a: list[int], b: list[int]) -> int:
-        n = min(len(a), len(b))
-        for i in range(n):
-            if a[i] != b[i]:
-                return i
-        return n
+        return common_prefix_len_fast(a, b)
 
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
@@ -11254,6 +13938,109 @@ class Scheduler:
                 f"{best_p}: stored=...{stored_ctx!r} vs prompt=...{prompt_ctx!r}"
             )
 
+    def _record_exact_undo_nm1_sidecar(
+        self,
+        request_id: str,
+        source_n: int,
+        engram_hist_nm1: Any,
+        *,
+        evicted_row: bytes = b"",
+        odd_partials: bytes = b"",
+    ) -> bytes | None:
+        """Producer hook encoding a 33,432 B (21,144 B odd) N->N-1 undo sidecar."""
+        plan = compute_exact_undo_plan(source_n)
+        if not plan.get("valid") or source_n < 2:
+            return None
+        if len(evicted_row) != plan["evicted_bytes"] or len(odd_partials) != plan["partials_bytes"]:
+            return None
+        wire = encode_exact_undo_nm1(source_n, engram_hist_nm1, evicted_row, odd_partials)
+        if not hasattr(self, "_exact_undo_sidecars"):
+            self._exact_undo_sidecars = {}
+        self._exact_undo_sidecars[request_id] = wire
+        return wire
+
+    def _has_exact_undo_nm1_sidecar(self, info_or_req: Any) -> bool:
+        """Return True when a verified 33,432 B (21,144 B odd) N->N-1 undo sidecar exists."""
+        raw = getattr(info_or_req, "exact_undo_nm1_bytes", None)
+        if raw is None:
+            rid = getattr(info_or_req, "request_id", None)
+            if rid is not None:
+                raw = getattr(self, "_exact_undo_sidecars", {}).get(rid)
+        if not raw:
+            return False
+        decoded = decode_exact_undo_nm1(raw)
+        return bool(decoded.get("ok"))
+
+    def _truncate_request_block_hashes(
+        self, request: Request, kept_tokens: int
+    ) -> None:
+        """vllm#61160: truncate block_hashes on rewind/abort/peel."""
+        block = max(1, int(getattr(self.config, "paged_cache_block_size", 256)))
+        bt = getattr(request, "block_table", None)
+        if bt is not None and hasattr(bt, "truncate_to_tokens"):
+            bt.truncate_to_tokens(kept_tokens, block)
+        cache = getattr(self, "block_aware_cache", None)
+        if cache is not None and hasattr(cache, "truncate_session_hashes"):
+            cache.truncate_session_hashes(request.request_id, kept_tokens)
+
+    def _try_apply_exact_undo_nm1_for_kickoff(self, request: Request) -> bool:
+        """Apply a 33,432 B N->N-1 undo sidecar for deterministic exact-hit kickoff."""
+        raw = getattr(request, "exact_undo_nm1_bytes", None)
+        if raw is None:
+            raw = getattr(self, "_exact_undo_sidecars", {}).get(request.request_id)
+        if not raw:
+            return False
+        win_ring_rows = getattr(request, "win_ring_rows", None)
+        if win_ring_rows is None:
+            win_ring_rows = {}
+        partial_rc = int(getattr(request, "partial_page_refcount", 1))
+        applied = apply_exact_undo_to_win_ring_state(
+            raw, win_ring_rows, partial_refcount=partial_rc
+        )
+        if not applied.get("ok"):
+            return False
+        tip = int(applied["cached_tokens"])
+        request.cached_tokens = tip
+        prompt_toks = request.prompt_token_ids or []
+        request.remaining_tokens = prompt_toks[-1:]
+        if hasattr(request, "win_ring_rows"):
+            request.win_ring_rows = win_ring_rows
+        if hasattr(request, "engram_hist"):
+            request.engram_hist = applied["engram_hist_nm1"]
+        if hasattr(request, "cow_clone_trailing_page"):
+            request.cow_clone_trailing_page = bool(applied["cow_clone_trailing_page"])
+        self._truncate_request_block_hashes(request, tip)
+        return True
+
+    def _allow_wait_queue_prefetch(
+        self, wait_index: int, request_pages: int
+    ) -> bool:
+        """sglang#56396: cap wait-queue prefetch to 1..2 head reqs that fit whole."""
+        accountant = getattr(self, "_pin_accountant", None)
+        if accountant is None:
+            return False
+        return bool(accountant.allow_wait_prefetch(wait_index, request_pages))
+
+    def _dlpm_peek_wait_key(
+        self,
+        *,
+        compat_sig: str,
+        is_vlm: bool,
+        prefix_hit_blocks: int,
+        cluster_size: int,
+        arrival_seq: int,
+        is_starving_head: bool = False,
+    ) -> Any:
+        """Build unified DLPM-PEEK waiting-queue key shared with UP7-P9."""
+        return dlpm_peek_priority_key(
+            compat_sig=compat_sig,
+            is_vlm=is_vlm,
+            prefix_hit_blocks=prefix_hit_blocks,
+            cluster_size=cluster_size,
+            arrival_seq=arrival_seq,
+            is_starving_head=is_starving_head,
+        )
+
     # Wait only for reusable blocks. The store/overlap ratio is a heuristic
     # limiting waits on large stores that share a small prefix; the timeout
     # below still bounds slow storage independently of token counts.
@@ -11302,24 +14089,28 @@ class Scheduler:
             restorable = (common // block) * block
             exact_hit = restorable == len(prompt)
             if exact_hit:
-                # Match exact-hit generation kickoff in prefix preparation:
-                # GDN sidecars drop the final block; other stateful caches
-                # cannot trim to N-1 and require a full prefill.
-                if self._gdn_split_active():
+                # UP7-P6 Sites 1 & 2: exact-hit kickoff reuses N-1 via verified
+                # 33,432 B undo sidecar when present; otherwise GDN drops the
+                # final block and stateful caches without undo require full prefill.
+                if self._has_exact_undo_nm1_sidecar(info):
+                    restorable = max(0, restorable - 1)
+                elif self._gdn_split_active():
                     restorable = max(0, restorable - block)
                 elif self._detect_boundary_snapshot_need():
                     restorable = 0
             # A stateful store's tail-terminal block matches below one block, so
-            # a prompt the store fully covers is restorable from it.
+            # a prompt the store fully covers is restorable from it (including
+            # exact hits backed by a verified N->N-1 undo sidecar).
+            has_undo = self._has_exact_undo_nm1_sidecar(info)
             tail_reusable = (
-                not exact_hit
+                (not exact_hit or has_undo)
                 and common > 0
                 and restorable < common
                 and common == len(info.tokens)
                 and self._detect_boundary_snapshot_need()
             )
             if tail_reusable:
-                restorable = common
+                restorable = max(0, common - 1) if exact_hit and has_undo else common
             elif restorable < info.shared_prefix_len <= common:
                 restorable = info.shared_prefix_len
                 tail_reusable = True
@@ -11345,12 +14136,21 @@ class Scheduler:
 
         return best_rid, best_future, best_common
 
-    def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
+    def _should_defer_for_ssd_prefetch(
+        self, request: Request, *, wait_index: int = 0
+    ) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
         if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
             return False
         rid = request.request_id
         if rid in self._prefix_cache_prepared:
+            return False
+        # UP7-P6 (sglang#56396): gate wait-queue prefetch strictly to 1..2 head
+        # requests whose whole request page footprint fits inside resident quota.
+        prompt_toks = len(request.prompt_token_ids or [])
+        if prompt_toks > 0 and not self._allow_wait_queue_prefetch(
+            wait_index, max(1, (prompt_toks + 127) // 128)
+        ):
             return False
         if rid in self._ssd_prefetches:
             prefetch = self._ssd_prefetches[rid]
@@ -11408,7 +14208,7 @@ class Scheduler:
             request = self.waiting[index]
             if self._should_defer_for_cache_freshness(request):
                 continue
-            if self._should_defer_for_ssd_prefetch(request):
+            if self._should_defer_for_ssd_prefetch(request, wait_index=index):
                 continue
             del self.waiting[index]
             self.waiting.appendleft(request)
@@ -11598,6 +14398,8 @@ class Scheduler:
                 and self.paged_cache_manager is not None
             ):
                 last_block_id = block_table.block_ids.pop()
+                if block_table.block_hashes:
+                    block_table.block_hashes.pop()
                 last_block = self.paged_cache_manager.allocated_blocks.get(
                     last_block_id
                 )
@@ -11610,6 +14412,60 @@ class Scheduler:
                     0, block_table.num_tokens - last_token_count
                 )
                 self.paged_cache_manager.free_block(last_block_id)
+            # RC-1 cold-sidecar fallback: when an SSD KV prefix-cache hit occurs
+            # for DSpine but neither RAM nor SSD sidecar holds a matching ring
+            # (e.g. prefix was cached by plain/dspark), peel back the trailing
+            # blocks so the trailing window is replayed into the ring and saved.
+            _dspine_drafter = _block_drafter_for(self.model)
+            if (
+                _dspine_drafter is not None
+                and getattr(_dspine_drafter, "kind", None) == "dspine"
+                and not getattr(request, "vlm_extra_keys_for_cache", None)
+                and block_table is not None
+                and block_table.block_ids
+                and block_table.num_tokens > 0
+                and self.paged_cache_manager is not None
+                and os.environ.get("OMLX_DSPINE_COLD_SIDECAR_REPLAY", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            ):
+                _attach = getattr(_dspine_drafter, "attach_ring_store", None)
+                if callable(_attach) and self.config.paged_ssd_cache_dir:
+                    _attach(Path(self.config.paged_ssd_cache_dir) / "dspine_rings")
+                _has_ctx = getattr(_dspine_drafter, "has_prefix_context", None)
+                if callable(_has_ctx) and not _has_ctx(
+                    request.prompt_token_ids, block_table.num_tokens
+                ):
+                    _fb_raw = os.environ.get("OMLX_DSPINE_FALLBACK_REPLAY_TOKENS", "2048").strip()
+                    _fb_win = min(
+                        int(getattr(_dspine_drafter, "window", 2048)),
+                        int(_fb_raw) if _fb_raw else 2048,
+                    )
+                    _target_peel = min(block_table.num_tokens, _fb_win)
+                    _peeled = 0
+                    while block_table.block_ids and _peeled < _target_peel:
+                        _bid = block_table.block_ids.pop()
+                        if block_table.block_hashes:
+                            block_table.block_hashes.pop()
+                        _blk = self.paged_cache_manager.allocated_blocks.get(_bid)
+                        _btoks = (
+                            _blk.token_count
+                            if _blk is not None and _blk.token_count > 0
+                            else self.config.paged_cache_block_size
+                        )
+                        block_table.num_tokens = max(0, block_table.num_tokens - _btoks)
+                        _peeled += _btoks
+                        self.paged_cache_manager.free_block(_bid)
+                    remaining = request.prompt_token_ids[block_table.num_tokens:]
+                    logger.info(
+                        "DSpine cold-sidecar fallback for %s: peeled %d cached tokens -> replay %d",
+                        request.request_id,
+                        _peeled,
+                        len(remaining),
+                    )
+                    if block_table.num_tokens <= 0:
+                        self.paged_cache_manager.delete_block_table(request.request_id)
+                        block_table = None
+
             if block_table and 0 < block_table.num_tokens < minimum_prefix:
                 logger.info(
                     "Request %s: cached prefix %d precedes complete image prefix %d",
@@ -11678,34 +14534,54 @@ class Scheduler:
                         if self._cache_list_needs_boundary_snapshot(
                             request.prompt_cache
                         ):
-                            # Stateful non-sliceable caches (Rotating/Arrays)
-                            # cannot be safely converted from N to N-1 state
-                            # without cache-type-specific logic.
-                            if self.paged_cache_manager is not None:
-                                self.paged_cache_manager.delete_block_table(
-                                    request.request_id
+                            # UP7-P6 Site 3: try 33,432 B N->N-1 undo sidecar
+                            # before falling back to full prefill.
+                            if self._try_apply_exact_undo_nm1_for_kickoff(request):
+                                logger.debug(
+                                    f"Request {request.request_id}: exact cache hit "
+                                    f"rewound N->N-1 via undo sidecar "
+                                    f"(cached_tokens={request.cached_tokens})"
                                 )
-                            request.prompt_cache = None
-                            request.block_table = None
-                            request.cached_tokens = 0
-                            request.prefill_resumed_tokens = 0
-                            request.shared_prefix_blocks = 0
-                            request.remaining_tokens = request.prompt_token_ids
-                            logger.debug(
-                                f"Request {request.request_id}: exact cache hit with "
-                                f"stateful cache type, falling back to full prefill "
-                                f"for deterministic kickoff"
-                            )
+                            else:
+                                # Stateful non-sliceable caches (Rotating/Arrays)
+                                # cannot be safely converted from N to N-1 state
+                                # without cache-type-specific logic or undo sidecar.
+                                if self.paged_cache_manager is not None:
+                                    self.paged_cache_manager.delete_block_table(
+                                        request.request_id
+                                    )
+                                self._truncate_request_block_hashes(request, 0)
+                                request.prompt_cache = None
+                                request.block_table = None
+                                request.cached_tokens = 0
+                                request.prefill_resumed_tokens = 0
+                                request.shared_prefix_blocks = 0
+                                request.remaining_tokens = request.prompt_token_ids
+                                logger.debug(
+                                    f"Request {request.request_id}: exact cache hit with "
+                                    f"stateful cache type, falling back to full prefill "
+                                    f"for deterministic kickoff"
+                                )
                         elif self._trim_prompt_cache_for_generation(
                             request.prompt_cache
                         ):
                             request.cached_tokens = max(0, request.cached_tokens - 1)
                             request.remaining_tokens = request.prompt_token_ids[-1:]
+                            self._truncate_request_block_hashes(
+                                request, request.cached_tokens
+                            )
                             logger.debug(
                                 f"Request {request.request_id}: exact cache hit adjusted "
                                 f"to N-1 state for generation kickoff "
                                 f"(cached_tokens={request.cached_tokens}, "
                                 f"remaining={len(request.remaining_tokens)})"
+                            )
+                        elif self._try_apply_exact_undo_nm1_for_kickoff(request):
+                            # UP7-P6 Site 4: non-trimmable cache backed by undo sidecar.
+                            logger.debug(
+                                f"Request {request.request_id}: non-trimmable exact hit "
+                                f"rewound N->N-1 via undo sidecar "
+                                f"(cached_tokens={request.cached_tokens})"
                             )
                         else:
                             # Fallback to full recompute when cache layers cannot
@@ -11715,6 +14591,7 @@ class Scheduler:
                                 self.paged_cache_manager.delete_block_table(
                                     request.request_id
                                 )
+                            self._truncate_request_block_hashes(request, 0)
                             request.prompt_cache = None
                             request.block_table = None
                             request.cached_tokens = 0
@@ -11860,6 +14737,136 @@ class Scheduler:
             )
         request.pending_prefix_cache_tokens = None
 
+    def validate_and_enqueue_request(self, request: Request) -> int:
+        """Validate and enqueue a request through the `_admit_lock` SPSC mailbox.
+
+        Runs tokenization (via bounded `SimpleQueue` tokenizer pool) without
+        holding `_admit_lock` or touching `_mlx_executor`, then atomically
+        checks `_active_ids`/`_pending_ids`, `max_waiting`, and burst
+        `preflight_or_raise` (including `_pending_reserved_bytes`) under
+        `_admit_lock` before returning.
+        """
+        with self._checkout_tokenizer() as tok:
+            if request.prompt_token_ids is None:
+                if isinstance(request.prompt, str):
+                    request.prompt_token_ids = tok.encode(request.prompt)
+                else:
+                    request.prompt_token_ids = list(request.prompt)
+                request.num_prompt_tokens = len(request.prompt_token_ids)
+            if not request.prompt_token_ids:
+                raise InvalidRequestError(
+                    "prompt must contain at least one token", field="prompt"
+                )
+            self._resolve_generation_prompt_start(request, tokenizer=tok)
+        self._resolve_system_prefix_end(request)
+
+        reserved_bytes = 0
+        if (
+            self.block_aware_cache is None
+            and self._prefill_memory_guard
+            and self._memory_hard_limit_bytes > 0
+            and self.memory_monitor is not None
+        ):
+            cur = self._current_usage_bytes(refresh_mlx_active=False)
+            est = self._admission_estimate(
+                num_prompt_tokens=request.num_prompt_tokens,
+                cached_tokens=request.cached_tokens or 0,
+                current=cur,
+            )
+            if est is not None:
+                reserved_bytes = max(0, int(est.kv_exact + est.transient))
+
+        max_waiting = max(self.config.max_num_seqs * 4, 32)
+        preflight_exc: Exception | None = None
+        with self._admit_lock:
+            if (
+                request.request_id in self._active_ids
+                or request.request_id in self._pending_ids
+                or request.request_id in self.requests
+            ):
+                raise ValueError(f"Request {request.request_id} already exists")
+            if len(self.waiting) + self._pending_waiting_count >= max_waiting:
+                from .exceptions import SchedulerQueueFullError
+
+                raise SchedulerQueueFullError(
+                    current_depth=len(self.waiting) + self._pending_waiting_count,
+                    max_depth=max_waiting,
+                )
+            if self.block_aware_cache is None:
+                request.remaining_tokens = request.prompt_token_ids
+                try:
+                    self.preflight_or_raise(
+                        num_prompt_tokens=request.num_prompt_tokens,
+                        cached_tokens=request.cached_tokens or 0,
+                        request_id=request.request_id,
+                        extra_reserved_bytes=self._pending_reserved_bytes,
+                    )
+                except Exception as exc:
+                    preflight_exc = exc
+            if preflight_exc is None:
+                self._pending_ids.add(request.request_id)
+                self._pending_reserved_by_id[request.request_id] = reserved_bytes
+                self._pending_waiting_count += 1
+                self._pending_reserved_bytes += reserved_bytes
+                self._pending_adds.append((request, reserved_bytes))
+        if preflight_exc is not None:
+            self._release_paged_cache_for_request(request.request_id)
+            raise preflight_exc
+        return reserved_bytes
+
+    def cancel_pending_admit(self, request_id: str) -> bool:
+        """Cancel a request queued in the SPSC mailbox before executor drain."""
+        with self._admit_lock:
+            if request_id not in self._pending_ids:
+                return False
+            self._pending_ids.discard(request_id)
+            resv = self._pending_reserved_by_id.pop(request_id, 0)
+            self._pending_waiting_count = max(0, self._pending_waiting_count - 1)
+            self._pending_reserved_bytes = max(0, self._pending_reserved_bytes - resv)
+            self._aborted_before_admit.add(request_id)
+            return True
+
+    def drain_pending_adds(self) -> int:
+        """Drain validated SPSC mailbox entries onto executor-owned scheduler maps."""
+        if not getattr(self, "_pending_adds", None):
+            return 0
+        with self._admit_lock:
+            raw_batch = list(self._pending_adds)
+            self._pending_adds.clear()
+            batch = [
+                item if isinstance(item, tuple) else (item, 0)
+                for item in raw_batch
+            ]
+            aborted = set(self._aborted_before_admit)
+            self._aborted_before_admit.clear()
+            for req, _ in batch:
+                rid = req.request_id
+                if rid in aborted:
+                    continue
+                self._pending_ids.discard(rid)
+                resv = self._pending_reserved_by_id.pop(rid, 0)
+                self._pending_waiting_count = max(0, self._pending_waiting_count - 1)
+                self._pending_reserved_bytes = max(
+                    0, self._pending_reserved_bytes - resv
+                )
+                self._active_ids.add(rid)
+        admitted = 0
+        for req, _ in batch:
+            rid = req.request_id
+            if rid in aborted:
+                continue
+            if self.moe_offload_stats is not None:
+                req.moe_offload_start = self.moe_offload_stats()
+            if self.block_aware_cache is not None:
+                self._detect_boundary_snapshot_need()
+            else:
+                req.remaining_tokens = req.prompt_token_ids
+            self.requests[rid] = req
+            self.waiting.append(req)
+            self._admin_snapshot_dirty = True
+            admitted += 1
+        return admitted
+
     def add_request(self, request: Request) -> None:
         """
         Add a new request to the scheduler.
@@ -11871,34 +14878,50 @@ class Scheduler:
         Args:
             request: The request to add
         """
-        if request.request_id in self.requests:
-            raise ValueError(f"Request {request.request_id} already exists")
+        admit_lock = getattr(self, "_admit_lock", None)
+        if admit_lock is not None:
+            admit_lock.acquire()
+        try:
+            active_ids = getattr(self, "_active_ids", ())
+            pending_ids = getattr(self, "_pending_ids", ())
+            if (
+                request.request_id in self.requests
+                or request.request_id in active_ids
+                or request.request_id in pending_ids
+            ):
+                raise ValueError(f"Request {request.request_id} already exists")
 
-        # Cap the waiting queue so client-side polling can't accumulate
-        # unbounded work and the scheduler can apply backpressure via 503.
-        max_waiting = max(self.config.max_num_seqs * 4, 32)
-        if len(self.waiting) >= max_waiting:
-            from .exceptions import SchedulerQueueFullError
+            # Cap the waiting queue so client-side polling can't accumulate
+            # unbounded work and the scheduler can apply backpressure via 503.
+            max_waiting = max(self.config.max_num_seqs * 4, 32)
+            pending_cnt = int(getattr(self, "_pending_waiting_count", 0) or 0)
+            if len(self.waiting) + pending_cnt >= max_waiting:
+                from .exceptions import SchedulerQueueFullError
 
-            raise SchedulerQueueFullError(
-                current_depth=len(self.waiting),
-                max_depth=max_waiting,
-            )
+                raise SchedulerQueueFullError(
+                    current_depth=len(self.waiting) + pending_cnt,
+                    max_depth=max_waiting,
+                )
+            extra_reserved = int(getattr(self, "_pending_reserved_bytes", 0) or 0)
+        finally:
+            if admit_lock is not None:
+                admit_lock.release()
 
-        # Tokenize if needed
-        if request.prompt_token_ids is None:
-            if isinstance(request.prompt, str):
-                request.prompt_token_ids = self.tokenizer.encode(request.prompt)
-            else:
-                request.prompt_token_ids = list(request.prompt)
-            request.num_prompt_tokens = len(request.prompt_token_ids)
-        # BatchGenerator.insert refuses an empty prompt inside step(), which
-        # fails every request on the engine.
-        if not request.prompt_token_ids:
-            raise InvalidRequestError(
-                "prompt must contain at least one token", field="prompt"
-            )
-        self._resolve_generation_prompt_start(request)
+        # Tokenize if needed (exclusive pooled tokenizer, no lock held)
+        with self._checkout_tokenizer() as tok:
+            if request.prompt_token_ids is None:
+                if isinstance(request.prompt, str):
+                    request.prompt_token_ids = tok.encode(request.prompt)
+                else:
+                    request.prompt_token_ids = list(request.prompt)
+                request.num_prompt_tokens = len(request.prompt_token_ids)
+            # BatchGenerator.insert refuses an empty prompt inside step(), which
+            # fails every request on the engine.
+            if not request.prompt_token_ids:
+                raise InvalidRequestError(
+                    "prompt must contain at least one token", field="prompt"
+                )
+            self._resolve_generation_prompt_start(request, tokenizer=tok)
         self._resolve_system_prefix_end(request)
         if self.moe_offload_stats is not None:
             request.moe_offload_start = self.moe_offload_stats()
@@ -11921,6 +14944,7 @@ class Scheduler:
                     num_prompt_tokens=request.num_prompt_tokens,
                     cached_tokens=request.cached_tokens or 0,
                     request_id=request.request_id,
+                    extra_reserved_bytes=extra_reserved,
                 )
             except Exception:
                 self._release_paged_cache_for_request(request.request_id)
@@ -11928,11 +14952,15 @@ class Scheduler:
 
         # Add to tracking
         self.requests[request.request_id] = request
+        with self._admit_lock:
+            self._active_ids.add(request.request_id)
         self.waiting.append(request)
+        self._admin_snapshot_dirty = True
 
         logger.debug(
             f"Added request {request.request_id} with {request.num_prompt_tokens} prompt tokens"
         )
+
 
     def set_specprefill_draft_model(
         self,
@@ -12234,7 +15262,13 @@ class Scheduler:
                     return_hidden=True,
                     return_shared_kv=True,
                 )
-                mx.eval([c.state for c in prefilled_cache])
+                _non_native_vlm_caches = [
+                    c.state
+                    for c in prefilled_cache
+                    if not _is_v41_native_resident_cache(c)
+                ]
+                if _non_native_vlm_caches:
+                    mx.eval(_non_native_vlm_caches)
         except Exception as e:
             logger.warning(
                 "vlm_mtp final-prefill forward failed (%s); falling back "
@@ -12680,6 +15714,7 @@ class Scheduler:
             for block_id in dropped_block_ids:
                 self.paged_cache_manager.free_block(block_id)
         block_table.block_ids = block_table.block_ids[:target_block_count]
+        block_table.block_hashes = block_table.block_hashes[:target_block_count]
         block_table.num_tokens = aligned_tokens
 
         logger.info(
@@ -12746,7 +15781,9 @@ class Scheduler:
         """
         if keep_cache:
             self._abort_keep_cache_ids.add(request_id)
-        self._pending_abort_ids.add(request_id)
+        cancelled_pending = self.cancel_pending_admit(request_id)
+        if not cancelled_pending:
+            self._pending_abort_ids.add(request_id)
         logger.debug(f"Enqueued deferred abort for request {request_id}")
         return True
 
@@ -12756,9 +15793,13 @@ class Scheduler:
         Called from step() to ensure aborts are processed in the same
         execution context as generation (thread-safe).
         """
+        self.drain_pending_adds()
         while self._pending_abort_ids:
             request_id = self._pending_abort_ids.pop()
             self._do_abort_request(request_id)
+            with self._admit_lock:
+                self._active_ids.discard(request_id)
+            self._admin_snapshot_dirty = True
 
     def _cleanup_prefill_abort_request(
         self, request: "Request", temp_uid: int | None = None
@@ -13138,8 +16179,10 @@ class Scheduler:
         """
         return bool(
             self.waiting
+            or getattr(self, "_pending_adds", None)
             or self.prefilling
             or self.running
+            or getattr(self, "_pending_adds", None)
             or self._pending_async_removes
             or self._deferred_clear_at is not None
             or self._pending_reclaim_request
@@ -13594,6 +16637,7 @@ class Scheduler:
         num_prompt_tokens: int,
         cached_tokens: int = 0,
         request_id: str | None = None,
+        extra_reserved_bytes: int = 0,
     ) -> None:
         """Pre-StreamingResponse prefill memory check.
 
@@ -13632,11 +16676,12 @@ class Scheduler:
             self._cached_prefix_bytes(cached_tokens)
         )
         admission_limit = self._admission_limit_bytes()
-        if est.estimated - hot_cache_credit > admission_limit:
+        effective_estimated = int(est.estimated) + max(0, int(extra_reserved_bytes))
+        if effective_estimated - hot_cache_credit > admission_limit:
             message = self._format_rejection_message(
-                estimated=est.estimated,
+                estimated=effective_estimated,
                 current=current,
-                peak=est.kv_exact + est.transient,
+                peak=est.kv_exact + est.transient + max(0, int(extra_reserved_bytes)),
                 hard_limit=admission_limit,
             )
 
@@ -13650,7 +16695,7 @@ class Scheduler:
             raise PrefillMemoryExceededError(
                 message=message,
                 request_id=request_id,
-                estimated_bytes=int(est.estimated),
+                estimated_bytes=effective_estimated,
                 limit_bytes=int(admission_limit),
             )
 
@@ -13658,6 +16703,7 @@ class Scheduler:
             est=est,
             current_usage_bytes=current,
             hot_cache_credit=hot_cache_credit,
+            extra_reserved_bytes=extra_reserved_bytes,
         )
         if safety_rejection is None:
             return
@@ -13755,6 +16801,7 @@ class Scheduler:
         est: _AdmissionEstimate,
         current_usage_bytes: int,
         hot_cache_credit: int = 0,
+        extra_reserved_bytes: int = 0,
     ) -> _PreflightRejection | None:
         """Predict whether even the safety floor chunk cannot fit.
 
@@ -13770,7 +16817,12 @@ class Scheduler:
 
         kv_growth = est.kv_exact
         min_transient = est.transient
-        estimated = int(current_usage_bytes) + kv_growth + min_transient
+        estimated = (
+            int(current_usage_bytes)
+            + kv_growth
+            + min_transient
+            + max(0, int(extra_reserved_bytes))
+        )
         if estimated - hot_cache_credit <= cap:
             return None
 
@@ -13941,6 +16993,13 @@ class Scheduler:
                         rejected_outputs.append(stalled)
                     break
 
+            if self._is_deepseek_v41_model():
+                # S2-C3 / B-M4: Avoid CPU-burning livelock if KV-full blocked and cluster state unchanged!
+                cur_sig = self._v41_compute_kv_blocked_sig()
+                if self._v41_kv_blocked_sig is not None and self._v41_kv_blocked_sig == cur_sig:
+                    break
+                self._v41_kv_blocked_sig = None
+
             request = self.waiting[0]
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
@@ -13951,8 +17010,26 @@ class Scheduler:
                 and not self._promote_past_ssd_prefetch()
             ):
                 break
+            pop_idx = 0
+            if self._is_deepseek_v41_model():
+                v41_idx, _v41_reason = self.v41_select_waiting_index()
+                if v41_idx is None:
+                    self._v41_kv_blocked_sig = self._v41_compute_kv_blocked_sig()
+                    break
+                pop_idx = int(v41_idx)
+                from .patches.deepseek_v41.spec_scheduler import kv_pages_for_tokens
 
-            request = self.waiting.popleft()
+                _admitted_req = self.waiting[pop_idx]
+                self.v41_consume_reservation(
+                    _admitted_req.request_id,
+                    kv_pages_for_tokens(int(getattr(_admitted_req, "num_prompt_tokens", 0) or 0)),
+                )
+
+            if pop_idx == 0:
+                request = self.waiting.popleft()
+            else:
+                request = self.waiting[pop_idx]
+                del self.waiting[pop_idx]
             self._cache_freshness_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
@@ -13961,8 +17038,8 @@ class Scheduler:
             self._ensure_batch_generator(request.sampling_params)
 
             if self.batch_generator is None:
-                # Put back and try again later
-                self.waiting.appendleft(request)
+                # B-C1: Release native FCFS reservation & restore original waiting position!
+                self._v41_defer_back_to_waiting(request, pop_idx)
                 break
 
             # Prefix cache reconstruction must run on the per-engine stream.
@@ -13985,8 +17062,22 @@ class Scheduler:
                 request.remaining_tokens is not None
                 and len(request.remaining_tokens) == 0
             ):
-                # Exact cache match - pass only last token for generation kickoff
-                tokens_to_process = request.prompt_token_ids[-1:]
+                # UP7-P6 Site 5: prevent silent +1 shift if cache still sits at N.
+                prompt_toks = request.prompt_token_ids or []
+                prompt_len = len(prompt_toks)
+                if request.cached_tokens >= prompt_len and prompt_len > 0:
+                    if not self._try_apply_exact_undo_nm1_for_kickoff(request):
+                        self._truncate_request_block_hashes(request, 0)
+                        request.prompt_cache = None
+                        request.cached_tokens = 0
+                        request.prefill_resumed_tokens = 0
+                        request.remaining_tokens = prompt_toks
+                        tokens_to_process = prompt_toks
+                    else:
+                        tokens_to_process = prompt_toks[-1:]
+                else:
+                    # Exact cache match already trimmed to N-1 - pass last token
+                    tokens_to_process = prompt_toks[-1:]
             elif request.remaining_tokens:
                 tokens_to_process = request.remaining_tokens
             else:
@@ -14018,18 +17109,18 @@ class Scheduler:
                 # other specprefill requests: admitting a second one here
                 # would replace the live wrapper and corrupt the remaining
                 # decode of the active request (#766).
-                self.waiting.appendleft(request)
+                self._v41_defer_back_to_waiting(request, pop_idx)
                 break
             if batch_specprefill_status is None:
                 batch_specprefill_status = request_is_specprefill
             elif batch_specprefill_status != request_is_specprefill:
-                self.waiting.appendleft(request)
+                self._v41_defer_back_to_waiting(request, pop_idx)
                 break
             if request_is_specprefill and (
                 len(scheduled) > 0 or self.running or self.prefilling
             ):
                 # The offset RoPE would also shift running and prefilling rows.
-                self.waiting.appendleft(request)
+                self._v41_defer_back_to_waiting(request, pop_idx)
                 break
 
             # Check VLM status homogeneity: VLM and text-only requests use
@@ -14039,20 +17130,22 @@ class Scheduler:
                 batch_vlm_status = request_is_vlm
             elif batch_vlm_status != request_is_vlm:
                 # VLM status mismatch - defer this request to next batch
-                self.waiting.appendleft(request)
+                self._v41_defer_back_to_waiting(request, pop_idx)
                 logger.debug(
                     f"Deferring request {request.request_id} to next batch "
                     f"(VLM status mismatch: batch={batch_vlm_status}, request={request_is_vlm})"
                 )
                 break
 
-            # Check cache status homogeneity (kept for consistent prefill behavior)
+            # Check cache status homogeneity (kept for consistent prefill behavior).
+            # UP3-P4 (B2): DeepSeek V4.1 groups requests into homogeneous regime buckets via
+            # _plan_prefill_rows / MultiSeqMeta instead of aborting batch admission on first mismatch.
             request_has_cache = cache_to_use is not None
             if batch_cache_status is None:
                 batch_cache_status = request_has_cache
-            elif batch_cache_status != request_has_cache:
+            elif batch_cache_status != request_has_cache and not self._is_deepseek_v41_model():
                 # Cache status mismatch - defer this request to next batch
-                self.waiting.appendleft(request)
+                self._v41_defer_back_to_waiting(request, pop_idx)
                 logger.debug(
                     f"Deferring request {request.request_id} to next batch "
                     f"(cache status mismatch: batch={batch_cache_status}, request={request_has_cache})"
@@ -14118,9 +17211,49 @@ class Scheduler:
             try:
                 preflight_rejection = self._preflight_memory_check(request)
             except _PrefillEvictionNeeded as e:
+                if self._is_deepseek_v41_model():
+                    self.v41_release_reservation(str(request.request_id))
+                    self._v41_kv_blocked_sig = None
                 self._pause_for_prefill_eviction(request, e.request)
                 break
             if preflight_rejection is not None:
+                # Option 3B v3 (O3B-P6 / S2-C3 / B-M1): When DeepSeek-V4.1 KV cache is full while
+                # other requests are active, queue cleanly via ReservationFCFS (HTTP 200 + `: queued\n\n`
+                # SSE keepalive / stream=False HTTP-200 wait — NEVER HTTP 400 on KV-full!).
+                # B-M1: Subtract ONLY other requests' active KV bytes (`_estimate_active_kv_bytes()`),
+                # NEVER resident model weights — so standalone `weights + own_kv > limit` fails immediately!
+                lim_b = int(getattr(preflight_rejection, "limit_bytes", 0) or 0)
+                est_b = int(getattr(preflight_rejection, "estimated_bytes", 0) or 0)
+                active_kv_fn = getattr(self, "_estimate_active_kv_bytes", None)
+                active_kv_b = int(active_kv_fn() or 0) if callable(active_kv_fn) else 0
+                standalone_bytes = max(0, est_b - active_kv_b)
+                standalone_fits = (lim_b <= 0) or (standalone_bytes <= lim_b)
+                if (
+                    self._is_deepseek_v41_model()
+                    and self._num_admitted_requests() > 0
+                    and standalone_fits
+                ):
+                    rid = str(request.request_id)
+                    # S2-C3 / B-C1: Release native ReservationFCFS reservation BEFORE requeuing
+                    # and restore waiting position cleanly so native_id / pages are NEVER leaked!
+                    self.v41_release_reservation(rid)
+                    q = self._get_v41_reservation_queue()
+                    if not q.has_pending(rid):
+                        q.enqueue(rid, int(getattr(request, "num_prompt_tokens", 0) or 0))
+                    self._v41_queued_for_kv.add(rid)
+                    if pop_idx <= 0 or not self.waiting:
+                        if hasattr(self.waiting, "appendleft"):
+                            self.waiting.appendleft(request)
+                        else:
+                            self.waiting.insert(0, request)
+                    else:
+                        self.waiting.insert(min(pop_idx, len(self.waiting)), request)
+                    self._v41_kv_blocked_sig = self._v41_compute_kv_blocked_sig()
+                    logger.info(
+                        "DeepSeek-V4.1 KV full: queueing request %s in ReservationFCFS (HTTP 200 keepalive, 0 HTTP 400)",
+                        rid,
+                    )
+                    break
                 logger.warning(
                     f"Request {request.request_id} rejected by prefill "
                     f"memory guard: {preflight_rejection.message}"
@@ -14193,7 +17326,7 @@ class Scheduler:
                                 f"tokens: request aborted"
                             )
                             tracker.remove(request.request_id)
-                            self.waiting.appendleft(request)
+                            self._v41_defer_back_to_waiting(request, pop_idx)
                             raise _PrefillAbortedError([], processed)
 
                     def _report_system_progress(processed: int, total: int) -> None:
@@ -14319,6 +17452,20 @@ class Scheduler:
                         request.remaining_tokens = request.prompt_token_ids
                         tokens_to_process = request.prompt_token_ids
                     # Fall through to normal prefill
+            # UP4-P2 (RT2-D4-12 bypass #8): Gate synchronous _do_external_prefill
+            # (incl. VLM 26s bypass!) BEFORE _record_prefix_cache_result() so
+            # prefix-cache metrics are NEVER double-counted and native FCFS
+            # reservations are NEVER leaked via raw waiting.appendleft!
+            if (
+                self._is_deepseek_v41_model()
+                and request.specprefill_indices is None
+                and len(tokens_to_process) > 1
+                and self._decode_contention()
+                and not self._prefill_gate_open()
+            ):
+                self._v41_defer_back_to_waiting(request, pop_idx)
+                break
+
             # Cache validation and sparse-prefill failure can discard all
             # restored KV. Commit metrics only after both guards have run.
             self._record_prefix_cache_result(request)
@@ -14374,9 +17521,13 @@ class Scheduler:
                     vlm_embeds is None
                     and not request.packed_prefill_excluded
                     and (self.config.chunked_prefill or force_chunk)
-                    and Scheduler._packed_prefill_ready(self)
+                    # UP3-P4 (B1/B15): Allow DeepSeek V4.1 native MultiSeqMeta packed path!
+                    and (
+                        Scheduler._packed_prefill_ready(self)
+                        or Scheduler._v41_multiseq_prefill_ready(self)
+                    )
                     # The resumable path holds the last prompt token back.
-                    and len(tokens_to_process) > self._packed_min_row_tokens
+                    and len(tokens_to_process) > (self._packed_min_row_tokens or 1)
                     and Scheduler._packing_fits_contended_cap(self)
                     and (
                         self.config.chunked_prefill
@@ -14385,7 +17536,12 @@ class Scheduler:
                         or bool(self.waiting)
                     )
                 )
-                if packed or (
+                v41_contended_short = (
+                    self._is_deepseek_v41_model()
+                    and vlm_embeds is None
+                    and self._decode_contention()
+                )
+                if packed or v41_contended_short or (
                     (self.config.chunked_prefill or force_chunk)
                     and vlm_embeds is None
                     and len(tokens_to_process) > chunk_threshold + 1
@@ -14398,8 +17554,11 @@ class Scheduler:
                     state.sampler = sampler
                     state.sm = sm
                     state.per_row_lps = per_row_lps
-                    if packed:
-                        # The first chunk runs in _advance_chunked_prefills.
+                    if packed or (
+                        v41_contended_short and not self._prefill_gate_open()
+                    ):
+                        # Defer execution into _advance_chunked_prefills so closed
+                        # prefill gate cannot be bypassed by prompt <= chunk_threshold+1!
                         self.prefilling.append(request)
                         self._prefill_states[request.request_id] = state
                         continue
@@ -14488,12 +17647,23 @@ class Scheduler:
                 self.uid_to_request_id[temp_uid] = request.request_id
 
                 try:
+                    _t_ext_pf_start = time.perf_counter()
                     prefilled_cache, last_token = self._do_external_prefill(
                         request,
                         tokens_to_process,
                         cache_to_use,
                         vlm_embeds=vlm_embeds,
                     )
+                    if self._is_deepseek_v41_model():
+                        _ext_tok = (
+                            len(tokens_to_process)
+                            if tokens_to_process is not None
+                            else None
+                        )
+                        self._accrue_decode_debt(
+                            max(0.0, time.perf_counter() - _t_ext_pf_start),
+                            chunk_tokens=_ext_tok,
+                        )
                 except _PrefillAbortedError:
                     self._cleanup_prefill_abort_request(request, temp_uid=temp_uid)
                     continue
@@ -14644,6 +17814,12 @@ class Scheduler:
                 request.prompt_cache = None
                 _register_uid_rows(self.model, uids, [sampler], [per_row_lps])
                 uid = uids[0]
+                if not request.sampling_params.logprobs:
+                    skip_lp = getattr(self.model, "_omlx_skip_logprobs_uids", None)
+                    if skip_lp is None:
+                        skip_lp = set()
+                        self.model._omlx_skip_logprobs_uids = skip_lp
+                    skip_lp.add(uid)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 self.request_id_to_uid[request.request_id] = uid
@@ -15131,6 +18307,24 @@ class Scheduler:
             # paths, so a request that was throttled and then completed
             # normally would keep its id here forever.
             self._throttle_notified_requests.discard(rid)
+            # S2-C1: Release native/Python ReservationFCFS pages on normal completion!
+            if (
+                getattr(self, "_v41_reservation_queue", None) is not None
+                or rid in getattr(self, "_v41_req_id_map", {})
+                or rid in getattr(self, "_v41_queued_for_kv", set())
+            ):
+                self.v41_release_reservation(rid)
+        if self._is_deepseek_v41_model():
+            for _r in self._v41_iter_requests(getattr(self, "running", None)):
+                self.v41_maybe_reserve_decode_lease(_r)
+        if finished_ids:
+            with self._admit_lock:
+                self._active_ids.difference_update(finished_ids)
+            self._admin_snapshot_dirty = True
+            self._invalidate_free_ram_cache()
+            self._v41_kv_blocked_sig = None
+            if self._is_deepseek_v41_model():
+                self.v41_reclaim_or_restore_if_needed()
 
         for request_id in finished_ids:
             _mtp_priming.release_request(self.model, request_id)
@@ -15850,6 +19044,11 @@ class Scheduler:
 
             self._reset_request_for_reprefill(request)
 
+            # B-C1: Release native ReservationFCFS reservation before returning to waiting!
+            if self._is_deepseek_v41_model() or request_id in getattr(self, "_v41_req_id_map", {}):
+                self.v41_release_reservation(request_id)
+            self._v41_kv_blocked_sig = None
+
             # Move to waiting queue (at front for priority)
             self.waiting.appendleft(request)
             self.running.pop(request_id, None)
@@ -15926,6 +19125,10 @@ class Scheduler:
             self._generation_overflow_recovery_ids.add(request_id)
 
         for request in reversed(retryable):
+            rid_ov = str(request.request_id)
+            if self._is_deepseek_v41_model() or rid_ov in getattr(self, "_v41_req_id_map", {}):
+                self.v41_release_reservation(rid_ov)
+            self._v41_kv_blocked_sig = None
             self.waiting.appendleft(request)
 
         if retryable:
@@ -16025,8 +19228,14 @@ class Scheduler:
         # Re-register (the catch site popped it) and requeue at the front. The
         # retry is throttled from its first chunk by the now-populated transient
         # EWMA, so it is strictly better-informed than this attempt.
+        if self._is_deepseek_v41_model() or str(request.request_id) in getattr(self, "_v41_req_id_map", {}):
+            self.v41_release_reservation(str(request.request_id))
+        self._v41_kv_blocked_sig = None
         self.requests[request.request_id] = request
+        with self._admit_lock:
+            self._active_ids.add(request.request_id)
         self.waiting.appendleft(request)
+        self._admin_snapshot_dirty = True
 
     # Requeues per request before a memory-pressure abort.
     _MAX_MEMORY_REQUEUES = 2
@@ -16149,6 +19358,11 @@ class Scheduler:
         self.prefilling = deque()
         for request in live:
             self._detach_for_memory_requeue(request)
+            # B-H2: Release native ReservationFCFS on memory requeue!
+            rid_mq = str(request.request_id)
+            if self._is_deepseek_v41_model() or rid_mq in getattr(self, "_v41_req_id_map", {}):
+                self.v41_release_reservation(rid_mq)
+        self._v41_kv_blocked_sig = None
         for request in reversed(live):
             self.waiting.appendleft(request)
         self._memory_requeue_ids.update(r.request_id for r in live)
@@ -16228,19 +19442,22 @@ class Scheduler:
 
         store_id = f"{request_id}#requeue{request.memory_requeues}"
         tail_terminal = getattr(snapshots, "tail_terminal_token_count", None)
-        with _mx_buffer_access_lock:
-            table = self.block_aware_cache.store_cache(
-                store_id,
-                tokens,
-                cache_to_store,
-                model_cache_config=model_cache_config,
-                boundary_snapshots=snapshots,
-                extra_keys=request.vlm_extra_keys_for_cache,
-                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
-                hot_cache_write_back=False,
-                _store_tail_terminal=tail_terminal == len(tokens),
-            )
+        if self.block_aware_cache is None:
+            return 0
+        # UP7-P5: _extract_tensor_bytes acquires _mx_buffer_access_lock strictly
+        # around the fast memoryview->bytes copy, never across store_cache I/O.
+        table = self.block_aware_cache.store_cache(
+            store_id,
+            tokens,
+            cache_to_store,
+            model_cache_config=model_cache_config,
+            boundary_snapshots=snapshots,
+            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            hot_cache_write_back=False,
+            _store_tail_terminal=tail_terminal == len(tokens),
+        )
         if table is None and self.paged_cache_manager is not None:
             table = self.paged_cache_manager.get_block_table(store_id)
         if table and self.paged_cache_manager is not None:
@@ -16334,6 +19551,11 @@ class Scheduler:
         (#2180).
         """
         self._pending_prefill_eviction_request = eviction
+        # B-H2: Release native ReservationFCFS & clear blocked sig directly inside _pause_for_prefill_eviction!
+        rid_ev = str(request.request_id)
+        if self._is_deepseek_v41_model() or rid_ev in getattr(self, "_v41_req_id_map", {}):
+            self.v41_release_reservation(rid_ev)
+        self._v41_kv_blocked_sig = None
         request.status = RequestStatus.WAITING
         request.batch_uid = None
         self.waiting.appendleft(request)
@@ -16368,6 +19590,18 @@ class Scheduler:
                 self._decode_activity_key, len(self.running)
             )
 
+        # S-0043 #1: Drain validated off-executor admission mailbox BEFORE aborts/scheduling.
+        self.drain_pending_adds()
+
+        # UP6-P8 / W12-17: Flush deferred V4.1 GPU pin unpins outside PagedCacheManager._lock.
+        if self._is_deepseek_v41_model():
+            _v41_step_eng = self._v41_native_engine()
+            if _v41_step_eng is not None and hasattr(
+                _v41_step_eng, "flush_v41_deferred_unpins"
+            ):
+                with suppress(Exception):
+                    _v41_step_eng.flush_v41_deferred_unpins()
+
         # Process pending aborts FIRST (thread-safe with hybrid executor)
         self._process_pending_aborts()
         self._process_pending_memory_requeue()
@@ -16393,7 +19627,17 @@ class Scheduler:
             # Alternate open prefill opportunities so neither admissions nor in-flight chunks starve.
             admit_first = False
             prefilling_before: set[str] | None = None
-            prefill_gate_open = self._prefill_gate_open() if self.prefilling else True
+            prefill_gate_open = (
+                self._prefill_gate_open()
+                if (
+                    self.prefilling
+                    or (
+                        self._is_deepseek_v41_model()
+                        and (self.running or self._others_decoding())
+                    )
+                )
+                else True
+            )
             if (
                 self._decode_fairness
                 and self.prefilling
@@ -16435,8 +19679,18 @@ class Scheduler:
                     chunked_scheduled, chunked_rejected, first=short_first
                 )
 
+            # UP4-P2 (RT2-D4-12 bypass #9): Gate _schedule_waiting() when prefill gate is closed
+            # under active decode contention (prevents unconditional bypass at line 17722!).
+            v41_admit_allowed = (
+                (not self._is_deepseek_v41_model())
+                or prefill_gate_open
+                or (not self.running and not self._others_decoding())
+            )
             if not admit_first:
-                scheduled, rejected = self._schedule_waiting()
+                if v41_admit_allowed:
+                    scheduled, rejected = self._schedule_waiting()
+                else:
+                    scheduled, rejected = [], []
             # Merge chunked-prefill completions into the scheduled list.
             if chunked_scheduled:
                 scheduled = chunked_scheduled + scheduled
@@ -16485,71 +19739,129 @@ class Scheduler:
                 if self._vlm_mtp_active:
                     responses.extend(self._step_vlm_mtp())
                 _decode_dt = time.perf_counter() - _t_decode_start
-                self._repay_decode_debt(_decode_dt)
+                # Bug #3: Propagate speculative-step activity onto SchedulerOutput & scheduler
+                # so EngineCore._step_burst() caps to max_steps=1 (eliminating 118ms coalesced ITL!).
+                _active_batch = (
+                    getattr(self.batch_generator, "active_batch", None)
+                    if self.batch_generator is not None
+                    else None
+                )
+                _spec_step = bool(
+                    getattr(_active_batch, "_omlx_last_step_speculative", False)
+                    or getattr(self.batch_generator, "_omlx_last_step_speculative", False)
+                    or getattr(self.model, "_omlx_spec_active", False)
+                    or self._vlm_mtp_active
+                    or (len(responses) > len({r.uid for r in responses}))
+                )
+                output.is_speculative_step = _spec_step
+                self.speculative_active = _spec_step
+                self._repay_decode_debt(
+                    _decode_dt,
+                    decode_tokens=(
+                        len(responses)
+                        if responses
+                        else max(1, len(self.running))
+                    ),
+                )
                 self._sample_row_decode_rate(len(responses), _decode_dt)
                 self._sample_decode_rate(len(responses), _decode_dt)
                 output.has_work = True
 
                 if responses:
                     outputs, finished_ids = self._process_batch_responses(responses)
+                    if self._is_deepseek_v41_model():
+                        self._v41_update_tokenflow_after_decode(
+                            responses,
+                            outputs,
+                            finished_ids,
+                            _decode_dt,
+                            spec_step=_spec_step,
+                        )
                     output.outputs.extend(outputs)
                     output.finished_request_ids.update(finished_ids)
-
-                    # Periodic decode cache materialization for models whose
-                    # KV cache update graph can otherwise grow for thousands of
-                    # tokens. MiniMax-M3 has one lazy cache-update chain per
-                    # layer; evaluating the cache state periodically cuts those
-                    # references before Metal's resource-count limit is hit.
-                    self._tokens_since_kv_cache_eval = getattr(
-                        self, "_tokens_since_kv_cache_eval", 0
-                    ) + len(responses)
-                    kv_eval_interval = self._decode_eval_kv_cache_interval
-                    if (
-                        kv_eval_interval > 0
-                        and self._tokens_since_kv_cache_eval >= kv_eval_interval
-                    ):
-                        with mx.stream(self._stream):
-                            evaluated = _eval_generation_batch_cache(
-                                self.batch_generator
+                    if self._is_deepseek_v41_model():
+                        with suppress(Exception):
+                            self._v41_update_tokenflow_after_decode(
+                                responses,
+                                outputs,
+                                finished_ids,
+                                _decode_dt,
+                                spec_step=_spec_step,
                             )
-                        logger.debug(
-                            "Materialized decode KV cache state: %d arrays",
-                            evaluated,
+
+                    kv_eval_interval = self._decode_eval_kv_cache_interval
+                    if self._is_deepseek_v41_model():
+                        # Pillar 8: Step-counted decode KV cache materialization (64-step
+                        # cadence instead of scaling linearly with batch size B=256).
+                        self._steps_since_kv_cache_eval = (
+                            getattr(self, "_steps_since_kv_cache_eval", 0) + 1
                         )
-                        self._tokens_since_kv_cache_eval = 0
+                        kv_step_cadence = (
+                            min(_V41_DECODE_STEP_CADENCE, kv_eval_interval)
+                            if kv_eval_interval > 0
+                            else 0
+                        )
+                        if (
+                            kv_step_cadence > 0
+                            and self._steps_since_kv_cache_eval >= kv_step_cadence
+                        ):
+                            with mx.stream(self._stream):
+                                evaluated = _eval_generation_batch_cache(
+                                    self.batch_generator
+                                )
+                            logger.debug(
+                                "Materialized decode KV cache state: %d arrays",
+                                evaluated,
+                            )
+                            self._steps_since_kv_cache_eval = 0
+                    else:
+                        # Non-V4.1 models keep the original token-counted decode cache
+                        # materialization cadence untouched.
+                        self._tokens_since_kv_cache_eval = getattr(
+                            self, "_tokens_since_kv_cache_eval", 0
+                        ) + len(responses)
+                        if (
+                            kv_eval_interval > 0
+                            and self._tokens_since_kv_cache_eval >= kv_eval_interval
+                        ):
+                            with mx.stream(self._stream):
+                                evaluated = _eval_generation_batch_cache(
+                                    self.batch_generator
+                                )
+                            logger.debug(
+                                "Materialized decode KV cache state: %d arrays",
+                                evaluated,
+                            )
+                            self._tokens_since_kv_cache_eval = 0
 
                     self._cleanup_finished(finished_ids)
 
-                    # Periodic Metal allocator cleanup during long decodes.
-                    # mx.random.categorical inside the sampler allocates a
-                    # tiny scalar via gumbel → uniform on every call.
-                    # omlx ships its own non-compiled sampler
-                    # (omlx/utils/sampling.py) so that RNG state actually
-                    # advances in the server, but the trade-off is that
-                    # those scalars accumulate in the IOGPU residency set
-                    # — macOS aborts at ~4096 entries. Long contexts
-                    # (50k+) decoding thousands of tokens hit that limit
-                    # mid-stream. Synchronise the generation stream first
-                    # so any in-flight Metal command buffer that still
-                    # references buffers we're about to drop has
-                    # completed; the allocator only releases pool entries
-                    # whose ref count is zero, but the sync guarantees
-                    # there is no race window. Decode-only path —
-                    # next_generated() returns nothing during prefill, so
-                    # we never disrupt prefill activation buffers.
-                    self._tokens_since_clear_cache = getattr(
-                        self, "_tokens_since_clear_cache", 0
-                    ) + len(responses)
-                    if self._tokens_since_clear_cache >= 1024:
-                        Scheduler._clear_cache(self)
-                        self._tokens_since_clear_cache = 0
-                        # Refresh the executor-owned MLX active-memory sample.
-                        # The background enforcer reads this cached value
-                        # during active decode; without a decode-side refresh
-                        # it stays frozen at the last prefill's reading for
-                        # the whole generation, blinding the hard-watermark
-                        # abort to decode-time growth (#3226).
-                        self._current_usage_bytes()
+                    if self._is_deepseek_v41_model():
+                        # Pillar 8: Step-counted Metal allocator check (every 64 decode
+                        # steps, idle-only or pressure-gated trim) while ALWAYS refreshing
+                        # _current_usage_bytes() so ProcessMemoryEnforcer never goes blind!
+                        self._steps_since_clear_cache = (
+                            getattr(self, "_steps_since_clear_cache", 0) + 1
+                        )
+                        if self._steps_since_clear_cache >= _V41_DECODE_STEP_CADENCE:
+                            self._steps_since_clear_cache = 0
+                            usage_now = self._current_usage_bytes()
+                            if not self.running or (
+                                self._memory_limit_bytes > 0
+                                and usage_now >= self._memory_limit_bytes
+                            ):
+                                Scheduler._clear_cache(self)
+                                self._current_usage_bytes()
+                    else:
+                        # Non-V4.1 models keep the original 1024-token Metal allocator
+                        # cleanup cadence untouched.
+                        self._tokens_since_clear_cache = getattr(
+                            self, "_tokens_since_clear_cache", 0
+                        ) + len(responses)
+                        if self._tokens_since_clear_cache >= 1024:
+                            Scheduler._clear_cache(self)
+                            self._tokens_since_clear_cache = 0
+                            self._current_usage_bytes()
 
         except _PrefillAbortedError:
             # Prefill was interrupted by a pending abort.
@@ -16575,24 +19887,44 @@ class Scheduler:
                     f"clearing cache and re-prefilling..."
                 )
                 logger.debug(f"Cache corruption traceback:\n{traceback.format_exc()}")
-                # Full reset: clear batch generator, all caches, VLM state
-                self._recover_from_cache_error()
-                # Reschedule requests for re-prefill from scratch.
-                # Requests exceeding max corruption retries are failed.
-                failed_ids = self._reschedule_running_requests(is_corruption=True)
-                for rid in failed_ids:
-                    output.outputs.append(
-                        RequestOutput(
-                            request_id=rid,
-                            finished=True,
-                            finish_reason="error",
-                            error=(
-                                f"Cache corruption not recoverable "
-                                f"after retries: {e}"
-                            ),
-                        )
+                scoped_rid = getattr(e, "request_id", None)
+                if scoped_rid and scoped_rid in self.running:
+                    # omlx#5763: isolate only the corrupt request, preserving healthy peers.
+                    rec_mgr = CacheRecoveryManager(
+                        block_aware_cache=self.block_aware_cache
                     )
-                    output.finished_request_ids.add(rid)
+                    bad_hash = getattr(e, "block_hash", None)
+                    rec_mgr.isolate_corrupt_requests(
+                        [scoped_rid],
+                        self.running,
+                        self.waiting,
+                        RequestStatus.WAITING,
+                        request_id_to_uid=self.request_id_to_uid,
+                        uid_to_request_id=self.uid_to_request_id,
+                        request_detokenizers=self._request_detokenizers,
+                        corrupt_hashes_by_req=(
+                            {scoped_rid: bad_hash} if bad_hash is not None else None
+                        ),
+                    )
+                else:
+                    # Full reset: clear batch generator, all caches, VLM state
+                    self._recover_from_cache_error()
+                    # Reschedule requests for re-prefill from scratch.
+                    # Requests exceeding max corruption retries are failed.
+                    failed_ids = self._reschedule_running_requests(is_corruption=True)
+                    for rid in failed_ids:
+                        output.outputs.append(
+                            RequestOutput(
+                                request_id=rid,
+                                finished=True,
+                                finish_reason="error",
+                                error=(
+                                    f"Cache corruption not recoverable "
+                                    f"after retries: {e}"
+                                ),
+                            )
+                        )
+                        output.finished_request_ids.add(rid)
             else:
                 raise
 
@@ -16656,10 +19988,15 @@ class Scheduler:
         # boundary (safe under load) — the idle-gated reclaim above never
         # fires while requests are running, which leaves the freed bytes
         # pooled and the enforcer wedged at hard pressure.
-        if self._consume_pressure_clear():
+        pressure_clear_requested = self._consume_pressure_clear()
+        if pressure_clear_requested:
             should_clear = True
         if should_clear:
-            Scheduler._clear_cache(self)
+            if pressure_clear_requested:
+                if not Scheduler._clear_cache(self, blocking=False):
+                    self._pending_pressure_clear = True
+            else:
+                Scheduler._clear_cache(self)
             # Route preflight cannot call mx.get_active_memory() from the
             # event-loop thread, so publish a fresh executor-owned sample once
             # the deferred pool reclaim has completed.
@@ -16679,16 +20016,26 @@ class Scheduler:
         return output
 
     def _publish_admin_snapshot(self) -> None:
-        """Atomically publish a fresh admin-visible snapshot.
+        """Atomically publish a fresh admin-visible snapshot when dirty or changed.
 
         Called from step() on the engine thread, where running/waiting are
         not concurrently mutated. The admin endpoint reads the reference via
         snapshot_for_admin() and never iterates the live structures.
         """
+        sig = (
+            tuple(self.running.keys()),
+            tuple(r.request_id for r in self.waiting),
+        )
+        if not getattr(self, "_admin_snapshot_dirty", True) and sig == getattr(
+            self, "_last_admin_sig", None
+        ):
+            return
         self._admin_snapshot = {
             "running_by_id": dict(self.running),
             "waiting": list(self.waiting),
         }
+        self._last_admin_sig = sig
+        self._admin_snapshot_dirty = False
 
     def snapshot_for_admin(self) -> dict[str, Any]:
         """Return the most recently published admin snapshot.
@@ -16706,6 +20053,9 @@ class Scheduler:
     def remove_finished_request(self, request_id: str) -> Request | None:
         """Remove a finished request from tracking."""
         request = self.requests.pop(request_id, None)
+        with self._admit_lock:
+            self._active_ids.discard(request_id)
+        self._admin_snapshot_dirty = True
         self._clear_request_admission_bookkeeping(request_id)
         return request
 
@@ -16776,6 +20126,15 @@ class Scheduler:
         self._prefill_states.clear()
         self.running.clear()
         self.requests.clear()
+        with self._admit_lock:
+            self._active_ids.clear()
+            self._pending_ids.clear()
+            self._pending_reserved_by_id.clear()
+            self._pending_waiting_count = 0
+            self._pending_reserved_bytes = 0
+            self._aborted_before_admit.clear()
+            self._pending_adds.clear()
+        self._admin_snapshot_dirty = True
         self.finished_req_ids.clear()
         _unregister_uid_rows_for_model(self.model)
         self.request_id_to_uid.clear()
@@ -17222,6 +20581,28 @@ class Scheduler:
                 if make_prefill_memory_profile is not None
                 else None
             )
+            if (
+                callable(getattr(self, "_is_deepseek_v41_model", None))
+                and self._is_deepseek_v41_model()
+            ):
+                # DEV-09: True DeepSeek-V4.1 FP4 compressed KV is 890 B/tok (3x r=2 + 1x r=1 source
+                # layers -> 56,960 B per 64-token block, never 320 MiB uncompressed fallback!).
+                if kv_bytes_per_token is None:
+                    kv_bytes_per_token = 890.0
+                if (
+                    prefill_memory_profile is not None
+                    and hasattr(prefill_memory_profile, "use_native_set24_indexer")
+                    and callable(getattr(self, "_v41_native_engine", None))
+                    and self._v41_native_engine() is not None
+                ):
+                    with suppress(Exception):
+                        from dataclasses import replace as _dc_replace
+
+                        prefill_memory_profile = _dc_replace(
+                            prefill_memory_profile,
+                            use_native_set24_indexer=True,
+                            already_counted_in_set24=True,
+                        )
 
             # Truthiness alone isn't enough — MagicMock proxies leaking
             # through the descent (test scaffolds that don't fully spec
@@ -17419,6 +20800,8 @@ class Scheduler:
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)
             manager.invalidate_stale_layer_signature()
+            if hasattr(manager, "invalidate_stale_block_hash_schema"):
+                manager.invalidate_stale_block_hash_schema()
         except Exception as e:
             logger.warning("Failed to refresh SSD layer cache signature: %s", e)
             return None
@@ -17613,10 +20996,11 @@ class Scheduler:
 
         In paged SSD-only mode, memory pressure is not monitored since
         KV cache data is stored on paged SSD, not GPU memory.
+        For DeepSeek-V4.1 (Option 3B v3 / O3B-P6), invokes Option A vm_watchdog
+        preemption/restoration (`v41_reclaim_or_restore_if_needed`).
         """
-        # In paged SSD-only mode, memory_monitor is not used
-        # All KV cache data is on paged SSD, so no GPU memory pressure from PagedCache
-        pass
+        if self._is_deepseek_v41_model():
+            self.v41_reclaim_or_restore_if_needed()
 
     def _evict_blocks_permanently(self, bytes_to_free: int) -> int:
         """

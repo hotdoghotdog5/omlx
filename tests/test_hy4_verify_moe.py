@@ -3,6 +3,8 @@
 
 import pytest
 
+pytestmark = pytest.mark.gpu
+
 mx = pytest.importorskip("mlx.core")
 
 from omlx.custom_kernels.oqh import fast as oqh_fast  # noqa: E402

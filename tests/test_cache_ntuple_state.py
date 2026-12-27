@@ -264,11 +264,14 @@ class TestPagedSSDV3Format:
         assert _wait_for_file(file_path)
 
         loaded, meta = mx.load(str(file_path), return_metadata=True)
-        # New V3 format
+        from omlx.cache.paged_ssd_cache import _CACHE_FORMAT_VERSION, _HASH_VERSION
+
+        # New format (UP7-P6 format_version="6" + orthogonal hash_version="2")
         assert "layer_0_state_0" in loaded
         assert "layer_0_state_1" in loaded
         assert meta.get("layer_0_state_count") == "2"
-        assert meta.get("omlx_cache_format_version") == "3"
+        assert meta.get("omlx_cache_format_version") == _CACHE_FORMAT_VERSION == "6"
+        assert meta.get("hash_version") == _HASH_VERSION == "2"
         # V2 keys must NOT exist
         assert "layer_0_keys" not in loaded
         assert "layer_0_values" not in loaded
@@ -307,12 +310,15 @@ class TestPagedSSDV3Format:
         # Smoke-check that the format version constant changed.
         from omlx.cache.paged_ssd_cache import (
             _CACHE_FORMAT_VERSION,
+            _HASH_VERSION,
             _READABLE_CACHE_FORMAT_VERSIONS,
         )
 
-        assert _CACHE_FORMAT_VERSION == "3"
+        assert _CACHE_FORMAT_VERSION == "6"
+        assert _HASH_VERSION == "2"
         assert "2" in _READABLE_CACHE_FORMAT_VERSIONS  # V2 polyfill enabled
         assert "3" in _READABLE_CACHE_FORMAT_VERSIONS
+        assert "6" in _READABLE_CACHE_FORMAT_VERSIONS
 
         manager.close()
 
