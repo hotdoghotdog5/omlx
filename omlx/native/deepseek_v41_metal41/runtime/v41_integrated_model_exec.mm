@@ -16621,10 +16621,8 @@ SpeculativeStepResult IntegratedForwardEngine::step_speculative_verify_and_draft
             }
         }
 
-        // C-NEW-2 FIX: Build vreq & precompute EXACT scratch capacities (need_p6_win_total, need_p6_pool_sum,
-        // need_max_p_any_seq, need_emit_logits, inline_rope_params) BEFORE calling begin_strict_1cb_cycle()
-        // so ensure_forward_scratch_impl NEVER reallocates Set 24 while ch.enc / ArgRingBump is open!
         ForwardStepRequest vreq{};
+        vreq.mode1_direct_paged_ready = this->mode1_direct_paged_ready();
         uint32_t need_p6_win_total = std::max<uint32_t>(M + kWinSize, 256u);
         uint32_t need_p6_pool_sum = 64u;
         uint32_t need_max_p_any_seq = 64u;
@@ -18566,6 +18564,7 @@ Speculative2DeepHandle IntegratedForwardEngine::submit_speculative_2deep_serial(
 
         const bool do_dspark_append = req.append_context && (k_steps > 0u || req.force_append_context);
         ForwardStepRequest vreq{};
+        vreq.mode1_direct_paged_ready = this->mode1_direct_paged_ready();
         uint32_t need_p6_win_total = std::max<uint32_t>(M + kWinSize, 256u);
         uint32_t need_p6_pool_sum = 512u;
         uint32_t need_max_p_any_seq = 64u;
